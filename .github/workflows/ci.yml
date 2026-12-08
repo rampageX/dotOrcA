@@ -65,6 +65,15 @@ jobs:
           $metadata = cargo metadata --locked --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $version = ($metadata.packages | Where-Object name -eq 'orca-gui').version
+          $resource = (Get-Item $exe).VersionInfo
+          if ($resource.FileVersion -ne $version -or $resource.ProductVersion -ne $version) {
+            throw "PE version mismatch: File=$($resource.FileVersion) Product=$($resource.ProductVersion) Cargo=$version"
+          }
+          $expected = [version]"$version.0"
+          if ($resource.FileMajorPart -ne $expected.Major -or $resource.FileMinorPart -ne $expected.Minor -or $resource.FileBuildPart -ne $expected.Build -or $resource.FilePrivatePart -ne $expected.Revision -or
+              $resource.ProductMajorPart -ne $expected.Major -or $resource.ProductMinorPart -ne $expected.Minor -or $resource.ProductBuildPart -ne $expected.Build -or $resource.ProductPrivatePart -ne $expected.Revision) {
+            throw 'PE fixed numeric version mismatch'
+          }
           $version | Out-File ../../dist/version.txt -Encoding ascii
           (Get-Item $exe).Length | Out-File ../../dist/size-bytes.txt
           Get-FileHash $exe -Algorithm SHA256 | Format-List | Out-File ../../dist/sha256.txt

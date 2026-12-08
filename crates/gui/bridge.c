@@ -521,7 +521,7 @@ static void frame(cui_ctx *ui, void *user) {
 static cui_app_desc description(void) {
     _putenv_s("CUI_RENDERER", "software");
     return (cui_app_desc){
-        .title = "dotOrcA", .width = 880, .height = 640,
+        .title = "dotOrcA v" DOTORCA_VERSION, .width = 880, .height = 640,
         .theme = CUI_THEME_DARK, .renderer = CUI_RENDERER_SOFTWARE, .continuous = false
     };
 }
@@ -596,6 +596,12 @@ int orca_cui_self_test(void) {
     desc.hidden = true;
     cui_app *app = cui_app_create(&desc);
     if (!app) return 10;
+    char title[128];
+    if (!GetWindowTextA((HWND)cui_app_native_window(app), title, sizeof(title)) ||
+        strcmp(title, "dotOrcA v" DOTORCA_VERSION)) {
+        cui_app_destroy(app);
+        return 18;
+    }
     int result = 15;
     if (!apply_window_icon((HWND)cui_app_native_window(app))) {
         cui_app_destroy(app);

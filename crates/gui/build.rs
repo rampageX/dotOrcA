@@ -15,6 +15,10 @@ fn main() {
     for lib in ["user32", "gdi32", "opengl32", "shell32", "imm32", "dwmapi", "comdlg32", "ole32", "advapi32"] {
         println!("cargo:rustc-link-lib=dylib={lib}");
     }
+    let version = dir.join("dotorca-version.txt");
+    println!("cargo:rerun-if-changed={}", version.display());
+    let native = std::fs::read_to_string(&version).expect("Rebuild CMake native libraries and resource");
+    assert_eq!(native.trim(), env!("CARGO_PKG_VERSION"), "Rebuild CMake native libraries and resource for the current Cargo version");
     let icon = dir.join("dotorca.res");
     assert!(icon.is_file(), "missing {}", icon.display());
     println!("cargo:rerun-if-changed={}", icon.display());
