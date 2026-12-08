@@ -426,3 +426,31 @@ fn hardware_initial_rate_reserves_video_budget_only() {
         assert_eq!(plan.video_bytes+plan.audio_bytes+plan.mux_reserve_bytes,plan.limit_bytes);
     }
 }
+
+#[test]
+fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
+    let mut info=media::parse("input.mp4".into(),br#"{"format":{"duration":"30"},"streams":[{"codec_type":"video","width":1920,"height":1080,"pix_fmt":"yuv420p","avg_frame_rate":"30000/1001","time_base":"1/90000"}]}"#).unwrap();
+    let source=Path::new("input.mp4");
+    let destination=Path::new("output.mp4");
+    for depth in [8,10] {
+        info.streams[0].bit_depth=Some(depth);
+        for codec in [Codec::H264,Codec::Hevc,Codec::Av1] {
+            for interlaced in [false,true] {
+                let plan=budget::plan(&info,100_000_000,codec,1280).unwrap();
+                let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1280,timeout:Duration::from_secs(30)};
+                let clock=timeline::Clock::from_stream(plan.source).unwrap();
+                let cmd=encode_command(&request,&info,&plan,clock,interlaced,Route::Nvenc,None,plan.video_bps,destination);
+                let arg=|key:&str|cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned()).unwrap();
+                assert_eq!(arg("-hwaccel"),"cuda");
+                assert_eq!(arg("-hwaccel_output_format"),"cuda");
+                assert_eq!(arg("-pix_fmt"),"+cuda");
+                let vf=arg("-vf");
+                assert_eq!(vf,cuda_video_filter(&plan,interlaced));
+                assert!(vf.contains("scale_cuda=1280:720:interp_algo=lanczos"));
+                assert_eq!(vf.starts_with("bwdif_cuda=mode=send_field:"),interlaced);
+                assert!(vf.contains(if plan.output_depth()==Some(10){":format=p010le:"}else{":format=nv12:"}));
+                assert!(!vf.contains("hwdownload")&&!vf.contains("hwupload")&&!vf.contains("bwdif=")&&!vf.contains("scale="));
+            }
+        }
+    }
+}

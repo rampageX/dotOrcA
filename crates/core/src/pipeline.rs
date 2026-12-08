@@ -54,6 +54,7 @@ pub enum Error {
 #[derive(Debug)]
 pub enum Event<'a> {
     NvencOptions{caps:Option<NvencCaps>,enabled:bool},
+    VideoPipeline { cuda: bool, filter: &'a str },
     Source(&'a MediaInfo),
     Plan(&'a budget::Plan<'a>),
     Decision(&'a Decision<'a>),
@@ -233,6 +234,30 @@ fn video_filter(plan: &Plan<'_>, interlaced: bool, pix: &str) -> String {
     format!("{deinterlace}scale={}:{}:flags=lanczos{range},format={pix}",plan.width,plan.height)
 }
 
+/// NVDEC outputs CUDA frames; CUDA BWDIF accepts NV12 and P010 directly.
+/// Keep the native source depth during deinterlacing, then scale and convert
+/// to the requested encoder depth on-device. No upload/download or CPU
+/// conversion is permitted on this route. A separate CUDA frame pool avoids
+/// tying up decoder surfaces during NVENC lookahead.
+fn cuda_video_filter(plan: &Plan<'_>, interlaced: bool) -> String {
+    let pix = if plan.output_depth() == Some(10) { "p010le" } else { "nv12" };
+    let deinterlace = if interlaced {
+        "bwdif_cuda=mode=send_field:parity=auto:deint=all,"
+    } else { "" };
+    format!("{deinterlace}scale_cuda={}:{}:interp_algo=lanczos:format={pix}:passthrough=0",
+        plan.width, plan.height)
+}
+
+fn cpu_output_format(plan: &Plan<'_>, route: Route) -> &'static str {
+    let planar = route == Route::Software || route == Route::Amf;
+    match (plan.output_depth(), planar) {
+        (Some(10), true) if route == Route::Software => "yuv420p10le",
+        (Some(10), _) => "p010le",
+        (_, true) => "yuv420p",
+        _ => "nv12",
+    }
+}
+
 fn encode_command(
     request: &EncodeRequest<'_>,
     source: &MediaInfo,
@@ -244,14 +269,12 @@ fn encode_command(
     rate: u64,
     path: &Path,
 ) -> Request {
-    let planar = route == Route::Software || route == Route::Amf;
-    let pix = match (plan.output_depth(), planar) {
-        (Some(10), true) if route == Route::Software => "yuv420p10le",
-        (Some(10), _) => "p010le",
-        (_, true) => "yuv420p",
-        _ => "nv12",
+    let (pix,filter) = if route == Route::Nvenc {
+        ("cuda",cuda_video_filter(plan,interlaced))
+    } else {
+        let pix=cpu_output_format(plan,route);
+        (pix,video_filter(plan,interlaced,pix))
     };
-    let filter = video_filter(plan, interlaced, pix);
     let timescale = clock.den.to_string();
     let enc_time_base = format!("1:{timescale}");
     let video_rate = rate.to_string();
@@ -269,7 +292,11 @@ fn encode_command(
             "-copyts",
             "-noautorotate",
         ]);
-    if route != Route::Software { cmd=cmd.args(["-hwaccel","auto"]); }
+    if route == Route::Nvenc {
+        cmd=cmd.args(["-hwaccel","cuda","-hwaccel_output_format","cuda"]);
+    } else if route != Route::Software {
+        cmd=cmd.args(["-hwaccel","auto"]);
+    }
     cmd=cmd.args(["-i"])
         .args([source.path.as_os_str()])
         .args([
@@ -582,6 +609,9 @@ fn encode_inner(
         return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::NvencNo10Bit)));
     }
     observe(Event::NvencOptions{caps:nvenc_caps,enabled:route==Route::Nvenc});
+    let filter=if route==Route::Nvenc {cuda_video_filter(&plan,interlaced)}
+        else {video_filter(&plan,interlaced,cpu_output_format(&plan,route))};
+    observe(Event::VideoPipeline{cuda:route==Route::Nvenc,filter:&filter});
     let stage = Stage::create(&directory).map_err(|e| io_error(e, cancel))?;
     let output = stage.0.join("encoded.mp4");
     let mut rate = initial_bitrate(&plan, route);

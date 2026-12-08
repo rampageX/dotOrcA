@@ -58,3 +58,6 @@ S00 基线验收通过（2026-11-26）。S01 核心 CI 与 Ryzen 5800H/T600、i5
 - 用户最终要求所有配置（含语言）合并为 EXE 同级 settings.json，不再使用 config 目录。复用已有 serde_json，保留配置迁移与局部更新回归，待 CI 与实机验收。
 
 - [x] b7cbf18：候选 CI 45945456086 全部适用作业通过，用户实机验收 OK。v1.1.1 进入正式发行流程；发行门禁完成后发布。
+
+## GPU video pipeline candidate
+- 用户要求视频处理全硬件加速。独立候选先验证 NVIDIA：NVDEC CUDA frames → bwdif_cuda 2×（隔行）→ scale_cuda Lanczos/NV12/P010 → NVENC；禁止隐式 CPU 滤镜与软件解码后上传。本轮保留 QSV/AMF 旧路线并在详情明确标注 CPU 滤镜，待后续独立 GPU 路线验证。音频及封装仍 CPU。FFmpeg 9.1 源码支持上述 CUDA 滤镜；CI 仅验证命令与既有回归，RTX 4080/T600 实机待测。无硬解支持的输入明确失败，不做预编码、不自动回退。未修改正式版。

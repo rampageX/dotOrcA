@@ -627,6 +627,9 @@ fn observe(job: &mut Job, event: Event<'_>) {
             if let Some(c)=caps { note(job,message!(NvencOptions,c.max_b_frames.min(3),if c.middle_ref&&c.max_b_frames>=2{"Middle"}else{"Off"},if c.lookahead{16}else{0},if c.temporal_aq{"On"}else{"Off"})); }
             else {note(job,text::en(Msg::NvencUnknown).into());}
         },
+        Event::VideoPipeline{cuda,filter} => {
+            note(job,message!(VideoPipeline, text::en(if cuda {Msg::CudaPipeline} else {Msg::CpuFilters}),filter));
+        }
         Event::Source(source) => {
             job.source_info = Some(text::media_summary(source));
             job.source_video = text::video_summary(source);
