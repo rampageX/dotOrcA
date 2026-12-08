@@ -61,3 +61,5 @@ S00 基线验收通过（2026-11-26）。S01 核心 CI 与 Ryzen 5800H/T600、i5
 
 ## GPU video pipeline candidate
 - 用户要求视频处理全硬件加速。独立候选先验证 NVIDIA：NVDEC CUDA frames → bwdif_cuda 2×（隔行）→ scale_cuda Lanczos/NV12/P010 → NVENC；禁止隐式 CPU 滤镜与软件解码后上传。本轮保留 QSV/AMF 旧路线并在详情明确标注 CPU 滤镜，待后续独立 GPU 路线验证。音频及封装仍 CPU。FFmpeg 9.1 源码支持上述 CUDA 滤镜；CI 仅验证命令与既有回归，RTX 4080/T600 实机待测。无硬解支持的输入明确失败，不做预编码、不自动回退。未修改正式版。
+
+- [x] 候选 6ba227a 的适用 CI 作业通过（48080909160）；用户实机确认显著降低 CPU 占用及功耗并授权发行 v1.2.0。隔行/PQ/HLG 分项和 T600 未单独确认，QSV/AMF 全 GPU 路线留待后续。

@@ -17,4 +17,4 @@ GUI：CUI v1.5.0 固定上游 commit，MSVC static CRT，软件渲染。主窗�
 
 v1.1.1 配置布局：EXE 同级 settings.json 包含 language、encoding、directories、main_window、details_window。兼容 v1.1.0 五个文本文件及中间候选 JSON，旧配置验证并原子写入后仅清理已迁移文件；旧 config 目录为空才删除。局部保存保留其他字段；无新增运行时依赖。
 
-GPU 候选：NVENC 路线使用 -hwaccel cuda -hwaccel_output_format cuda；隔行先 bwdif_cuda send_field，再 scale_cuda Lanczos 转为目标 NV12/P010，passthrough=0 隔离解码帧池；严格 +cuda，禁止 CPU 自动转换。保留目标码率、色彩标签、时基及重试策略。QSV/AMF 仍为旧 CPU 滤镜路线，详情如实区分；音频及封装 CPU。实机未验收前不合并。
+v1.2.0 NVIDIA GPU 路线：NVENC 路线使用 -hwaccel cuda -hwaccel_output_format cuda；隔行先 bwdif_cuda send_field，再 scale_cuda Lanczos 转为目标 NV12/P010，passthrough=0 隔离解码帧池；严格 +cuda，禁止 CPU 自动转换。保留目标码率、色彩标签、时基及重试策略。QSV/AMF 仍为旧 CPU 滤镜路线，详情如实区分；音频及封装 CPU。用户实机反馈 CPU 负载显著下降并授权发行；隔行、PQ、HLG 分项和 T600 实机回归未单独确认。
