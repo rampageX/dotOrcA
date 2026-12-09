@@ -22,3 +22,5 @@ v1.1.0 移除性能预测、训练数据与自学习。支持简体中文/英文
 纯 Rust：cargo test --locked、cargo check --locked。GUI 需要 Windows MSVC、CMake 与固定 Rust 工具链；这些不是运行时依赖。常规 CI 单入口，手动运行执行全套回归。项目自有代码采用 [MIT License](LICENSE)，Copyright (c) 2026 rampageX。第三方代码、资源（包括 Twemoji 虎鲸图标）及外置 FFmpeg 保留各自的许可；正式发行包的完整许可文本附于 README.md 末尾；CI 产物中保留独立许可和构建证据。
 
 [项目章程](docs/CHARTER.md) · [总任务卡](docs/ROADMAP.md) · [架构](docs/ARCHITECTURE.md) · [工程规范](AGENTS.md) · [发行说明](docs/RELEASE-NOTES.md)
+
+高级压缩策略支持首轮视频预算、NVENC/QSV 峰值、VBV 缓冲与重试片长阈值；BPP 自动降低分辨率默认开启，关闭仅禁止长片自动降档，主界面最大长边始终生效。

@@ -165,17 +165,31 @@ pub(super) fn save(root: &Path, name: &str, value: &str) -> io::Result<()> {
     write_document(root,&doc)
 }
 
-pub(super) fn retry_limit(root:&Path)->io::Result<u32> {
+use orca_core::pipeline::CompressionPolicy;
+pub(super) fn policy(root:&Path)->io::Result<CompressionPolicy> {
     let doc=document(root)?;
-    match doc.get("retry_limit_minutes") {
-        None=>Ok(orca_core::pipeline::DEFAULT_RETRY_LIMIT_MINUTES),
-        Some(v)=>v.as_u64().and_then(|n|u32::try_from(n).ok()).ok_or_else(||invalid("retry_limit_minutes")),
-    }
+    let mut p=CompressionPolicy::default();
+    let number=|key:&str,default:u32| match doc.get(key) {
+        None=>Ok(default),
+        Some(v)=>v.as_u64().and_then(|n|u32::try_from(n).ok()).ok_or_else(||invalid(key)),
+    };
+    p.retry_limit_minutes=number("retry_limit_minutes",p.retry_limit_minutes)?;
+    p.video_budget_percent=number("video_budget_percent",p.video_budget_percent)?;
+    p.peak_percent=number("peak_percent",p.peak_percent)?;
+    p.vbv_percent=number("vbv_percent",p.vbv_percent)?;
+    if let Some(v)=doc.get("allow_bpp_downscale") {p.allow_bpp_downscale=v.as_bool().ok_or_else(||invalid("allow_bpp_downscale"))?;}
+    if !p.valid(){return Err(invalid("compression policy"));}
+    Ok(p)
 }
-pub(super) fn save_advanced(root:&Path,dirs:&str,minutes:u32)->io::Result<()> {
+pub(super) fn save_advanced(root:&Path,dirs:&str,p:CompressionPolicy)->io::Result<()> {
+    if !p.valid(){return Err(invalid("compression policy"));}
     let mut doc=document(root)?;
     doc.insert("directories".into(),from_legacy("directories.txt",dirs)?);
-    doc.insert("retry_limit_minutes".into(),json!(minutes));
+    doc.insert("retry_limit_minutes".into(),json!(p.retry_limit_minutes));
+    doc.insert("video_budget_percent".into(),json!(p.video_budget_percent));
+    doc.insert("peak_percent".into(),json!(p.peak_percent));
+    doc.insert("vbv_percent".into(),json!(p.vbv_percent));
+    doc.insert("allow_bpp_downscale".into(),json!(p.allow_bpp_downscale));
     write_document(root,&doc)
 }
 
@@ -204,9 +218,9 @@ mod tests {
         assert!(!legacy.exists());
         let doc:Value=serde_json::from_str(&fs::read_to_string(dir.join(DOCUMENT)).unwrap()).unwrap();
         assert_eq!(doc["language"],"zh-CN");
-        assert_eq!(retry_limit(&dir).unwrap(),10);
-        save_advanced(&dir,&dirs,0).unwrap();
-        assert_eq!(retry_limit(&dir).unwrap(),0);
+        assert_eq!(policy(&dir).unwrap().retry_limit_minutes,10);
+        save_advanced(&dir,&dirs,CompressionPolicy::strict()).unwrap();
+        assert_eq!(policy(&dir).unwrap().retry_limit_minutes,0);
         assert_eq!(doc["encoding"]["percent"],"68");
         assert_eq!(doc["main_window"]["x"],-200);
         assert_eq!(doc["directories"]["output"].as_str(),output.to_str());
@@ -223,9 +237,14 @@ mod tests {
         assert!(legacy.join("unrelated.txt").exists());
         save(&dir,LANGUAGE,"en\n").unwrap();
         assert_eq!(read(&dir,LANGUAGE).unwrap().as_deref(),Some("en\n"));
-        assert_eq!(retry_limit(&dir).unwrap(),0);
-        save_advanced(&dir,&dirs,120).unwrap();
-        assert_eq!(retry_limit(&dir).unwrap(),120);
+        assert_eq!(policy(&dir).unwrap().retry_limit_minutes,0);
+        save_advanced(&dir,&dirs,CompressionPolicy{retry_limit_minutes:120,..CompressionPolicy::default()}).unwrap();
+        assert_eq!(policy(&dir).unwrap().retry_limit_minutes,120);
+        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:90,peak_percent:110,vbv_percent:150,allow_bpp_downscale:false};
+        save_advanced(&dir,&dirs,custom).unwrap();
+        assert_eq!(policy(&dir).unwrap(),custom);
+        save_advanced(&dir,&dirs,CompressionPolicy::default()).unwrap();
+        assert_eq!(policy(&dir).unwrap(),CompressionPolicy::default());
         // A corrupt new file is not overwritten by a later save.
         fs::write(dir.join(DOCUMENT),"{bad").unwrap();
         assert!(save(&dir,"settings.txt","100 50 0 1 0\n").is_err());

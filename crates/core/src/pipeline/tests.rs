@@ -110,7 +110,7 @@ fn production_special_path_vfr_audio_and_hdr() {
         limit_bytes: 180_000,
         codec: Codec::H264,
         max_long_edge: 256,
-        retry_limit_minutes: 0,
+        policy: CompressionPolicy::strict(),
         timeout: Duration::from_secs(60),
     };
     let logs = |e: Event<'_>| match e {
@@ -134,7 +134,7 @@ fn production_special_path_vfr_audio_and_hdr() {
             limit_bytes: 300_000,
             codec,
             max_long_edge: request.max_long_edge,
-            retry_limit_minutes: request.retry_limit_minutes,
+            policy: request.policy,
             timeout: request.timeout,
         };
         let encoded=encode(&promoted_request,&mut detector,&cancel,logs).unwrap();
@@ -422,9 +422,9 @@ fn hardware_initial_rate_reserves_video_budget_only() {
         let plan=budget::plan(&info,100_000_000,Codec::Hevc,1280).unwrap();
         let percent=95;
         for route in [Route::Nvenc,Route::Qsv,Route::Amf] {
-            assert_eq!(initial_bitrate(&plan,route),(u128::from(plan.video_bps)*percent/100) as u64);
+            assert_eq!(initial_bitrate(&plan,route,CompressionPolicy::default()),(u128::from(plan.video_bps)*percent/100) as u64);
         }
-        assert_eq!(initial_bitrate(&plan,Route::Software),plan.video_bps);
+        assert_eq!(initial_bitrate(&plan,Route::Software,CompressionPolicy::default()),plan.video_bps);
         assert_eq!(plan.video_bytes+plan.audio_bytes+plan.mux_reserve_bytes,plan.limit_bytes);
     }
 }
@@ -439,13 +439,22 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
         for codec in [Codec::H264,Codec::Hevc,Codec::Av1] {
             for interlaced in [false,true] {
                 let plan=budget::plan(&info,100_000_000,codec,1280).unwrap();
-                let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1280,retry_limit_minutes:0,timeout:Duration::from_secs(30)};
+                let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1280,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(30)};
                 let clock=timeline::Clock::from_stream(plan.source).unwrap();
                 let cmd=encode_command(&request,&info,&plan,clock,interlaced,Route::Nvenc,None,plan.video_bps,destination);
                 let arg=|key:&str|cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned()).unwrap();
                 assert_eq!(arg("-hwaccel"),"cuda");
                 assert_eq!(arg("-hwaccel_output_format"),"cuda");
                 assert_eq!(arg("-pix_fmt"),"+cuda");
+                assert_eq!(arg("-maxrate:v"),percent_rate(plan.video_bps,120).to_string());
+                assert_eq!(arg("-bufsize:v"),percent_rate(plan.video_bps,200).to_string());
+                let custom=EncodeRequest{policy:CompressionPolicy{video_budget_percent:90,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false,..request.policy},..request};
+                let rate=initial_bitrate(&plan,Route::Nvenc,custom.policy);
+                assert_eq!(rate,percent_rate(plan.video_bps,90));
+                let custom_cmd=encode_command(&custom,&info,&plan,clock,interlaced,Route::Nvenc,None,rate,destination);
+                let custom_arg=|key:&str|custom_cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned()).unwrap();
+                assert_eq!(custom_arg("-maxrate:v"),percent_rate(rate,105).to_string());
+                assert_eq!(custom_arg("-bufsize:v"),percent_rate(rate,150).to_string());
                 let vf=arg("-vf");
                 assert_eq!(vf,cuda_video_filter(&plan,interlaced));
                 assert!(vf.contains("scale_cuda=1280:720:interp_algo=lanczos"));

@@ -22,6 +22,34 @@ mod windows;
 const MAX_REENCODES: usize = 2;
 pub const DEFAULT_RETRY_LIMIT_MINUTES: u32 = 10;
 
+/// Integer percentages avoid floating-point rate rounding and are persisted
+/// exactly. The policy is copied into each task at Start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompressionPolicy {
+    pub retry_limit_minutes: u32,
+    pub video_budget_percent: u32,
+    pub peak_percent: u32,
+    pub vbv_percent: u32,
+    pub allow_bpp_downscale: bool,
+}
+impl Default for CompressionPolicy {
+    fn default()->Self {
+        Self { retry_limit_minutes:DEFAULT_RETRY_LIMIT_MINUTES, video_budget_percent:95,
+            peak_percent:120, vbv_percent:200, allow_bpp_downscale:true }
+    }
+}
+impl CompressionPolicy {
+    pub fn valid(self)->bool {
+        (1..=100).contains(&self.video_budget_percent) &&
+        (100..=400).contains(&self.peak_percent) &&
+        (100..=1000).contains(&self.vbv_percent)
+    }
+    pub fn strict()->Self { Self {retry_limit_minutes:0,..Self::default()} }
+}
+fn percent_rate(rate:u64,percent:u32)->u64 {
+    (u128::from(rate)*u128::from(percent)/100).min(u128::from(u64::MAX)).max(1) as u64
+}
+
 #[derive(Debug)]
 pub struct EncodeRequest<'a> {
     pub source: &'a Path,
@@ -31,8 +59,7 @@ pub struct EncodeRequest<'a> {
     pub limit_bytes: u64,
     pub codec: Codec,
     pub max_long_edge: u32,
-    /// Zero keeps the strict capacity limit for every duration.
-    pub retry_limit_minutes: u32,
+    pub policy: CompressionPolicy,
     /// Per subprocess deadline. Preflight additionally caps its own deadline.
     pub timeout: Duration,
 }
@@ -213,10 +240,10 @@ fn nvenc_quality(caps:Option<NvencCaps>)->Vec<&'static str>{
 
 // Reserve part of the video budget for rate-control variation, particularly
 // on short clips. The mux/audio reserves and final hard cap are unchanged.
-fn initial_bitrate(plan: &Plan<'_>, route: Route) -> u64 {
+fn initial_bitrate(plan: &Plan<'_>, route: Route, policy:CompressionPolicy) -> u64 {
     if route == Route::Software { return plan.video_bps; }
     // Conservative fixed reserve, not a content-dependent prediction.
-    ((u128::from(plan.video_bps) * 95 / 100) as u64).max(1)
+    percent_rate(plan.video_bps,policy.video_budget_percent)
 }
 
 fn video_filter(plan: &Plan<'_>, interlaced: bool, pix: &str) -> String {
@@ -323,7 +350,7 @@ fn encode_command(
     // maxrate equal to the target selects unsupported CBR on older wrappers.
     if !(route == Route::Software && plan.codec == Codec::Av1) {
         let ceiling = if matches!(route,Route::Qsv|Route::Nvenc) {
-            rate.saturating_add(rate.div_ceil(5))
+            percent_rate(rate,request.policy.peak_percent)
         } else {
             rate
         };
@@ -331,7 +358,7 @@ fn encode_command(
             "-maxrate:v",
             &ceiling.to_string(),
             "-bufsize:v",
-            &rate.saturating_mul(2).to_string(),
+            &if route==Route::Software {rate.saturating_mul(2)} else {percent_rate(rate,request.policy.vbv_percent)}.to_string(),
         ]);
     }
     match route {
@@ -539,16 +566,18 @@ fn encode_inner(
 ) -> Result<Published, Error> {
     let start = Instant::now();
     check_cancel(cancel)?;
+    if !request.policy.valid() {return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::InvalidPolicy)));}
     let source_path = fs::canonicalize(request.source).map_err(|e| io_error(e, cancel))?;
     let source_meta = fs::metadata(&source_path).map_err(|e| io_error(e, cancel))?;
     let source =
         media::probe(request.ffprobe, &source_path, cancel).map_err(|e| io_error(e, cancel))?;
     observe(Event::Source(&source));
-    let plan = budget::plan(
+    let plan = budget::plan_with_bpp(
         &source,
         request.limit_bytes,
         request.codec,
         request.max_long_edge,
+        request.policy.allow_bpp_downscale,
     )
     .map_err(Error::Budget)?;
     observe(Event::Plan(&plan));
@@ -616,7 +645,7 @@ fn encode_inner(
     observe(Event::VideoPipeline{cuda:route==Route::Nvenc,filter:&filter});
     let stage = Stage::create(&directory).map_err(|e| io_error(e, cancel))?;
     let output = stage.0.join("encoded.mp4");
-    let mut rate = initial_bitrate(&plan, route);
+    let mut rate = initial_bitrate(&plan, route, request.policy);
     for reencodes in 0..=MAX_REENCODES {
         check_cancel(cancel)?;
         unchanged(&source.path, &source_meta, cancel)?;
@@ -651,12 +680,12 @@ fn encode_inner(
         if bytes == 0 {
             return Err(Error::Process(crate::text::en(crate::text::Msg::EmptyOutput).into()));
         }
-        let overage_allowed=accept_oversize(plan.duration_us,request.retry_limit_minutes,reencodes,bytes,plan.limit_bytes);
+        let overage_allowed=accept_oversize(plan.duration_us,request.policy.retry_limit_minutes,reencodes,bytes,plan.limit_bytes);
         if budget::fits(plan.limit_bytes, Some(bytes)) || overage_allowed {
             unchanged(&source.path, &source_meta, cancel)?;
             publish(&output, &destination, cancel)?;
             if overage_allowed {
-                observe(Event::OversizeAccepted{measured:bytes,limit:plan.limit_bytes,minutes:request.retry_limit_minutes});
+                observe(Event::OversizeAccepted{measured:bytes,limit:plan.limit_bytes,minutes:request.policy.retry_limit_minutes});
             }
             let elapsed = start.elapsed();
             return Ok(Published {

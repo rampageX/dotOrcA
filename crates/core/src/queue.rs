@@ -32,7 +32,7 @@ pub struct Settings {
     target: Target,
     codec: Codec,
     max_long_edge: u32,
-    retry_limit_minutes: u32,
+    policy: pipeline::CompressionPolicy,
 }
 
 impl Settings {
@@ -55,11 +55,11 @@ impl Settings {
         if max_long_edge < 2 {
             return Err(text::en(Msg::InvalidResolution));
         }
-        Ok(Self { target, codec, max_long_edge, retry_limit_minutes:pipeline::DEFAULT_RETRY_LIMIT_MINUTES })
+        Ok(Self { target, codec, max_long_edge, policy:pipeline::CompressionPolicy::default() })
     }
 
-    pub fn with_retry_limit_minutes(mut self, minutes:u32)->Self {
-        self.retry_limit_minutes=minutes;
+    pub fn with_policy(mut self, policy:pipeline::CompressionPolicy)->Self {
+        self.policy=policy;
         self
     }
 
@@ -643,6 +643,10 @@ fn observe(job: &mut Job, event: Event<'_>) {
             job.source_meta_error = None;
         }
         Event::Plan(plan) => {
+            if let Some(settings)=job.settings {
+                let p=settings.policy;
+                note(job,message!(CompressionPolicy,p.video_budget_percent,p.peak_percent,p.vbv_percent,p.retry_limit_minutes,text::en(if p.allow_bpp_downscale {Msg::Enabled} else {Msg::Disabled})));
+            }
             job.target_info = Some(text::target_summary(plan));
             if plan.low_bpp {note(job,text::en(Msg::LowBpp).into());}
             if plan.adaptive_downscale {note(job,text::en(Msg::AdaptiveScale).into());}
@@ -800,7 +804,7 @@ fn encode(
                 limit_bytes: limit,
                 codec: job.settings.expect("started job").codec,
                 max_long_edge: settings.max_long_edge,
-                retry_limit_minutes: settings.retry_limit_minutes,
+                policy: settings.policy,
                 timeout: Duration::from_secs(86_400),
         };
         let observer = |event: Event<'_>| { update.modify(|job| observe(job, event)); };

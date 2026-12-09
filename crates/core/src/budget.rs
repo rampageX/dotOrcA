@@ -60,6 +60,9 @@ fn adequate_bpp(codec:Codec,bps:u64,w:u64,h:u64,rate:Option<Rational>,interlaced
     })
 }
 pub fn plan(media: &MediaInfo, limit: u64, codec: Codec, max_long_edge: u32) -> Result<Plan<'_>, Error> {
+    plan_with_bpp(media,limit,codec,max_long_edge,true)
+}
+pub fn plan_with_bpp(media: &MediaInfo, limit: u64, codec: Codec, max_long_edge: u32, allow_bpp_downscale:bool) -> Result<Plan<'_>, Error> {
     let mut video = None;
     let mut audio_bps = Vec::new();
     let mut audio_copy = Vec::new();
@@ -124,7 +127,7 @@ pub fn plan(media: &MediaInfo, limit: u64, codec: Codec, max_long_edge: u32) -> 
     };
     let (mut width,mut height)=geometry(cap).ok_or(Error::UnknownGeometry)?;
     let mut adaptive_downscale=false;
-    if !short_video(duration) && rate.is_some() {
+    if allow_bpp_downscale && !short_video(duration) && rate.is_some() {
         for edge in [3840,2560,1920,1280,960,854,640].into_iter().filter(|&n|n<cap) {
             if adequate_bpp(codec,video_bps,width,height,rate,interlaced){break;}
             if let Some((x,y))=geometry(edge){width=x;height=y;adaptive_downscale=true;}
@@ -206,6 +209,12 @@ mod tests {
         m.streams[0].raw["field_order"]=json!("tb");
         let fields=plan(&m,120_000_000,Codec::Hevc,1280).unwrap();
         assert!(fields.width<1280 && fields.adaptive_downscale);
+        let fixed=plan_with_bpp(&m,120_000_000,Codec::Hevc,1280,false).unwrap();
+        assert_eq!((fixed.width,fixed.height),(1280,720));
+        assert!(!fixed.adaptive_downscale && fixed.low_bpp);
+        let manual=plan_with_bpp(&m,120_000_000,Codec::Hevc,1920,false).unwrap();
+        assert_eq!((manual.width,manual.height),(1920,1080));
+        assert!(!manual.adaptive_downscale);
         assert!(!short_video(SHORT_LIMIT_US+1));
     }
     #[test]

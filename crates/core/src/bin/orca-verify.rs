@@ -61,7 +61,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         limit_bytes,
         codec,
         max_long_edge,
-        retry_limit_minutes: 0,
+        policy: orca_core::pipeline::CompressionPolicy::strict(),
         timeout: Duration::from_secs(3600),
     };
     let input = [PathBuf::from(source), ffmpeg.clone(), ffprobe.clone()];

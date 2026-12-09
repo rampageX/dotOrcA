@@ -36,8 +36,9 @@ typedef struct { char mib[24],percent[24]; int32_t mode,codec,resolution; } orca
 extern int32_t orca_load_settings(orca_settings *out);
 extern int32_t orca_save_settings(const orca_settings *value);
 extern int32_t orca_get_directory(int32_t kind,char *out,size_t cap);
-extern int32_t orca_get_retry_limit(char *out,size_t cap);
-extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const char *minutes,size_t mn);
+typedef struct { char retry[12],budget[12],peak[12],vbv[12]; int32_t bpp; } orca_policy;
+extern int32_t orca_get_policy(orca_policy *out,int32_t defaults);
+extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy);
 #define DIR_CAP 131072
 #define ORCA_ADVANCED 0x1ff0
 #define DETAIL_CAP 131072
@@ -71,7 +72,7 @@ typedef struct {
     bool confirm_clear_all;
     bool advanced;
     int advanced_error;
-    char retry_minutes[12];
+    orca_policy policy;
     char output_dir[DIR_CAP],tools_dir[DIR_CAP];
     WNDPROC old_proc;
     uint32_t last_row_click;
@@ -362,7 +363,7 @@ static int apply_window_icon(HWND hwnd) {
 static void open_advanced(window_state *w) {
     orca_get_directory(0,w->output_dir,sizeof(w->output_dir));
     orca_get_directory(1,w->tools_dir,sizeof(w->tools_dir));
-    orca_get_retry_limit(w->retry_minutes,sizeof(w->retry_minutes));
+    orca_get_policy(&w->policy,0);
     w->advanced=true;w->advanced_error=0;
     cui_request_redraw(cui_app_ui(w->main_app));
 }
@@ -496,6 +497,7 @@ static void frame(cui_ctx *ui, void *user) {
     }
     if(window->advanced) {
         cui_dialog(ui,orca_label(L_ADVANCED),&window->advanced,.width=620) {
+            cui_text(ui,orca_label(L_DIR_GROUP),.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
             cui_text(ui,orca_label(L_OUTPUT_DIR));
             cui_row(ui,.width=CUI_FILL,.gap=8) {
                 cui_input(ui,"output-dir",window->output_dir,sizeof(window->output_dir),.width=CUI_FILL,.placeholder=orca_label(L_OUTPUT_HINT));
@@ -508,16 +510,38 @@ static void frame(cui_ctx *ui, void *user) {
                 if(cui_button(ui,orca_label(L_BROWSE)))browse_directory(window,window->tools_dir,sizeof(window->tools_dir));
                 cui_pop_id(ui);
             }
-            cui_input(ui,"retry-limit",window->retry_minutes,sizeof(window->retry_minutes),
-                .label=orca_label(L_RETRY_LIMIT),.suffix=orca_label(L_MINUTES),.width=CUI_FILL);
-            cui_text(ui,orca_label(L_RETRY_HELP),.width=CUI_FILL);
-            if(window->advanced_error)cui_text(ui,orca_label(window->advanced_error==2?L_RETRY_ERROR:L_DIR_ERROR),.color=CUI_COLOR_DANGER,.width=CUI_FILL);
+            cui_separator(ui);
+            cui_text(ui,orca_label(L_POLICY_GROUP),.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
+            cui_row(ui,.width=CUI_FILL,.gap=12) {
+                cui_input(ui,"video-budget",window->policy.budget,sizeof(window->policy.budget),
+                    .label=orca_label(L_VIDEO_BUDGET),.suffix="%",.width=CUI_FILL);
+                cui_input(ui,"peak-rate",window->policy.peak,sizeof(window->policy.peak),
+                    .label=orca_label(L_PEAK),.suffix="%",.width=CUI_FILL);
+            }
+            cui_row(ui,.width=CUI_FILL,.gap=12) {
+                cui_input(ui,"vbv",window->policy.vbv,sizeof(window->policy.vbv),
+                    .label=orca_label(L_VBV),.suffix="%",.width=CUI_FILL);
+                cui_input(ui,"retry-limit",window->policy.retry,sizeof(window->policy.retry),
+                    .label=orca_label(L_RETRY_LIMIT),.suffix=orca_label(L_MINUTES),.width=CUI_FILL);
+            }
+            cui_secondary(ui,orca_label(L_RETRY_HELP));
+            bool allow_bpp=window->policy.bpp!=0;
+            if(cui_checkbox(ui,orca_label(L_BPP),&allow_bpp))window->policy.bpp=allow_bpp?1:0;
+            cui_secondary(ui,orca_label(L_BPP_HELP));
+            if(window->advanced_error)
+                cui_text(ui,orca_label(window->advanced_error==2?L_POLICY_ERROR:window->advanced_error==3?L_SAVE_ERROR:L_DIR_ERROR),.color=CUI_COLOR_DANGER,.width=CUI_FILL);
             cui_dialog_footer(ui) {
+                if(cui_button(ui,orca_label(L_DEFAULTS))) {
+                    orca_get_policy(&window->policy,1);
+                    window->output_dir[0]=0;window->tools_dir[0]=0;
+                    window->advanced_error=0;
+                    cui_request_redraw(ui);
+                }
                 if(cui_button(ui,orca_label(L_CANCEL)))window->advanced=false;
                 if(cui_button(ui,orca_label(L_SAVE),.variant=CUI_BUTTON_PRIMARY)) {
-                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),window->retry_minutes,strlen(window->retry_minutes));
+                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy);
                     if(result==1)window->advanced=false;
-                    else window->advanced_error=result==2?2:1;
+                    else window->advanced_error=result==2?2:result==3?3:1;
                 }
             }
         }

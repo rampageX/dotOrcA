@@ -2,6 +2,7 @@
 //! one immutable snapshot per frame. No worker calls back into C.
 use orca_core::{
     budget::Codec,
+    pipeline::CompressionPolicy,
     localized, message,
     text::{self, Language, Msg},
     queue::{Job, Paths, Phase, Queue, Settings, Target},
@@ -15,7 +16,7 @@ struct Gui {
     notice: String,
     language: Language,
     paths: Paths,
-    retry_limit_minutes: Option<u32>,
+    policy: CompressionPolicy,
 }
 
 impl Gui {
@@ -82,8 +83,8 @@ pub extern "C" fn orca_ui_init(system_zh: i32) -> i32 {
             Err(e) => app.notice = message!(ConfigRead,e),
             Ok(None) => {}
         }
-        match config_dir().and_then(|root|config::retry_limit(&root)) {
-            Ok(minutes)=>app.retry_limit_minutes=Some(minutes),
+        match config_dir().and_then(|root|config::policy(&root)) {
+            Ok(policy)=>app.policy=policy,
             Err(e)=>app.notice=message!(ConfigRead,e),
         }
         i32::from(app.language == Language::Zh)
@@ -200,23 +201,52 @@ pub unsafe extern "C" fn orca_get_directory(kind:i32,out:*mut c_char,cap:usize) 
         i32::from(unsafe{write_text(out,cap,&s)})
     })
 }
-#[no_mangle]
-pub unsafe extern "C" fn orca_get_retry_limit(out:*mut c_char,cap:usize)->i32 {
-    boundary(|app|i32::from(unsafe{write_text(out,cap,&app.retry_limit_minutes.unwrap_or(orca_core::pipeline::DEFAULT_RETRY_LIMIT_MINUTES).to_string())}))
+#[repr(C)]
+#[derive(Clone,Copy)]
+pub struct UiPolicy {
+    retry:[c_char;12],budget:[c_char;12],peak:[c_char;12],vbv:[c_char;12],bpp:i32,
+}
+impl UiPolicy {
+    fn from_policy(p:CompressionPolicy)->Self {
+        let mut v=Self{retry:[0;12],budget:[0;12],peak:[0;12],vbv:[0;12],bpp:i32::from(p.allow_bpp_downscale)};
+        for (buf,n) in [(&mut v.retry,p.retry_limit_minutes),(&mut v.budget,p.video_budget_percent),(&mut v.peak,p.peak_percent),(&mut v.vbv,p.vbv_percent)] {
+            unsafe{write_text(buf.as_mut_ptr(),buf.len(),&n.to_string());}
+        }
+        v
+    }
+    fn parse(self)->Option<CompressionPolicy> {
+        let number=|buf:&[c_char;12]| {
+            let end=buf.iter().position(|&c|c==0)?;
+            let bytes:Vec<_>=buf[..end].iter().map(|&c|c as u8).collect();
+            if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit){return None;}
+            std::str::from_utf8(&bytes).ok()?.parse::<u32>().ok()
+        };
+        if !(0..=1).contains(&self.bpp){return None;}
+        let p=CompressionPolicy{retry_limit_minutes:number(&self.retry)?,video_budget_percent:number(&self.budget)?,
+            peak_percent:number(&self.peak)?,vbv_percent:number(&self.vbv)?,allow_bpp_downscale:self.bpp==1};
+        p.valid().then_some(p)
+    }
 }
 #[no_mangle]
-pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*const c_char,tn:usize,minutes:*const c_char,mn:usize) -> i32 {
+pub unsafe extern "C" fn orca_get_policy(out:*mut UiPolicy,defaults:i32)->i32 {
+    if out.is_null() || !out.is_aligned(){return -1;}
+    boundary(|app|{
+        unsafe{out.write(UiPolicy::from_policy(if defaults!=0{CompressionPolicy::default()}else{app.policy}));}
+        1
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*const c_char,tn:usize,value:*const UiPolicy) -> i32 {
+    if value.is_null() || !value.is_aligned(){return -1;}
     boundary(|app| {
         let out=if on==0 {""} else {match unsafe{utf8(output,on,131072)}{Ok(v)=>v,Err(_)=>return 0}};
         let tool=if tn==0 {""} else {match unsafe{utf8(tools,tn,131072)}{Ok(v)=>v,Err(_)=>return 0}};
         let Ok(paths)=parse_paths(out,tool) else{return 0;};
         if paths.tools.is_some() && paths.resolve_tools(Path::new("")).is_none(){return 0;}
-        let Ok(raw)= (unsafe{utf8(minutes,mn,10)}) else {return 2;};
-        let Ok(limit)=raw.parse::<u32>() else {return 2;};
-        if !raw.bytes().all(|c|c.is_ascii_digit()) {return 2;}
-        match config_dir().and_then(|root|config::save_advanced(&root,&format!("{out}\n{tool}\n"),limit)){
-            Ok(())=>{app.paths=paths;app.retry_limit_minutes=Some(limit);app.notice.clear();1},
-            Err(e)=>{app.notice=message!(ConfigError,e);0}
+        let Some(policy)=(unsafe{value.read()}).parse() else{return 2;};
+        match config_dir().and_then(|root|config::save_advanced(&root,&format!("{out}\n{tool}\n"),policy)){
+            Ok(())=>{app.paths=paths;app.policy=policy;app.notice.clear();1},
+            Err(e)=>{app.notice=message!(ConfigError,e);3}
         }
     })
 }
@@ -297,7 +327,7 @@ pub unsafe extern "C" fn orca_start(
                 _ => return Err(text::en(Msg::InvalidMode).into()),
             };
             let paths = app.paths.clone();
-            let settings=settings.with_retry_limit_minutes(app.retry_limit_minutes.unwrap_or(orca_core::pipeline::DEFAULT_RETRY_LIMIT_MINUTES));
+            let settings=settings.with_policy(app.policy);
             app.queue()?.start_with_paths(settings,paths)?;
             Ok::<_, String>(())
         })();
@@ -570,6 +600,11 @@ mod tests {
 
     #[test]
     fn config_values_and_paths_are_validated() {
+        let default=CompressionPolicy::default();
+        assert_eq!(UiPolicy::from_policy(default).parse(),Some(default));
+        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:88,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false};
+        assert_eq!(UiPolicy::from_policy(custom).parse(),Some(custom));
+        assert!(UiPolicy::from_policy(CompressionPolicy{peak_percent:99,..default}).parse().is_none());
         assert!(settings_valid("100","50",1,2,3));
         assert!(!settings_valid("100","50",1,2,4));
         assert!(!settings_valid("100","bad",0,1,0));
