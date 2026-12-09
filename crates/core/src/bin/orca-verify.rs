@@ -61,6 +61,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         limit_bytes,
         codec,
         max_long_edge,
+        retry_limit_minutes: 0,
         timeout: Duration::from_secs(3600),
     };
     let input = [PathBuf::from(source), ffmpeg.clone(), ffprobe.clone()];
@@ -135,6 +136,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 Event::RouteFailed { route, detail } => json!({
                     "kind": "route_failed", "encoder": route.encoder(codec), "detail": detail
                 }),
+                Event::OversizeAccepted{measured,limit,minutes} => json!({"kind":"oversize_accepted","measured_bytes":measured,"limit_bytes":limit,"retry_limit_minutes":minutes}),
                 Event::Oversize {
                     measured,
                     next_video_bps,

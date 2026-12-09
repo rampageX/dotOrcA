@@ -15,6 +15,7 @@ struct Gui {
     notice: String,
     language: Language,
     paths: Paths,
+    retry_limit_minutes: Option<u32>,
 }
 
 impl Gui {
@@ -80,6 +81,10 @@ pub extern "C" fn orca_ui_init(system_zh: i32) -> i32 {
             },
             Err(e) => app.notice = message!(ConfigRead,e),
             Ok(None) => {}
+        }
+        match config_dir().and_then(|root|config::retry_limit(&root)) {
+            Ok(minutes)=>app.retry_limit_minutes=Some(minutes),
+            Err(e)=>app.notice=message!(ConfigRead,e),
         }
         i32::from(app.language == Language::Zh)
     })
@@ -196,14 +201,21 @@ pub unsafe extern "C" fn orca_get_directory(kind:i32,out:*mut c_char,cap:usize) 
     })
 }
 #[no_mangle]
-pub unsafe extern "C" fn orca_set_directories(output:*const c_char,on:usize,tools:*const c_char,tn:usize) -> i32 {
+pub unsafe extern "C" fn orca_get_retry_limit(out:*mut c_char,cap:usize)->i32 {
+    boundary(|app|i32::from(unsafe{write_text(out,cap,&app.retry_limit_minutes.unwrap_or(orca_core::pipeline::DEFAULT_RETRY_LIMIT_MINUTES).to_string())}))
+}
+#[no_mangle]
+pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*const c_char,tn:usize,minutes:*const c_char,mn:usize) -> i32 {
     boundary(|app| {
         let out=if on==0 {""} else {match unsafe{utf8(output,on,131072)}{Ok(v)=>v,Err(_)=>return 0}};
         let tool=if tn==0 {""} else {match unsafe{utf8(tools,tn,131072)}{Ok(v)=>v,Err(_)=>return 0}};
         let Ok(paths)=parse_paths(out,tool) else{return 0;};
         if paths.tools.is_some() && paths.resolve_tools(Path::new("")).is_none(){return 0;}
-        match save_config("directories.txt",&format!("{out}\n{tool}\n")){
-            Ok(())=>{app.paths=paths;app.notice.clear();1},
+        let Ok(raw)= (unsafe{utf8(minutes,mn,10)}) else {return 2;};
+        let Ok(limit)=raw.parse::<u32>() else {return 2;};
+        if !raw.bytes().all(|c|c.is_ascii_digit()) {return 2;}
+        match config_dir().and_then(|root|config::save_advanced(&root,&format!("{out}\n{tool}\n"),limit)){
+            Ok(())=>{app.paths=paths;app.retry_limit_minutes=Some(limit);app.notice.clear();1},
             Err(e)=>{app.notice=message!(ConfigError,e);0}
         }
     })
@@ -285,6 +297,7 @@ pub unsafe extern "C" fn orca_start(
                 _ => return Err(text::en(Msg::InvalidMode).into()),
             };
             let paths = app.paths.clone();
+            let settings=settings.with_retry_limit_minutes(app.retry_limit_minutes.unwrap_or(orca_core::pipeline::DEFAULT_RETRY_LIMIT_MINUTES));
             app.queue()?.start_with_paths(settings,paths)?;
             Ok::<_, String>(())
         })();
@@ -471,6 +484,9 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         if job.phase==Phase::Encoding {if let Some(speed)=job.speed {status.push_str(&format!("  |  {}",localized!(lang,SpeedStatus,format!("{speed:.2}"))));}}
         if let (Some(bytes),Some(elapsed)) = (job.bytes,job.elapsed) {
             status.push_str(&format!("  |  {}",localized!(lang,OutputStatus,readable_size(bytes),format!("{:.1}",elapsed.as_secs_f64()))));
+            if let Some(limit)=job.target_bytes.filter(|&n|n>0 && bytes>n) {
+                status.push_str(&format!("  |  {}",localized!(lang,OversizeSaved,format!("{:.2}",(bytes-limit) as f64*100.0/limit as f64))));
+            }
         }
         unsafe {
             write_text(row.name.as_mut_ptr(), row.name.len(), &name);
@@ -505,7 +521,12 @@ fn detail_section(job: &Job, lang: Language, section: u32) -> String {
         }
         2 => {
             if let Some(path) = &job.output { lines.push(localized!(lang,SavedOutput,path.display())); }
-            if let (Some(bytes),Some(elapsed)) = (job.bytes,job.elapsed) { lines.push(localized!(lang,OutputStatus,readable_size(bytes),format!("{:.1}",elapsed.as_secs_f64()))); }
+            if let (Some(bytes),Some(elapsed)) = (job.bytes,job.elapsed) {
+                lines.push(localized!(lang,OutputStatus,readable_size(bytes),format!("{:.1}",elapsed.as_secs_f64())));
+                if let Some(limit)=job.target_bytes.filter(|&n|n>0 && bytes>n) {
+                    lines.push(localized!(lang,OversizeSaved,format!("{:.2}",(bytes-limit) as f64*100.0/limit as f64)));
+                }
+            }
             if job.output.is_some() { lines.push(job.output_info.as_deref().map_or_else(||text::literal(lang,Msg::NoOutputMeta).into(),|s|text::lines(lang,s))); }
         }
         3 => {

@@ -20,6 +20,7 @@ mod timeline;
 mod windows;
 
 const MAX_REENCODES: usize = 2;
+pub const DEFAULT_RETRY_LIMIT_MINUTES: u32 = 10;
 
 #[derive(Debug)]
 pub struct EncodeRequest<'a> {
@@ -30,6 +31,8 @@ pub struct EncodeRequest<'a> {
     pub limit_bytes: u64,
     pub codec: Codec,
     pub max_long_edge: u32,
+    /// Zero keeps the strict capacity limit for every duration.
+    pub retry_limit_minutes: u32,
     /// Per subprocess deadline. Preflight additionally caps its own deadline.
     pub timeout: Duration,
 }
@@ -73,6 +76,7 @@ pub enum Event<'a> {
         route: Route,
         detail: &'a str,
     },
+    OversizeAccepted { measured: u64, limit: u64, minutes: u32 },
     Oversize {
         measured: u64,
         next_video_bps: Option<u64>,
@@ -211,8 +215,8 @@ fn nvenc_quality(caps:Option<NvencCaps>)->Vec<&'static str>{
 // on short clips. The mux/audio reserves and final hard cap are unchanged.
 fn initial_bitrate(plan: &Plan<'_>, route: Route) -> u64 {
     if route == Route::Software { return plan.video_bps; }
-    let percent = if budget::short_video(plan.duration_us) { 95 } else { 98 };
-    ((u128::from(plan.video_bps) * percent / 100) as u64).max(1)
+    // Conservative fixed reserve, not a content-dependent prediction.
+    ((u128::from(plan.video_bps) * 95 / 100) as u64).max(1)
 }
 
 fn video_filter(plan: &Plan<'_>, interlaced: bool, pix: &str) -> String {
@@ -318,15 +322,8 @@ fn encode_command(
     // SVT selects random-access VBR from the target bitrate alone. A
     // maxrate equal to the target selects unsupported CBR on older wrappers.
     if !(route == Route::Software && plan.codec == Codec::Av1) {
-        let ceiling = if route == Route::Qsv {
+        let ceiling = if matches!(route,Route::Qsv|Route::Nvenc) {
             rate.saturating_add(rate.div_ceil(5))
-        } else if route==Route::Nvenc {
-            // A narrower peak window on short clips limits burst overshoot.
-            if budget::short_video(plan.duration_us) {
-                rate.saturating_add(rate.div_ceil(5))
-            } else {
-                rate.saturating_add(rate.saturating_mul(2)/5)
-            }
         } else {
             rate
         };
@@ -528,6 +525,11 @@ pub fn encode_with_progress(
     encode_inner(request, detector, cancel, observe, progress)
 }
 
+// Only a successful nonempty first pass may bypass the size ceiling.
+fn accept_oversize(duration_us:u64,minutes:u32,pass:usize,bytes:u64,limit:u64)->bool {
+    minutes!=0 && duration_us>u64::from(minutes)*60_000_000 && pass==0 && bytes>limit && bytes>0
+}
+
 fn encode_inner(
     request: &EncodeRequest<'_>,
     detector: &mut Detector,
@@ -649,9 +651,13 @@ fn encode_inner(
         if bytes == 0 {
             return Err(Error::Process(crate::text::en(crate::text::Msg::EmptyOutput).into()));
         }
-        if budget::fits(plan.limit_bytes, Some(bytes)) {
+        let overage_allowed=accept_oversize(plan.duration_us,request.retry_limit_minutes,reencodes,bytes,plan.limit_bytes);
+        if budget::fits(plan.limit_bytes, Some(bytes)) || overage_allowed {
             unchanged(&source.path, &source_meta, cancel)?;
             publish(&output, &destination, cancel)?;
+            if overage_allowed {
+                observe(Event::OversizeAccepted{measured:bytes,limit:plan.limit_bytes,minutes:request.retry_limit_minutes});
+            }
             let elapsed = start.elapsed();
             return Ok(Published {
                 path: destination,

@@ -4,7 +4,7 @@ use std::ffi::CStr;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language { #[default] En, Zh }
 #[derive(Clone, Copy)]
-pub enum Msg { PositiveMiB, PercentRange, InvalidResolution, WorkerStopped, AbsolutePath, WorkerUnavailable, WaitStop, QueueFull, IdExhausted, WaitClear, QueueUnavailable, ResetFinished, CancelBefore, SoftwareFallback, RouteReason, NoCompatible, Preflight, EncoderFailed, Oversize, SourceEmpty, ZeroLimit, MakeOutput, MissingTool, OutputMetadata, CancelDuring, SourceWithin, SourceRetained, Exists, ExistsRetained, ProcessFailed, HardwareUnavailable, AccessDenied, LogFailed, Unknown, UnknownDepth, UnknownFps, UnknownPixel, Bwdif, OriginalCadence, Depth, Fps, TargetSummary, Container, Video, Color, Audio, Subtitle, LocateExe, ExeDirectory, StartQueue, InvalidLength, InvalidUtf8, WholeTarget, InvalidCodec, InvalidMode, QueueSummary, Clearing, Reading, DiagnosticShort, Queued, WaitingWorker, Inspecting, Checking, Encoding, Validating, Retrying, Cancelling, Saved, Skipped, Failed, Cancelled, SourceStatus, SizeUnknown, TargetStatus, MaxStatus, OriginalRetained, SettingsStart, RetryStatus, OutputStatus, ErrorHeader, Failure, SkipDetail, SourceSize, SourcePath, NoSourceMeta, Planned, Destination, SavedOutput, NoOutputMeta, NotAvailable, ConfigError, ConfigRead, NoTimeBase, TimeBaseLarge, EmptyOutput, MissingStreams, MissingFormat, InvalidStream, NotRegular, ProbeLimit, DetectCancelled, AbsoluteFfmpeg, AbsoluteExe, ExeExtension, CancelledLaunch, StdoutPanic, StderrPanic, DiskFull, InvalidDestination, SourceChanged, DynamicHdr, CapacityExceeded, UnsupportedMedia, UnknownDuration, UnsupportedStreams, UnknownGeometry, UnknownChannels, InsufficientCapacity, RateOverflow, NoRoute, IoError, EncodingToolQuery, ProbeError, HardwareNotListed, AdapterAbsent, SuspendedThreads, InitialThread, ThreadOwner, SuspendCount, LowBpp, AdaptiveScale, SpeedStatus, NvencNo10Bit, NvencOptions, NvencUnknown, VideoBrief, SourceMetadata, Progressive, Interlaced, MetadataReading, AttemptRate, VideoPipeline, CudaPipeline, CpuFilters }
+pub enum Msg { PositiveMiB, PercentRange, InvalidResolution, WorkerStopped, AbsolutePath, WorkerUnavailable, WaitStop, QueueFull, IdExhausted, WaitClear, QueueUnavailable, ResetFinished, CancelBefore, SoftwareFallback, RouteReason, NoCompatible, Preflight, EncoderFailed, Oversize, SourceEmpty, ZeroLimit, MakeOutput, MissingTool, OutputMetadata, CancelDuring, SourceWithin, SourceRetained, Exists, ExistsRetained, ProcessFailed, HardwareUnavailable, AccessDenied, LogFailed, Unknown, UnknownDepth, UnknownFps, UnknownPixel, Bwdif, OriginalCadence, Depth, Fps, TargetSummary, Container, Video, Color, Audio, Subtitle, LocateExe, ExeDirectory, StartQueue, InvalidLength, InvalidUtf8, WholeTarget, InvalidCodec, InvalidMode, QueueSummary, Clearing, Reading, DiagnosticShort, Queued, WaitingWorker, Inspecting, Checking, Encoding, Validating, Retrying, Cancelling, Saved, Skipped, Failed, Cancelled, SourceStatus, SizeUnknown, TargetStatus, MaxStatus, OriginalRetained, SettingsStart, RetryStatus, OutputStatus, ErrorHeader, Failure, SkipDetail, SourceSize, SourcePath, NoSourceMeta, Planned, Destination, SavedOutput, NoOutputMeta, NotAvailable, ConfigError, ConfigRead, NoTimeBase, TimeBaseLarge, EmptyOutput, MissingStreams, MissingFormat, InvalidStream, NotRegular, ProbeLimit, DetectCancelled, AbsoluteFfmpeg, AbsoluteExe, ExeExtension, CancelledLaunch, StdoutPanic, StderrPanic, DiskFull, InvalidDestination, SourceChanged, DynamicHdr, CapacityExceeded, UnsupportedMedia, UnknownDuration, UnsupportedStreams, UnknownGeometry, UnknownChannels, InsufficientCapacity, RateOverflow, NoRoute, IoError, EncodingToolQuery, ProbeError, HardwareNotListed, AdapterAbsent, SuspendedThreads, InitialThread, ThreadOwner, SuspendCount, LowBpp, AdaptiveScale, SpeedStatus, NvencNo10Bit, NvencOptions, NvencUnknown, VideoBrief, SourceMetadata, Progressive, Interlaced, MetadataReading, AttemptRate, VideoPipeline, CudaPipeline, CpuFilters, OversizeAccepted, OversizeSaved }
 const MESSAGES: &[(&str, &str)] = &[
     ("Enter a positive whole number of MiB within range.", "请输入范围内的正整数 MiB。"),
     ("Enter a whole percentage from 1 to 100.", "请输入 1 至 100 的整数百分比。"),
@@ -150,6 +150,8 @@ const MESSAGES: &[(&str, &str)] = &[
     ("Video pipeline: {} | {}", "视频处理路线：{} | {}"),
     ("NVDEC → CUDA → NVENC", "NVDEC → CUDA → NVENC"),
     ("CPU video filters", "CPU 视频滤镜"),
+    ("Source exceeds {} minutes: no retry; saved {} bytes (target {} bytes, +{}%).", "片长超过 {} 分钟：不重试，已保存 {} 字节（目标 {} 字节，超出 {}%）。"),
+    ("Over target +{}% (no retry)", "超出目标 {}%（未重试）"),
 ];
 const LABELS: &[(&CStr, &CStr)] = &[
     (c"Details", c"详情"),
@@ -195,6 +197,10 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"Save", c"保存"),
     (c"Use absolute directory paths. FFmpeg directory must contain both tools.", c"请输入绝对目录路径，FFmpeg 目录必须包含两个工具。"),
     (c"Browse", c"浏览"),
+    (c"No retry for source duration over", c"片长超过以下时间不再重试"),
+    (c"min", c"分钟"),
+    (c"0: no duration limit (strict target); longer clips may exceed the target.", c"0：不限制重试片长（严格容量）；超过设定片长可能超出目标。"),
+    (c"Enter a nonnegative whole number of minutes.", c"请输入非负整数分钟数。"),
 ];
 pub fn label(lang: Language, id: u32) -> &'static CStr { let pair = LABELS.get(id as usize).copied().unwrap_or((c"", c"")); if lang == Language::Zh { pair.1 } else { pair.0 } }
 pub fn literal(lang: Language, key: Msg) -> &'static str { let p = MESSAGES[key as usize]; if lang == Language::Zh { p.1 } else { p.0 } }

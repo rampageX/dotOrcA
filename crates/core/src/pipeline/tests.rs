@@ -110,6 +110,7 @@ fn production_special_path_vfr_audio_and_hdr() {
         limit_bytes: 180_000,
         codec: Codec::H264,
         max_long_edge: 256,
+        retry_limit_minutes: 0,
         timeout: Duration::from_secs(60),
     };
     let logs = |e: Event<'_>| match e {
@@ -133,6 +134,7 @@ fn production_special_path_vfr_audio_and_hdr() {
             limit_bytes: 300_000,
             codec,
             max_long_edge: request.max_long_edge,
+            retry_limit_minutes: request.retry_limit_minutes,
             timeout: request.timeout,
         };
         let encoded=encode(&promoted_request,&mut detector,&cancel,logs).unwrap();
@@ -418,7 +420,7 @@ fn hardware_initial_rate_reserves_video_budget_only() {
     for duration in [30_000_000,600_000_000,600_000_001,3_600_000_000] {
         info.duration_us=Some(duration);
         let plan=budget::plan(&info,100_000_000,Codec::Hevc,1280).unwrap();
-        let percent=if duration<=600_000_000{95}else{98};
+        let percent=95;
         for route in [Route::Nvenc,Route::Qsv,Route::Amf] {
             assert_eq!(initial_bitrate(&plan,route),(u128::from(plan.video_bps)*percent/100) as u64);
         }
@@ -437,7 +439,7 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
         for codec in [Codec::H264,Codec::Hevc,Codec::Av1] {
             for interlaced in [false,true] {
                 let plan=budget::plan(&info,100_000_000,codec,1280).unwrap();
-                let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1280,timeout:Duration::from_secs(30)};
+                let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1280,retry_limit_minutes:0,timeout:Duration::from_secs(30)};
                 let clock=timeline::Clock::from_stream(plan.source).unwrap();
                 let cmd=encode_command(&request,&info,&plan,clock,interlaced,Route::Nvenc,None,plan.video_bps,destination);
                 let arg=|key:&str|cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned()).unwrap();
@@ -453,4 +455,19 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
             }
         }
     }
+}
+
+#[test]
+fn duration_retry_exception_is_strictly_above_limit_and_first_pass_only() {
+    let limit=1_000_000;
+    let longer=600_000_001;
+    assert_eq!(DEFAULT_RETRY_LIMIT_MINUTES,10);
+    assert!(!accept_oversize(600_000_000,10,0,limit+1,limit));
+    assert!(accept_oversize(longer,10,0,limit+1,limit));
+    assert!(!accept_oversize(longer,10,0,limit,limit));
+    assert!(!accept_oversize(longer,10,0,0,limit));
+    assert!(!accept_oversize(longer,10,1,limit+1,limit));
+    assert!(!accept_oversize(u64::MAX,0,0,limit+1,limit));
+    assert!(!accept_oversize(longer,120,0,limit+1,limit));
+    assert!(accept_oversize(u64::MAX,u32::MAX,0,limit+1,limit));
 }

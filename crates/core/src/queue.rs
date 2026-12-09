@@ -32,6 +32,7 @@ pub struct Settings {
     target: Target,
     codec: Codec,
     max_long_edge: u32,
+    retry_limit_minutes: u32,
 }
 
 impl Settings {
@@ -54,7 +55,12 @@ impl Settings {
         if max_long_edge < 2 {
             return Err(text::en(Msg::InvalidResolution));
         }
-        Ok(Self { target, codec, max_long_edge })
+        Ok(Self { target, codec, max_long_edge, retry_limit_minutes:pipeline::DEFAULT_RETRY_LIMIT_MINUTES })
+    }
+
+    pub fn with_retry_limit_minutes(mut self, minutes:u32)->Self {
+        self.retry_limit_minutes=minutes;
+        self
     }
 
     pub fn target(self) -> Target {
@@ -697,6 +703,9 @@ fn observe(job: &mut Job, event: Event<'_>) {
             job.encoder_error = Some(detail.to_owned());
             note(job, message!(EncoderFailed, route.encoder(job.settings.expect("started job").codec)));
         }
+        Event::OversizeAccepted{measured,limit,minutes} => {
+            note(job,message!(OversizeAccepted,minutes,measured,limit,format!("{:.2}",(measured-limit) as f64*100.0/limit as f64)));
+        }
         Event::Oversize {
             measured,
             next_video_bps,
@@ -790,7 +799,8 @@ fn encode(
                 ffprobe: &ffprobe,
                 limit_bytes: limit,
                 codec: job.settings.expect("started job").codec,
-                max_long_edge: job.settings.expect("started job").max_long_edge,
+                max_long_edge: settings.max_long_edge,
+                retry_limit_minutes: settings.retry_limit_minutes,
                 timeout: Duration::from_secs(86_400),
         };
         let observer = |event: Event<'_>| { update.modify(|job| observe(job, event)); };
