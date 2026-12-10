@@ -84,7 +84,7 @@ pub enum Error {
 #[derive(Debug)]
 pub enum Event<'a> {
     NvencOptions{caps:Option<NvencCaps>,enabled:bool},
-    VideoPipeline { cuda: bool, nvdec_supported: Option<bool>, filter: &'a str },
+    VideoPipeline { route: Route, cuda: bool, nvdec_supported: Option<bool>, filter: &'a str },
     Source(&'a MediaInfo),
     Plan(&'a budget::Plan<'a>),
     Decision(&'a Decision<'a>),
@@ -653,7 +653,7 @@ fn encode_inner(
     let nvdec_supported=if route==Route::Nvenc {detector.nvdec_support(&hardware,plan.source)}else{None};
     let filter=if route==Route::Nvenc {nvenc_video_filter(&plan,interlaced,nvdec_supported)}
         else {video_filter(&plan,interlaced,cpu_output_format(&plan,route))};
-    observe(Event::VideoPipeline{cuda:route==Route::Nvenc,nvdec_supported,filter:&filter});
+    observe(Event::VideoPipeline{route,cuda:route==Route::Nvenc,nvdec_supported,filter:&filter});
     let stage = Stage::create(&directory).map_err(|e| io_error(e, cancel))?;
     let output = stage.0.join("encoded.mp4");
     let mut rate = initial_bitrate(&plan, route, request.policy);

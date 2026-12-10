@@ -465,6 +465,7 @@ pub struct Row {
     // Bit 0: can cancel; bit 1: terminal row (can reset); bit 2: cancelled.
     flags: u32,
     percent: i32,
+    video_acceleration: u32,
     name: [c_char; 1024],
     status: [c_char; 512],
     video: [c_char; 512],
@@ -483,6 +484,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
             id: job.id,
             flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2),
             percent: job.progress_percent.map_or(-1, i32::from),
+            video_acceleration: job.video_acceleration as u32,
             name: [0; 1024],
             status: [0; 512],
             video: [0; 512],

@@ -128,6 +128,28 @@ impl Paths {
     }
 }
 
+/// Video processing path, not GPU utilization. The strict CUDA path cannot
+/// produce video progress using CPU filters, even when the caps query is unknown.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoAcceleration {
+    #[default]
+    Unknown = 0,
+    FullGpu = 1,
+    Mixed = 2,
+    Cpu = 3,
+}
+impl VideoAcceleration {
+    fn for_route(route:crate::decision::Route,nvdec_supported:Option<bool>)->Self {
+        use crate::decision::Route;
+        match route {
+            Route::Nvenc if nvdec_supported!=Some(false)=>Self::FullGpu,
+            Route::Nvenc|Route::Qsv|Route::Amf=>Self::Mixed,
+            Route::Software=>Self::Cpu,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Job {
     pub id: u32,
@@ -143,6 +165,7 @@ pub struct Job {
     pub phase: Phase,
     pub encoder: Option<&'static str>,
     pub progress_percent: Option<u8>,
+    pub video_acceleration: VideoAcceleration,
     pub speed: Option<f64>,
     pub output: Option<PathBuf>,
     pub bytes: Option<u64>,
@@ -175,6 +198,7 @@ impl Job {
             phase: Phase::Waiting,
             encoder: None,
             progress_percent: None,
+            video_acceleration: VideoAcceleration::Unknown,
             speed: None,
             output: None,
             bytes: None,
@@ -633,7 +657,8 @@ fn observe(job: &mut Job, event: Event<'_>) {
             if let Some(c)=caps { note(job,message!(NvencOptions,c.max_b_frames.min(3),if c.middle_ref&&c.max_b_frames>=2{"Middle"}else{"Off"},if c.lookahead{16}else{0},if c.temporal_aq{"On"}else{"Off"})); }
             else {note(job,text::en(Msg::NvencUnknown).into());}
         },
-        Event::VideoPipeline{cuda,nvdec_supported,filter} => {
+        Event::VideoPipeline{route,cuda,nvdec_supported,filter} => {
+            job.video_acceleration=VideoAcceleration::for_route(route,nvdec_supported);
             let label=if !cuda {Msg::CpuFilters}else{match nvdec_supported {
                 Some(true)=>Msg::CudaPipeline,Some(false)=>Msg::HybridCudaPipeline,None=>Msg::UnknownCudaPipeline,
             }};
@@ -973,6 +998,29 @@ mod tests {
         sync::{mpsc, Mutex},
         time::Instant,
     };
+
+    #[test]
+    fn video_acceleration_follows_per_job_route_and_reset() {
+        use crate::decision::Route;
+        let mut a=Job::waiting(1,Path::new("one.mp4"));
+        let mut b=Job::waiting(2,Path::new("two.mp4"));
+        assert_eq!(a.video_acceleration,VideoAcceleration::Unknown);
+        observe(&mut a,Event::VideoPipeline{route:Route::Nvenc,cuda:true,nvdec_supported:Some(true),filter:"scale_cuda"});
+        observe(&mut b,Event::VideoPipeline{route:Route::Nvenc,cuda:true,nvdec_supported:Some(false),filter:"hwupload_cuda,scale_cuda"});
+        assert_eq!(a.video_acceleration,VideoAcceleration::FullGpu);
+        assert_eq!(b.video_acceleration,VideoAcceleration::Mixed);
+        for (route,caps,expected) in [
+            (Route::Nvenc,None,VideoAcceleration::FullGpu),
+            (Route::Qsv,None,VideoAcceleration::Mixed),
+            (Route::Amf,None,VideoAcceleration::Mixed),
+            (Route::Software,None,VideoAcceleration::Cpu),
+        ] {
+            observe(&mut a,Event::VideoPipeline{route,cuda:route==Route::Nvenc,nvdec_supported:caps,filter:"fixture"});
+            assert_eq!(a.video_acceleration,expected);
+            assert_eq!(b.video_acceleration,VideoAcceleration::Mixed);
+        }
+        assert_eq!(Job::waiting(3,&a.source).video_acceleration,VideoAcceleration::Unknown);
+    }
 
     #[test]
     fn session_log_retains_thirty_and_separates_task_ids() {

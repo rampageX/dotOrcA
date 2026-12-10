@@ -16,6 +16,7 @@ typedef struct {
     uint32_t id;
     uint32_t flags;
     int32_t percent;
+    uint32_t video_acceleration;
     char name[1024];
     char status[512];
     char video[512];
@@ -335,8 +336,16 @@ static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect
         if(job.video[0]) cui_text(ui,job.video,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
         cui_secondary(ui, job.status);
         if (job.percent >= 0) {
+            /* Keep the original green for strict GPU video processing.
+               Warning = CPU/GPU mixture, danger = CPU video route. */
+            cui_tone tone=CUI_TONE_NEUTRAL;
+            switch(job.video_acceleration) {
+                case 1: tone=CUI_TONE_SUCCESS; break;
+                case 2: tone=CUI_TONE_WARNING; break;
+                case 3: tone=CUI_TONE_DANGER; break;
+            }
             cui_progress(ui, (float)job.percent / 100.0f, .width = CUI_FILL,
-                         .label = orca_label(L_ENCODE_PASS), .show_value = true);
+                         .label = orca_label(L_ENCODE_PASS), .show_value = true,.tone=tone);
         }
     }
     if (!button_hit && !window->confirm_clear_all && !window->advanced &&
