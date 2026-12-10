@@ -441,7 +441,7 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 let plan=budget::plan(&info,100_000_000,codec,1280).unwrap();
                 let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1280,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(30)};
                 let clock=timeline::Clock::from_stream(plan.source).unwrap();
-                let cmd=encode_command(&request,&info,&plan,clock,interlaced,Route::Nvenc,None,plan.video_bps,destination);
+                let cmd=encode_command(&request,&info,&plan,clock,interlaced,Route::Nvenc,None,Some(true),plan.video_bps,destination);
                 let arg=|key:&str|cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned()).unwrap();
                 assert_eq!(arg("-hwaccel"),"cuda");
                 assert_eq!(arg("-hwaccel_output_format"),"cuda");
@@ -451,7 +451,7 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 let custom=EncodeRequest{policy:CompressionPolicy{video_budget_percent:90,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false,..request.policy},..request};
                 let rate=initial_bitrate(&plan,Route::Nvenc,custom.policy);
                 assert_eq!(rate,percent_rate(plan.video_bps,90));
-                let custom_cmd=encode_command(&custom,&info,&plan,clock,interlaced,Route::Nvenc,None,rate,destination);
+                let custom_cmd=encode_command(&custom,&info,&plan,clock,interlaced,Route::Nvenc,None,Some(true),rate,destination);
                 let custom_arg=|key:&str|custom_cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned()).unwrap();
                 assert_eq!(custom_arg("-maxrate:v"),percent_rate(rate,105).to_string());
                 assert_eq!(custom_arg("-bufsize:v"),percent_rate(rate,150).to_string());
@@ -461,6 +461,21 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 assert_eq!(vf.starts_with("bwdif_cuda=mode=send_field:"),interlaced);
                 assert!(vf.contains(if plan.output_depth()==Some(10){":format=p010le:"}else{":format=nv12:"}));
                 assert!(!vf.contains("hwdownload")&&!vf.contains("hwupload")&&!vf.contains("bwdif=")&&!vf.contains("scale="));
+                for support in [Some(false),None] {
+                    let hybrid=encode_command(&custom,&info,&plan,clock,interlaced,Route::Nvenc,None,support,rate,destination);
+                    let arg=|key:&str|hybrid.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned());
+                    assert_eq!(arg("-c:v").as_deref(),Some(Route::Nvenc.encoder(codec)));
+                    assert_eq!(arg("-pix_fmt").as_deref(),Some("+cuda"));
+                    if support==Some(false) {
+                        assert_eq!(arg("-hwaccel").as_deref(),Some("none"));
+                        assert!(arg("-hwaccel_output_format").is_none());
+                        assert_eq!(arg("-vf").unwrap(),format!("hwupload_cuda=device=0,{vf}"));
+                    } else {
+                        assert_eq!(arg("-hwaccel").as_deref(),Some("cuda"));
+                        assert_eq!(arg("-hwaccel_device").as_deref(),Some("0"));
+                        assert_eq!(arg("-vf").unwrap(),vf);
+                    }
+                }
             }
         }
     }

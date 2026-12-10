@@ -87,7 +87,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 Event::NvencOptions{caps,enabled} => json!({"kind":"nvenc_caps","enabled":enabled,
                     "caps":caps.map(|c|json!({"max_b_frames":c.max_b_frames,"middle_ref":c.middle_ref,
                         "lookahead":c.lookahead,"temporal_aq":c.temporal_aq,"ten_bit":c.ten_bit}))}),
-                Event::VideoPipeline{cuda,filter} => json!({"kind":"video_pipeline","cuda":cuda,"filter":filter}),
+                Event::VideoPipeline{cuda,nvdec_supported,filter} => json!({"kind":"video_pipeline","cuda":cuda,"nvdec_supported":nvdec_supported,"cpu_decode":cuda&&nvdec_supported==Some(false),"filter":filter}),
                 Event::Source(_) => json!({"kind": "source_metadata"}),
                 Event::Plan(_) => json!({"kind": "capacity_plan"}),
                 Event::Decision(decision) => {

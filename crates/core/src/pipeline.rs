@@ -84,7 +84,7 @@ pub enum Error {
 #[derive(Debug)]
 pub enum Event<'a> {
     NvencOptions{caps:Option<NvencCaps>,enabled:bool},
-    VideoPipeline { cuda: bool, filter: &'a str },
+    VideoPipeline { cuda: bool, nvdec_supported: Option<bool>, filter: &'a str },
     Source(&'a MediaInfo),
     Plan(&'a budget::Plan<'a>),
     Decision(&'a Decision<'a>),
@@ -279,6 +279,11 @@ fn cuda_video_filter(plan: &Plan<'_>, interlaced: bool) -> String {
         plan.width, plan.height)
 }
 
+fn nvenc_video_filter(plan:&Plan<'_>,interlaced:bool,nvdec_supported:Option<bool>)->String {
+    let filters=cuda_video_filter(plan,interlaced);
+    if nvdec_supported==Some(false) {format!("hwupload_cuda=device=0,{filters}")}else{filters}
+}
+
 fn cpu_output_format(plan: &Plan<'_>, route: Route) -> &'static str {
     let planar = route == Route::Software || route == Route::Amf;
     match (plan.output_depth(), planar) {
@@ -297,11 +302,12 @@ fn encode_command(
     interlaced: bool,
     route: Route,
     nvenc_caps: Option<NvencCaps>,
+    nvdec_supported: Option<bool>,
     rate: u64,
     path: &Path,
 ) -> Request {
     let (pix,filter) = if route == Route::Nvenc {
-        ("cuda",cuda_video_filter(plan,interlaced))
+        ("cuda",nvenc_video_filter(plan,interlaced,nvdec_supported))
     } else {
         let pix=cpu_output_format(plan,route);
         (pix,video_filter(plan,interlaced,pix))
@@ -324,7 +330,11 @@ fn encode_command(
             "-noautorotate",
         ]);
     if route == Route::Nvenc {
-        cmd=cmd.args(["-hwaccel","cuda","-hwaccel_output_format","cuda"]);
+        if nvdec_supported==Some(false) {
+            cmd=cmd.args(["-hwaccel","none"]);
+        }else{
+            cmd=cmd.args(["-hwaccel","cuda","-hwaccel_device","0","-hwaccel_output_format","cuda"]);
+        }
     } else if route != Route::Software {
         cmd=cmd.args(["-hwaccel","auto"]);
     }
@@ -640,9 +650,10 @@ fn encode_inner(
         return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::NvencNo10Bit)));
     }
     observe(Event::NvencOptions{caps:nvenc_caps,enabled:route==Route::Nvenc});
-    let filter=if route==Route::Nvenc {cuda_video_filter(&plan,interlaced)}
+    let nvdec_supported=if route==Route::Nvenc {detector.nvdec_support(&hardware,plan.source)}else{None};
+    let filter=if route==Route::Nvenc {nvenc_video_filter(&plan,interlaced,nvdec_supported)}
         else {video_filter(&plan,interlaced,cpu_output_format(&plan,route))};
-    observe(Event::VideoPipeline{cuda:route==Route::Nvenc,filter:&filter});
+    observe(Event::VideoPipeline{cuda:route==Route::Nvenc,nvdec_supported,filter:&filter});
     let stage = Stage::create(&directory).map_err(|e| io_error(e, cancel))?;
     let output = stage.0.join("encoded.mp4");
     let mut rate = initial_bitrate(&plan, route, request.policy);
@@ -655,7 +666,7 @@ fn encode_inner(
             video_bps: rate,
         });
         let mut command = encode_command(
-            request, &source, &plan, clock, interlaced, route, nvenc_caps, rate, &output,
+            request, &source, &plan, clock, interlaced, route, nvenc_caps, nvdec_supported, rate, &output,
         );
         let encoder = route.encoder(plan.codec);
         let result = if let Some(report) = progress {

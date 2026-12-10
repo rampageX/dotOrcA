@@ -89,10 +89,31 @@ impl NvencCaps {
             temporal_aq:self.temporal_aq&&other.temporal_aq, ten_bit:self.ten_bit&&other.ten_bit }
     }
 }
+// Values match the pinned NVIDIA SDK 12.1 cuvid header. Only known
+// pixel-format families are mapped; unknown metadata is not a negative result.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct DecodeKey {codec:u32,chroma:u32,depth_minus8:u32,width:u64,height:u64}
+impl DecodeKey {
+    fn from_stream(s:&crate::media::Stream)->Option<Self> {
+        let codec=match s.codec.as_deref()? {
+            "mpeg1video"=>0,"mpeg2video"=>1,"mpeg4"=>2,"vc1"|"wmv3"=>3,
+            "h264"=>4,"mjpeg"=>5,"hevc"=>8,"vp8"=>9,"vp9"=>10,"av1"=>11,_=>return None,
+        };
+        let pix=s.pixel_format.as_deref()?;
+        let chroma=if pix.starts_with("yuv420")||pix.starts_with("yuvj420")||matches!(pix,"nv12"|"nv21"|"p010le"|"p012le"|"p016le"){1}
+            else if pix.starts_with("yuv422")||pix.starts_with("yuvj422")||matches!(pix,"nv16"|"p210le"|"p212le"|"p216le"){2}
+            else if pix.starts_with("yuv444")||pix.starts_with("yuvj444"){3}
+            else if pix.starts_with("gray"){0}else{return None;};
+        let depth_minus8=u32::try_from(s.bit_depth?.checked_sub(8)?).ok()?;
+        let coded=|key:&str,fallback:Option<u64>|s.raw[key].as_u64().or_else(||s.raw[key].as_str()?.parse().ok()).filter(|&n|n>0).or(fallback);
+        Some(Self{codec,chroma,depth_minus8,width:coded("coded_width",s.width)?,height:coded("coded_height",s.height)?})
+    }
+}
 #[derive(Default)]
 pub struct Detector {
     cache:Option<(Fingerprint,Instant,Report)>,
     nvenc_cache:Option<(Fingerprint,Vec<(crate::budget::Codec,NvencCaps)>)>,
+    nvdec_cache:Option<(Fingerprint,Vec<(DecodeKey,bool)>)>,
 }
 
 const ENCODERS:[(&str,u8);18]=[
@@ -132,6 +153,33 @@ fn try_encoder(exe:&Path,name:&str,bits:u8,cancel:&AtomicBool)->io::Result<Capab
     Ok(Capability{encoder:name.into(),bit_depth:bits,evidence,diagnostic})
 }
 impl Detector{
+    /// Query the exact source format on CUDA device 0, matching FFmpeg's
+    /// explicitly selected device. No decoder session or trial frames.
+    pub(crate) fn nvdec_support(&mut self,report:&Report,stream:&crate::media::Stream)->Option<bool>{
+        let source=DecodeKey::from_stream(stream)?;
+        let key=Fingerprint{tool:report.tool.clone(),version:report.tool_version.clone(),inventory:report.inventory.clone()};
+        let cacheable=key.inventory.adapter_scan_complete && key.tool.modified.is_some() &&
+            !key.inventory.adapters.is_empty() &&
+            key.inventory.adapters.iter().all(|a|a.instance_id.is_some()&&a.driver_version.is_some());
+        if self.nvdec_cache.as_ref().is_some_and(|(old,_)|old!=&key){self.nvdec_cache=None;}
+        if cacheable {
+            if let Some((_,values))=&self.nvdec_cache {
+                if let Some((_,supported))=values.iter().find(|(s,_)|*s==source){return Some(*supported);}
+            }
+        }
+        #[cfg(all(windows,target_arch="x86_64"))]
+        let answer=nvenc_caps::query_decode(source);
+        #[cfg(not(all(windows,target_arch="x86_64")))]
+        let answer:Option<bool>=None;
+        if cacheable {
+            if let Some(answer)=answer {
+                let values=&mut self.nvdec_cache.get_or_insert_with(||(key,Vec::new())).1;
+                if values.len()>=128 {values.clear();}
+                values.push((source,answer));
+            }
+        }
+        answer
+    }
     /// Query the driver without initializing an encoder or encoding any frames.
     /// Cache positive answers against the tool and current driver inventory.
     pub(crate) fn nvenc_caps(&mut self,report:&Report,codec:crate::budget::Codec)->Option<NvencCaps>{
@@ -226,4 +274,15 @@ mod tests{
     use super::*;
     #[test]fn exact_encoder_match(){assert!(listed(" V....D hevc_nvenc NVIDIA","hevc_nvenc"));assert!(!listed(" V....D hevc_nvenc_test","hevc_nvenc"));assert!(!listed(" A....D hevc_nvenc","hevc_nvenc"));}
     #[test]fn verified_requires_actual_frames(){assert!(completed("frame=3\r\nprogress=end\r\n"));assert!(!completed("frame=0\nprogress=end\n"));assert!(!completed("frame=3\nprogress=continue\n"));}
+}
+
+#[cfg(test)]
+#[test]
+fn decoder_query_keys_distinguish_input_codec_depth_chroma_and_coded_size(){
+    let info=crate::media::parse("source".into(),br#"{"format":{"duration":"1"},"streams":[{"codec_type":"video","codec_name":"av1","width":1920,"height":1080,"coded_width":1920,"coded_height":1088,"pix_fmt":"yuv420p10le"}]}"#).unwrap();
+    let mut s=info.streams[0].clone();
+    assert_eq!(DecodeKey::from_stream(&s),Some(DecodeKey{codec:11,chroma:1,depth_minus8:2,width:1920,height:1088}));
+    s.codec=Some("hevc".into());assert_eq!(DecodeKey::from_stream(&s).unwrap().codec,8);
+    s.pixel_format=Some("yuv422p10le".into());assert_eq!(DecodeKey::from_stream(&s).unwrap().chroma,2);
+    s.bit_depth=None;assert_eq!(DecodeKey::from_stream(&s),None);
 }

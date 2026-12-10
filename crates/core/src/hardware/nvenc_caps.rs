@@ -20,7 +20,7 @@
 //! LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 //! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 //! THE SOFTWARE.
-use super::NvencCaps;
+use super::{DecodeKey,NvencCaps};
 use crate::budget::Codec;
 use std::{ffi::{c_void,c_char,CStr},mem::{size_of,zeroed},ptr::null_mut};
 type Handle=*mut c_void;
@@ -131,5 +131,55 @@ pub(super) fn query(codec:Codec)->Option<NvencCaps>{
             result=Some(result.map_or(caps,|old|old.intersection(caps)));
         }
         result
+    }
+}
+
+// CUVIDDECODECAPS from the same MIT-licensed NVIDIA SDK header,
+// include/ffnvcodec/dynlink_cuviddec.h, n12.1.14.0.
+#[repr(C)]
+struct DecodeCaps {
+    codec:u32,chroma:u32,depth_minus8:u32,reserved1:[u32;3],
+    supported:u8,num_decoders:u8,output_mask:u16,
+    max_width:u32,max_height:u32,max_mb_count:u32,min_width:u16,min_height:u16,
+    histogram:u8,counter_depth:u8,max_histogram_bins:u16,reserved3:[u32;10],
+}
+const _:()=assert!(size_of::<DecodeCaps>()==88);
+type Push=unsafe extern "system" fn(Handle)->i32;
+type Pop=unsafe extern "system" fn(*mut Handle)->i32;
+type GetDecodeCaps=unsafe extern "system" fn(*mut DecodeCaps)->i32;
+
+/// Some(false) is positive evidence of unsupported decode, not query failure.
+/// CUDA device 0 is explicitly used by the corresponding FFmpeg route.
+pub(super) fn query_decode(source:DecodeKey)->Option<bool>{
+    let cuda=Library::load("nvcuda.dll")?;
+    let nv=Library::load("nvcuvid.dll")?;
+    // SAFETY: pinned SDK ABI, validated symbols, initialized owned buffers.
+    // Retain the primary context, push it on this thread for the caps call,
+    // pop it before releasing. No decoder session or surfaces are created.
+    unsafe{
+        let init:Init=std::mem::transmute(cuda.symbol(c"cuInit")?);
+        let device:Device=std::mem::transmute(cuda.symbol(c"cuDeviceGet")?);
+        let retain:Retain=std::mem::transmute(cuda.symbol(c"cuDevicePrimaryCtxRetain")?);
+        let release:Release=std::mem::transmute(cuda.symbol(c"cuDevicePrimaryCtxRelease_v2").or_else(||cuda.symbol(c"cuDevicePrimaryCtxRelease"))?);
+        let push:Push=std::mem::transmute(cuda.symbol(c"cuCtxPushCurrent_v2")?);
+        let pop:Pop=std::mem::transmute(cuda.symbol(c"cuCtxPopCurrent_v2")?);
+        let get:GetDecodeCaps=std::mem::transmute(nv.symbol(c"cuvidGetDecoderCaps")?);
+        let mut dev=0;
+        if init(0)!=0 || device(&mut dev,0)!=0{return None;}
+        let mut ctx=null_mut();
+        if retain(&mut ctx,dev)!=0{return None;}
+        let _context=Context{device:dev,release};
+        if ctx.is_null()||push(ctx)!=0{return None;}
+        let mut caps:DecodeCaps=zeroed();
+        caps.codec=source.codec;caps.chroma=source.chroma;caps.depth_minus8=source.depth_minus8;
+        let status=get(&mut caps);
+        let mut popped=null_mut();
+        let restored=pop(&mut popped);
+        if status!=0||restored!=0||popped!=ctx{return None;}
+        if caps.supported==0{return Some(false);}
+        if caps.supported!=1||caps.max_width==0||caps.max_height==0||caps.max_mb_count==0{return None;}
+        Some(source.width>=u64::from(caps.min_width)&&source.width<=u64::from(caps.max_width)
+            &&source.height>=u64::from(caps.min_height)&&source.height<=u64::from(caps.max_height)
+            &&u128::from(source.width)*u128::from(source.height)/256<=u128::from(caps.max_mb_count))
     }
 }
