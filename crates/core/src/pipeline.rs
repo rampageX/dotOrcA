@@ -247,13 +247,24 @@ fn initial_bitrate(plan: &Plan<'_>, route: Route, policy:CompressionPolicy) -> u
     percent_rate(plan.video_bps,policy.video_budget_percent)
 }
 
-// Select by presentation timestamps without touching pixel data, duplicating
-// frames, or changing retained timestamps. Anchor to the first video timestamp;
-// a quarter-slot offset tolerates normal timestamp quantization at CFR ratios.
+// select alone leaves the original nominal rate on its filter link; NVENC
+// then budgets each frame at the old cadence, undershooting the file target.
+// For ordinary CFR decimation use fps, which advertises the new cadence.
+// For non-CFR inputs quantize timestamps to the requested clock, retain at
+// most one original frame per tick, and clear the stale nominal rate. NVENC
+// uses the reciprocal encoder time base when no nominal rate is advertised.
+fn variable_frame_limit(plan:&Plan<'_>)->bool{
+    plan.drop_rate.is_some() && !matches!((plan.source.avg_rate,plan.source.nominal_rate),
+        (Some(a),Some(b)) if u128::from(a.numerator)*u128::from(b.denominator)==u128::from(b.numerator)*u128::from(a.denominator))
+}
 fn frame_select(plan:&Plan<'_>)->String{
-    plan.drop_rate.map_or_else(String::new,|r|format!(
-        "select='isnan(prev_selected_t)+gt(floor((t-start_t)*{}/{}+0.25),floor((prev_selected_t-start_t)*{}/{}+0.25))',",
-        r.numerator,r.denominator,r.numerator,r.denominator))
+    plan.drop_rate.map_or_else(String::new,|r|{
+        if variable_frame_limit(plan){
+            format!("settb=expr={}/{},select='isnan(prev_selected_pts)+gt(pts,prev_selected_pts)',setpts=PTS:strip_fps=1,",r.denominator,r.numerator)
+        }else{
+            format!("fps={}/{},",r.numerator,r.denominator)
+        }
+    })
 }
 fn video_filter(plan: &Plan<'_>, interlaced: bool, pix: &str) -> String {
     let range = match plan.source.color_range.as_deref() {
@@ -322,7 +333,10 @@ fn encode_command(
         (pix,video_filter(plan,interlaced,pix))
     };
     let timescale = clock.den.to_string();
-    let enc_time_base = format!("1:{timescale}");
+    let enc_time_base = if variable_frame_limit(plan) {
+        let r=plan.drop_rate.expect("active frame limit");
+        format!("{}:{}",r.denominator,r.numerator)
+    }else{format!("1:{timescale}")};
     let video_rate = rate.to_string();
     let movie_timescale = clock.movie_timescale().to_string();
     let mut cmd = Request::new(request.ffmpeg)
