@@ -23,3 +23,5 @@ v1.2.0 NVIDIA GPU 路线：NVENC 路线使用 -hwaccel cuda -hwaccel_output_form
 v1.3.0：高级压缩策略由 CompressionPolicy 统一提供默认值及参数验证，settings.json 持久化；Start 冻结任务策略。BPP 开关仅控制 >600s 自适应降档，不改变手选长边或输出命名。首轮视频预算 95%，峰值 120%（NVENC/QSV），VBV 200%，重试阈值 10 分钟；关闭 BPP 仍提示低 BPP。恢复默认在高级对话框暂存，保存后生效。
 
 v1.3.1 候选：Windows x64 通过现有驱动动态加载模块查询 SDK 12.1 cuvidGetDecoderCaps，匹配 CUDA device 0 的源编码、色度、位深及尺寸；已知结果按工具/驱动指纹及源格式缓存。确认不支持时首轮直接 CPU 解码 + hwupload_cuda + CUDA 滤镜 + NVENC，未知保持原 NVDEC 路线。无额外试解码、无软件编码回退。未实测。
+
+最大帧率候选：主界面第五列（原始/60/30/24 fps），Start 冻结、settings.json 兼容旧配置。反交错后按 PTS 分桶 select，仅保留帧、不改变 PTS、不补帧，NVENC 不下载像素；长片 BPP 使用限制后的预计帧率。原始路线及命名不变，显式限制追加 _Nfps。CUDA 实机及 UI 待验收。

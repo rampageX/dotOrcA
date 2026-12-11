@@ -149,7 +149,7 @@ pub unsafe extern "C" fn orca_save_placement(kind: i32, value: *const Placement)
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct UiSettings { mib:[c_char;24], percent:[c_char;24], mode:i32, codec:i32, resolution:i32 }
+pub struct UiSettings { mib:[c_char;24], percent:[c_char;24], mode:i32, codec:i32, resolution:i32, fps:i32 }
 fn settings_valid(mib:&str, percent:&str, mode:i32, codec:i32, resolution:i32) -> bool {
     !mib.is_empty() && !percent.is_empty() && mib.len()<24 && percent.len()<24
         && mib.bytes().all(|b|b.is_ascii_digit()) && percent.bytes().all(|b|b.is_ascii_digit())
@@ -161,10 +161,14 @@ pub unsafe extern "C" fn orca_load_settings(out:*mut UiSettings) -> i32 {
     boundary(|app| {
         let s = match read_config("settings.txt") { Ok(Some(s))=>s, Ok(None)=>return 0, Err(e)=>{app.notice=message!(ConfigRead,e);return 0;} };
         let parts:Vec<_>=s.split_whitespace().collect();
-        let [mib,pct,mode,codec,res]=parts.as_slice() else {return 0;};
+        let (mib,pct,mode,codec,res,fps)=match parts.as_slice(){
+            [mib,pct,mode,codec,res]=>(*mib,*pct,*mode,*codec,*res,0),
+            [mib,pct,mode,codec,res,fps]=>{let Ok(fps)=fps.parse::<i32>() else{return 0;};(*mib,*pct,*mode,*codec,*res,fps)},
+            _=>return 0,
+        };
         let (Ok(mode),Ok(codec),Ok(resolution))=(mode.parse::<i32>(),codec.parse::<i32>(),res.parse::<i32>()) else {return 0;};
-        if !settings_valid(mib,pct,mode,codec,resolution) { return 0; }
-        let mut v=UiSettings{mib:[0;24],percent:[0;24],mode,codec,resolution};
+        if !settings_valid(mib,pct,mode,codec,resolution) || orca_core::budget::FrameLimit::from_index(fps).is_none() { return 0; }
+        let mut v=UiSettings{mib:[0;24],percent:[0;24],mode,codec,resolution,fps};
         unsafe { write_text(v.mib.as_mut_ptr(),24,mib);write_text(v.percent.as_mut_ptr(),24,pct);out.write(v); }
         1
     })
@@ -179,8 +183,8 @@ pub unsafe extern "C" fn orca_save_settings(value:*const UiSettings) -> i32 {
             String::from_utf8(buf[..end].iter().map(|&c|c as u8).collect()).ok()
         };
         let (Some(mib),Some(pct))=(parse(&v.mib),parse(&v.percent)) else{return 0;};
-        if !settings_valid(&mib,&pct,v.mode,v.codec,v.resolution) {return 0;}
-        match save_config("settings.txt",&format!("{} {} {} {} {}\n",mib,pct,v.mode,v.codec,v.resolution)) {
+        if !settings_valid(&mib,&pct,v.mode,v.codec,v.resolution) || orca_core::budget::FrameLimit::from_index(v.fps).is_none() {return 0;}
+        match save_config("settings.txt",&format!("{} {} {} {} {} {}\n",mib,pct,v.mode,v.codec,v.resolution,v.fps)) {
             Ok(())=>1,Err(e)=>{app.notice=message!(ConfigError,e);0}
         }
     })
@@ -307,6 +311,7 @@ pub unsafe extern "C" fn orca_start(
     mode: i32,
     codec: i32,
     edge: u32,
+    fps: i32,
 ) -> i32 {
     boundary(|app| {
         app.notice.clear();
@@ -327,7 +332,8 @@ pub unsafe extern "C" fn orca_start(
                 _ => return Err(text::en(Msg::InvalidMode).into()),
             };
             let paths = app.paths.clone();
-            let settings=settings.with_policy(app.policy);
+            let frame_limit=orca_core::budget::FrameLimit::from_index(fps).ok_or(text::en(Msg::InvalidFrameLimit))?;
+            let settings=settings.with_frame_limit(frame_limit).with_policy(app.policy);
             app.queue()?.start_with_paths(settings,paths)?;
             Ok::<_, String>(())
         })();
@@ -650,10 +656,11 @@ mod tests {
             );
             assert!(orca_frame(message.as_mut_ptr(), message.len(), &mut count) >= 0);
             assert_eq!(count, 1);
-            assert_eq!(orca_start(size.as_ptr().cast(), 0, 0, 1, 1920), 0);
-            assert_eq!(orca_start(size.as_ptr().cast(), size.len(), 0, -1, 1920), 0);
-            assert_eq!(orca_start(b"101".as_ptr().cast(), 3, 1, 1, 1920), 0);
-            assert_eq!(orca_start(size.as_ptr().cast(), size.len(), 2, 1, 1920), 0);
+            assert_eq!(orca_start(size.as_ptr().cast(), 0, 0, 1, 1920, 0), 0);
+            assert_eq!(orca_start(size.as_ptr().cast(), size.len(), 0, -1, 1920, 0), 0);
+            assert_eq!(orca_start(b"101".as_ptr().cast(), 3, 1, 1, 1920, 0), 0);
+            assert_eq!(orca_start(size.as_ptr().cast(), size.len(), 2, 1, 1920, 0), 0);
+            assert_eq!(orca_start(size.as_ptr().cast(), size.len(), 0, 1, 1920, 4), 0);
             let mut row = std::mem::MaybeUninit::<Row>::uninit();
             assert_eq!(orca_row(0, row.as_mut_ptr(), 1), -1);
             assert_eq!(orca_row(0, row.as_mut_ptr(), std::mem::size_of::<Row>()), 1);

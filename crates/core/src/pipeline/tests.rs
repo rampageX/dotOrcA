@@ -110,6 +110,7 @@ fn production_special_path_vfr_audio_and_hdr() {
         limit_bytes: 180_000,
         codec: Codec::H264,
         max_long_edge: 256,
+        frame_limit: budget::FrameLimit::Original,
         policy: CompressionPolicy::strict(),
         timeout: Duration::from_secs(60),
     };
@@ -134,6 +135,7 @@ fn production_special_path_vfr_audio_and_hdr() {
             limit_bytes: 300_000,
             codec,
             max_long_edge: request.max_long_edge,
+            frame_limit: request.frame_limit,
             policy: request.policy,
             timeout: request.timeout,
         };
@@ -317,6 +319,22 @@ fn production_special_path_vfr_audio_and_hdr() {
             assert!(result.status.success(),"{input}: {}",String::from_utf8_lossy(&result.stderr.bytes));
         }
     }
+    // Real encode: post-BWDIF frame selection keeps 25 of 50 fields per second,
+    // progressive output and subtitle mapping. No separate test-only filter.
+    let limited = root.0.join("25p with subtitles.mp4");
+    request.source = &interlaced;
+    request.destination = &limited;
+    request.codec = Codec::H264;
+    request.limit_bytes = 1_048_576;
+    request.frame_limit=budget::FrameLimit::Fps30;
+    encode(&request,&mut detector,&cancel,|_|{}).unwrap();
+    let limited_info=media::probe(&ffprobe,&limited,&cancel).unwrap();
+    let v=&limited_info.streams[0];
+    assert_eq!(v.raw["field_order"],"progressive");
+    let r=v.avg_rate.unwrap();
+    assert!((r.numerator as f64/r.denominator as f64-25.0).abs()<1.0);
+    assert_eq!(limited_info.streams[1].codec.as_deref(),Some("mov_text"));
+    request.frame_limit=budget::FrameLimit::Original;
     let progressive = root.0.join("50p with subtitles.mp4");
     request.source = &interlaced;
     request.destination = &progressive;
@@ -439,7 +457,7 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
         for codec in [Codec::H264,Codec::Hevc,Codec::Av1] {
             for interlaced in [false,true] {
                 let plan=budget::plan(&info,100_000_000,codec,1280).unwrap();
-                let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1280,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(30)};
+                let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1280,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(30)};
                 let clock=timeline::Clock::from_stream(plan.source).unwrap();
                 let cmd=encode_command(&request,&info,&plan,clock,interlaced,Route::Nvenc,None,Some(true),plan.video_bps,destination);
                 let arg=|key:&str|cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned()).unwrap();
@@ -456,6 +474,13 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 assert_eq!(custom_arg("-maxrate:v"),percent_rate(rate,105).to_string());
                 assert_eq!(custom_arg("-bufsize:v"),percent_rate(rate,150).to_string());
                 let vf=arg("-vf");
+                let mut limited_plan=budget::plan(&info,100_000_000,codec,1280).unwrap();
+                limited_plan.drop_rate=Some(crate::media::Rational{numerator:30,denominator:1});
+                let limited_vf=cuda_video_filter(&limited_plan,interlaced);
+                assert!(limited_vf.contains("select='isnan(prev_selected_t)"));
+                assert!(limited_vf.find("select=").unwrap()<limited_vf.find("scale_cuda=").unwrap());
+                assert!(!limited_vf.contains("hwdownload")&&!limited_vf.contains("hwupload"));
+                if interlaced{assert!(limited_vf.starts_with("bwdif_cuda="));}
                 assert_eq!(vf,cuda_video_filter(&plan,interlaced));
                 assert!(vf.contains("scale_cuda=1280:720:interp_algo=lanczos"));
                 assert_eq!(vf.starts_with("bwdif_cuda=mode=send_field:"),interlaced);

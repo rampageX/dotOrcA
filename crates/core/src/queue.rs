@@ -32,6 +32,7 @@ pub struct Settings {
     target: Target,
     codec: Codec,
     max_long_edge: u32,
+    frame_limit: crate::budget::FrameLimit,
     policy: pipeline::CompressionPolicy,
 }
 
@@ -55,8 +56,11 @@ impl Settings {
         if max_long_edge < 2 {
             return Err(text::en(Msg::InvalidResolution));
         }
-        Ok(Self { target, codec, max_long_edge, policy:pipeline::CompressionPolicy::default() })
+        Ok(Self { target, codec, max_long_edge, frame_limit:crate::budget::FrameLimit::Original, policy:pipeline::CompressionPolicy::default() })
     }
+
+    pub fn with_frame_limit(mut self,limit:crate::budget::FrameLimit)->Self{self.frame_limit=limit;self}
+    pub fn frame_limit(self)->crate::budget::FrameLimit{self.frame_limit}
 
     pub fn with_policy(mut self, policy:pipeline::CompressionPolicy)->Self {
         self.policy=policy;
@@ -763,7 +767,8 @@ fn output_path(dir: &Path, source: &Path, settings: Settings) -> PathBuf {
         Target::Percent(percent) => format!("{percent}%"),
     };
     let codec = settings.codec().label();
-    name.push(format!("_{target}_{codec}_{}.MP4", settings.max_long_edge()));
+    let fps=settings.frame_limit().fps().map_or_else(String::new,|n|format!("_{n}fps"));
+    name.push(format!("_{target}_{codec}_{}{fps}.MP4", settings.max_long_edge()));
     dir.join(name)
 }
 
@@ -832,6 +837,7 @@ fn encode(
                 limit_bytes: limit,
                 codec: job.settings.expect("started job").codec,
                 max_long_edge: settings.max_long_edge,
+                frame_limit: settings.frame_limit,
                 policy: settings.policy,
                 timeout: Duration::from_secs(86_400),
         };
@@ -1187,6 +1193,7 @@ mod tests {
         let target = output_path(&dir,&source,pct);
         assert_eq!(target.file_name().unwrap().to_str().unwrap(),"小K 的鹅腿坟场 & (黑洞) ^ % !_50%_HEVC_1920.MP4");
         assert!(output_path(&dir,&source,fixed).ends_with("小K 的鹅腿坟场 & (黑洞) ^ % !_100M_AV1_3840.MP4"));
+        assert!(output_path(&dir,&source,pct.with_frame_limit(crate::budget::FrameLimit::Fps30)).ends_with("小K 的鹅腿坟场 & (黑洞) ^ % !_50%_HEVC_1920_30fps.MP4"));
         fs::write(&target,b"previous output").unwrap();
         let queue = Queue::portable(root.clone()).unwrap();
         queue.add(&source).unwrap();

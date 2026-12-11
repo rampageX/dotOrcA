@@ -11,6 +11,39 @@ impl Codec {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error { UnknownDuration, UnsupportedStreams, UnknownGeometry, UnknownChannels, InsufficientCapacity, RateOverflow }
 
+/// Explicit user-selected ceiling; original is the backward-compatible default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameLimit { #[default] Original, Fps60, Fps30, Fps24 }
+impl FrameLimit {
+    pub fn fps(self)->Option<u64> {match self {Self::Original=>None,Self::Fps60=>Some(60),Self::Fps30=>Some(30),Self::Fps24=>Some(24)}}
+    pub fn from_index(index:i32)->Option<Self>{match index{0=>Some(Self::Original),1=>Some(Self::Fps60),2=>Some(Self::Fps30),3=>Some(Self::Fps24),_=>None}}
+}
+fn post_rate(rate:Option<Rational>,interlaced:bool)->Option<Rational>{
+    let r=rate?;
+    if r.numerator==0||r.denominator==0{return None;}
+    Some(Rational{numerator:r.numerator.checked_mul(if interlaced{2}else{1})?,denominator:r.denominator})
+}
+fn above(r:Rational,cap:u64)->bool{u128::from(r.numerator)>u128::from(cap)*u128::from(r.denominator)}
+fn drop_rate(source:&Stream,interlaced:bool,limit:FrameLimit)->Option<Rational>{
+    let cap=limit.fps()?;
+    let avg=post_rate(source.avg_rate,interlaced);
+    let nominal=post_rate(source.nominal_rate,interlaced);
+    if avg.is_some_and(|r|!above(r,cap)) && nominal.is_some_and(|r|!above(r,cap)){return None;}
+    // Prefer exact integer decimation of standard rates, including NTSC fractions
+    // and 50->25 / 100->50. For other ratios use the selected ceiling.
+    if let Some(r)=nominal.or(avg).filter(|r|above(*r,cap)){
+        let n=u128::from(r.numerator);let d=u128::from(r.denominator);
+        let divisor=n.div_ceil(d*u128::from(cap));
+        if (n*1000>=d*divisor*u128::from(cap)*999)
+            || (divisor==2 && (cap==30||cap==60) && n==d*u128::from(cap)*5/3) {
+            if let Ok(denominator)=u64::try_from(d*divisor){
+                return Some(Rational{numerator:r.numerator,denominator});
+            }
+        }
+    }
+    Some(Rational{numerator:cap,denominator:1})
+}
+
 #[derive(Debug)]
 pub struct Plan<'a> {
     pub limit_bytes: u64,
@@ -28,6 +61,8 @@ pub struct Plan<'a> {
     pub adaptive_downscale: bool,
     /// Retain original timestamps, including VFR. Average is descriptive only.
     pub source_rate: Option<Rational>,
+    /// Timestamp-based drop-only cadence; None preserves the original pipeline.
+    pub drop_rate: Option<Rational>,
     /// Includes original depth, HDR, color tags, SAR and raw side data.
     pub source: &'a Stream,
 }
@@ -63,6 +98,9 @@ pub fn plan(media: &MediaInfo, limit: u64, codec: Codec, max_long_edge: u32) -> 
     plan_with_bpp(media,limit,codec,max_long_edge,true)
 }
 pub fn plan_with_bpp(media: &MediaInfo, limit: u64, codec: Codec, max_long_edge: u32, allow_bpp_downscale:bool) -> Result<Plan<'_>, Error> {
+    plan_with_fps(media,limit,codec,max_long_edge,allow_bpp_downscale,FrameLimit::Original)
+}
+pub fn plan_with_fps(media: &MediaInfo, limit: u64, codec: Codec, max_long_edge: u32, allow_bpp_downscale:bool, frame_limit:FrameLimit) -> Result<Plan<'_>, Error> {
     let mut video = None;
     let mut audio_bps = Vec::new();
     let mut audio_copy = Vec::new();
@@ -119,6 +157,11 @@ pub fn plan_with_bpp(media: &MediaInfo, limit: u64, codec: Codec, max_long_edge:
     let cap=u64::from(max_long_edge).min(long);
     let rate=source.avg_rate.filter(|r|r.numerator>0&&r.denominator>0);
     let interlaced=matches!(source.raw["field_order"].as_str(),Some("tt"|"bb"|"tb"|"bt"));
+    let drop_rate=drop_rate(source,interlaced,frame_limit);
+    let (bpp_rate,bpp_interlaced)=if let Some(target)=drop_rate {
+        let rate=post_rate(rate,interlaced).filter(|r|u128::from(r.numerator)*u128::from(target.denominator)<u128::from(target.numerator)*u128::from(r.denominator)).unwrap_or(target);
+        (Some(rate),false)
+    }else{(rate,interlaced)};
     let geometry=|edge:u64|->Option<(u64,u64)> {
         if edge==long{return Some((w,h));}
         let scale=|side| ((u128::from(side)*u128::from(edge)/u128::from(long)) as u64)&!1;
@@ -127,16 +170,16 @@ pub fn plan_with_bpp(media: &MediaInfo, limit: u64, codec: Codec, max_long_edge:
     };
     let (mut width,mut height)=geometry(cap).ok_or(Error::UnknownGeometry)?;
     let mut adaptive_downscale=false;
-    if allow_bpp_downscale && !short_video(duration) && rate.is_some() {
+    if allow_bpp_downscale && !short_video(duration) && bpp_rate.is_some() {
         for edge in [3840,2560,1920,1280,960,854,640].into_iter().filter(|&n|n<cap) {
-            if adequate_bpp(codec,video_bps,width,height,rate,interlaced){break;}
+            if adequate_bpp(codec,video_bps,width,height,bpp_rate,bpp_interlaced){break;}
             if let Some((x,y))=geometry(edge){width=x;height=y;adaptive_downscale=true;}
         }
     }
-    let low_bpp=!adequate_bpp(codec,video_bps,width,height,rate,interlaced);
+    let low_bpp=!adequate_bpp(codec,video_bps,width,height,bpp_rate,bpp_interlaced);
     Ok(Plan { limit_bytes: limit, duration_us: duration, audio_bps, audio_copy, audio_bytes,
         mux_reserve_bytes: mux, video_bytes, video_bps, codec, width, height, low_bpp, adaptive_downscale,
-        source_rate: rate, source })
+        source_rate: rate, drop_rate, source })
 }
 
 #[cfg(test)]
@@ -151,6 +194,28 @@ mod tests {
              "color_transfer":"smpte2084","pix_fmt":"yuv420p10le"},
             {"codec_type":"audio","channels":2},{"codec_type":"audio","channels":1}]});
         parse("clip".into(),probe.to_string().as_bytes()).unwrap()
+    }
+    #[test]
+    fn explicit_frame_limit_preserves_or_decimates_cadence(){
+        let mut m=media();
+        let v=&mut m.streams[0];
+        for (n,d,limit,expected) in [
+            (60,1,FrameLimit::Fps30,Some((60,2))),
+            (60000,1001,FrameLimit::Fps30,Some((60000,2002))),
+            (50,1,FrameLimit::Fps30,Some((50,2))),
+            (60,1,FrameLimit::Fps24,Some((24,1))),
+            (120,1,FrameLimit::Fps60,Some((120,2))),
+            (24,1,FrameLimit::Fps30,None),
+            (60,1,FrameLimit::Original,None),
+        ]{
+            let r=Rational{numerator:n,denominator:d};
+            v.avg_rate=Some(r);v.nominal_rate=Some(r);
+            assert_eq!(drop_rate(v,false,limit).map(|r|(r.numerator,r.denominator)),expected);
+        }
+        v.avg_rate=Some(Rational{numerator:25,denominator:1});v.nominal_rate=v.avg_rate;
+        assert_eq!(drop_rate(v,true,FrameLimit::Fps30),Some(Rational{numerator:50,denominator:2}));
+        v.avg_rate=None;v.nominal_rate=None;
+        assert_eq!(drop_rate(v,false,FrameLimit::Fps24),Some(Rational{numerator:24,denominator:1}));
     }
     #[test]
     fn output_depth_policy_preserves_hdr_and_promotes_sdr(){
