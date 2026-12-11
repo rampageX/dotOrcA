@@ -61,6 +61,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         limit_bytes,
         codec,
         max_long_edge,
+        frame_limit: orca_core::budget::FrameLimit::Original,
         policy: orca_core::pipeline::CompressionPolicy::strict(),
         timeout: Duration::from_secs(3600),
     };

@@ -59,10 +59,16 @@ fn from_legacy(name: &str, raw: &str) -> io::Result<Value> {
     }
     let parts: Vec<_> = raw.split_whitespace().collect();
     if name == "settings.txt" {
-        let [mib, percent, mode, codec, resolution] = parts.as_slice() else { return Err(invalid(name)); };
+        let (mib,percent,mode,codec,resolution,fps)=match parts.as_slice(){
+            [mib,percent,mode,codec,resolution]=>(*mib,*percent,*mode,*codec,*resolution,0),
+            [mib,percent,mode,codec,resolution,fps]=>(*mib,*percent,*mode,*codec,*resolution,number(fps,name)?),
+            _=>return Err(invalid(name)),
+        };
         let (mode, codec, resolution) = (number(mode,name)?,number(codec,name)?,number(resolution,name)?);
-        if !super::settings_valid(mib,percent,mode,codec,resolution) { return Err(invalid(name)); }
-        return Ok(json!({"mib":mib,"percent":percent,"mode":mode,"codec":codec,"resolution":resolution}));
+        if !super::settings_valid(mib,percent,mode,codec,resolution)||orca_core::budget::FrameLimit::from_index(fps).is_none() { return Err(invalid(name)); }
+        let mut value=json!({"mib":mib,"percent":percent,"mode":mode,"codec":codec,"resolution":resolution});
+        if fps!=0{value["fps"]=json!(fps);}
+        return Ok(value);
     }
     let [x,y,width,height,state,has_position] = parts.as_slice() else { return Err(invalid(name)); };
     let p=super::Placement{x:number(x,name)?,y:number(y,name)?,width:number(width,name)?,
@@ -80,7 +86,11 @@ fn to_legacy(name: &str, v: &Value) -> io::Result<String> {
     let num = |key: &str| v.get(key).and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).ok_or_else(||invalid(name));
     let raw = match name {
         "directories.txt" => format!("{}\n{}\n", string("output")?, string("ffmpeg")?),
-        "settings.txt" => format!("{} {} {} {} {}\n",string("mib")?,string("percent")?,num("mode")?,num("codec")?,num("resolution")?),
+        "settings.txt" => {
+            let fps=if v.get("fps").is_some(){num("fps")?}else{0};
+            let suffix=if fps==0{String::new()}else{format!(" {fps}")};
+            format!("{} {} {} {} {}{suffix}\n",string("mib")?,string("percent")?,num("mode")?,num("codec")?,num("resolution")?)
+        },
         _ => format!("{} {} {} {} {} {}\n",num("x")?,num("y")?,num("width")?,num("height")?,num("state")?,num("has_position")?),
     };
     // Reject invalid values rather than silently rewriting a damaged config.
@@ -197,6 +207,18 @@ pub(super) fn save_advanced(root:&Path,dirs:&str,p:CompressionPolicy)->io::Resul
 mod tests {
     use super::*;
 
+    #[test]
+    fn frame_limit_round_trip_and_legacy_default(){
+        let old=from_legacy("settings.txt","100 50 0 1 3\n").unwrap();
+        assert_eq!(to_legacy("settings.txt",&old).unwrap(),"100 50 0 1 3\n");
+        for fps in 1..=3{
+            let raw=format!("100 50 0 1 3 {fps}\n");
+            let value=from_legacy("settings.txt",&raw).unwrap();
+            assert_eq!(value["fps"],fps);
+            assert_eq!(to_legacy("settings.txt",&value).unwrap(),raw);
+        }
+        assert!(from_legacy("settings.txt","100 50 0 1 3 4\n").is_err());
+    }
     #[test]
     fn migration_and_independent_updates_preserve_fields() {
         let dir=std::env::temp_dir().join(format!("dotorca-config-{}",std::process::id()));

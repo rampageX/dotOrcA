@@ -110,6 +110,7 @@ fn production_special_path_vfr_audio_and_hdr() {
         limit_bytes: 180_000,
         codec: Codec::H264,
         max_long_edge: 256,
+        frame_limit: budget::FrameLimit::Original,
         policy: CompressionPolicy::strict(),
         timeout: Duration::from_secs(60),
     };
@@ -134,6 +135,7 @@ fn production_special_path_vfr_audio_and_hdr() {
             limit_bytes: 300_000,
             codec,
             max_long_edge: request.max_long_edge,
+            frame_limit: request.frame_limit,
             policy: request.policy,
             timeout: request.timeout,
         };
@@ -317,6 +319,23 @@ fn production_special_path_vfr_audio_and_hdr() {
             assert!(result.status.success(),"{input}: {}",String::from_utf8_lossy(&result.stderr.bytes));
         }
     }
+    // Real encode: post-BWDIF frame selection keeps 25 of 50 fields per second,
+    // progressive output and subtitle mapping. No separate test-only filter.
+    let limited = root.0.join("25p with subtitles.mp4");
+    request.source = &interlaced;
+    request.destination = &limited;
+    request.codec = Codec::H264;
+    request.limit_bytes = 1_048_576;
+    request.frame_limit=budget::FrameLimit::Fps30;
+    encode(&request,&mut detector,&cancel,|_|{}).unwrap();
+    let limited_info=media::probe(&ffprobe,&limited,&cancel).unwrap();
+    let v=&limited_info.streams[0];
+    assert_eq!(v.raw["field_order"],"progressive");
+    let r=v.avg_rate.unwrap();
+    assert!((r.numerator as f64/r.denominator as f64-25.0).abs()<1.0);
+    assert_eq!(limited_info.streams[1].codec.as_deref(),Some("mov_text"));
+    fs::remove_file(&limited).unwrap();
+    request.frame_limit=budget::FrameLimit::Original;
     let progressive = root.0.join("50p with subtitles.mp4");
     request.source = &interlaced;
     request.destination = &progressive;
@@ -331,6 +350,30 @@ fn production_special_path_vfr_audio_and_hdr() {
     assert_eq!(converted.streams[0].avg_rate.unwrap().numerator, 50);
     assert_eq!(converted.streams[0].avg_rate.unwrap().denominator, 1);
     assert_eq!(converted.streams[1].codec.as_deref(), Some("mov_text"));
+
+    let high=root.0.join("60 fps.mkv");
+    let reduced=root.0.join("24 fps.mp4");
+    run_fixture(&ffmpeg,&["-hide_banner","-v","error","-f","lavfi","-i",
+        "testsrc2=size=320x180:rate=60:duration=2","-c:v","ffv1"],&high);
+    request.source=&high;
+    request.destination=&reduced;
+    request.frame_limit=budget::FrameLimit::Fps24;
+    let high_info=media::probe(&ffprobe,&high,&cancel).unwrap();
+    let plan=budget::plan_with_fps(&high_info,request.limit_bytes,request.codec,
+        request.max_long_edge,true,request.frame_limit).unwrap();
+    assert!(!variable_frame_limit(&plan));
+    assert!(cuda_video_filter(&plan,false).starts_with("fps=24/1,scale_cuda="));
+    encode(&request,&mut detector,&cancel,|_|{}).unwrap();
+    let info=media::probe(&ffprobe,&reduced,&cancel).unwrap();
+    let v=&info.streams[0];
+    assert_eq!(v.avg_rate,Some(crate::media::Rational{numerator:24,denominator:1}));
+    assert_eq!(v.raw["nb_frames"].as_str(),Some("48"));
+    assert!(info.duration_us.unwrap().abs_diff(2_000_000)<=50_000);
+    fs::remove_file(&high).unwrap();
+    fs::remove_file(&reduced).unwrap();
+    request.source=&interlaced;
+    request.destination=&progressive;
+    request.frame_limit=budget::FrameLimit::Original;
 
     #[cfg(target_os = "linux")]
     {
@@ -439,7 +482,7 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
         for codec in [Codec::H264,Codec::Hevc,Codec::Av1] {
             for interlaced in [false,true] {
                 let plan=budget::plan(&info,100_000_000,codec,1280).unwrap();
-                let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1280,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(30)};
+                let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1280,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(30)};
                 let clock=timeline::Clock::from_stream(plan.source).unwrap();
                 let cmd=encode_command(&request,&info,&plan,clock,interlaced,Route::Nvenc,None,Some(true),plan.video_bps,destination);
                 let arg=|key:&str|cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned()).unwrap();
@@ -456,6 +499,19 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 assert_eq!(custom_arg("-maxrate:v"),percent_rate(rate,105).to_string());
                 assert_eq!(custom_arg("-bufsize:v"),percent_rate(rate,150).to_string());
                 let vf=arg("-vf");
+                let mut limited_plan=budget::plan(&info,100_000_000,codec,1280).unwrap();
+                limited_plan.drop_rate=Some(crate::media::Rational{numerator:30,denominator:1});
+                let limited_vf=cuda_video_filter(&limited_plan,interlaced);
+                if variable_frame_limit(&limited_plan) {
+                    assert!(limited_vf.contains("settb=expr=1/30,select="));
+                    assert!(limited_vf.contains("setpts=PTS:strip_fps=1"));
+                } else {
+                    assert!(limited_vf.contains("fps=30/1,"));
+                }
+                let cadence=if variable_frame_limit(&limited_plan){"settb="}else{"fps="};
+                assert!(limited_vf.find(cadence).unwrap()<limited_vf.find("scale_cuda=").unwrap());
+                assert!(!limited_vf.contains("hwdownload")&&!limited_vf.contains("hwupload"));
+                if interlaced{assert!(limited_vf.starts_with("bwdif_cuda="));}
                 assert_eq!(vf,cuda_video_filter(&plan,interlaced));
                 assert!(vf.contains("scale_cuda=1280:720:interp_algo=lanczos"));
                 assert_eq!(vf.starts_with("bwdif_cuda=mode=send_field:"),interlaced);

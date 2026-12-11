@@ -59,6 +59,7 @@ pub struct EncodeRequest<'a> {
     pub limit_bytes: u64,
     pub codec: Codec,
     pub max_long_edge: u32,
+    pub frame_limit: budget::FrameLimit,
     pub policy: CompressionPolicy,
     /// Per subprocess deadline. Preflight additionally caps its own deadline.
     pub timeout: Duration,
@@ -246,6 +247,25 @@ fn initial_bitrate(plan: &Plan<'_>, route: Route, policy:CompressionPolicy) -> u
     percent_rate(plan.video_bps,policy.video_budget_percent)
 }
 
+// select alone leaves the original nominal rate on its filter link; NVENC
+// then budgets each frame at the old cadence, undershooting the file target.
+// For ordinary CFR decimation use fps, which advertises the new cadence.
+// For non-CFR inputs quantize timestamps to the requested clock, retain at
+// most one original frame per tick, and clear the stale nominal rate. NVENC
+// uses the reciprocal encoder time base when no nominal rate is advertised.
+fn variable_frame_limit(plan:&Plan<'_>)->bool{
+    plan.drop_rate.is_some() && !matches!((plan.source.avg_rate,plan.source.nominal_rate),
+        (Some(a),Some(b)) if u128::from(a.numerator)*u128::from(b.denominator)==u128::from(b.numerator)*u128::from(a.denominator))
+}
+fn frame_select(plan:&Plan<'_>)->String{
+    plan.drop_rate.map_or_else(String::new,|r|{
+        if variable_frame_limit(plan){
+            format!("settb=expr={}/{},select='isnan(prev_selected_pts)+gt(pts,prev_selected_pts)',setpts=PTS:strip_fps=1,",r.denominator,r.numerator)
+        }else{
+            format!("fps={}/{},",r.numerator,r.denominator)
+        }
+    })
+}
 fn video_filter(plan: &Plan<'_>, interlaced: bool, pix: &str) -> String {
     let range = match plan.source.color_range.as_deref() {
         Some("pc") => ":in_range=pc:out_range=pc",
@@ -262,7 +282,7 @@ fn video_filter(plan: &Plan<'_>, interlaced: bool, pix: &str) -> String {
     } else {
         String::new()
     };
-    format!("{deinterlace}scale={}:{}:flags=lanczos{range},format={pix}",plan.width,plan.height)
+    format!("{deinterlace}{}scale={}:{}:flags=lanczos{range},format={pix}",frame_select(plan),plan.width,plan.height)
 }
 
 /// NVDEC outputs CUDA frames; CUDA BWDIF accepts NV12 and P010 directly.
@@ -275,8 +295,8 @@ fn cuda_video_filter(plan: &Plan<'_>, interlaced: bool) -> String {
     let deinterlace = if interlaced {
         "bwdif_cuda=mode=send_field:parity=auto:deint=all,"
     } else { "" };
-    format!("{deinterlace}scale_cuda={}:{}:interp_algo=lanczos:format={pix}:passthrough=0",
-        plan.width, plan.height)
+    format!("{deinterlace}{}scale_cuda={}:{}:interp_algo=lanczos:format={pix}:passthrough=0",
+        frame_select(plan),plan.width, plan.height)
 }
 
 fn nvenc_video_filter(plan:&Plan<'_>,interlaced:bool,nvdec_supported:Option<bool>)->String {
@@ -313,7 +333,10 @@ fn encode_command(
         (pix,video_filter(plan,interlaced,pix))
     };
     let timescale = clock.den.to_string();
-    let enc_time_base = format!("1:{timescale}");
+    let enc_time_base = if variable_frame_limit(plan) {
+        let r=plan.drop_rate.expect("active frame limit");
+        format!("{}:{}",r.denominator,r.numerator)
+    }else{format!("1:{timescale}")};
     let video_rate = rate.to_string();
     let movie_timescale = clock.movie_timescale().to_string();
     let mut cmd = Request::new(request.ffmpeg)
@@ -582,12 +605,13 @@ fn encode_inner(
     let source =
         media::probe(request.ffprobe, &source_path, cancel).map_err(|e| io_error(e, cancel))?;
     observe(Event::Source(&source));
-    let plan = budget::plan_with_bpp(
+    let plan = budget::plan_with_fps(
         &source,
         request.limit_bytes,
         request.codec,
         request.max_long_edge,
         request.policy.allow_bpp_downscale,
+        request.frame_limit,
     )
     .map_err(Error::Budget)?;
     observe(Event::Plan(&plan));

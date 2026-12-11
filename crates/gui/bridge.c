@@ -23,7 +23,7 @@ typedef struct {
 } orca_job_row;
 
 extern int32_t orca_add_path(const char *path, size_t path_len);
-extern int32_t orca_start(const char *size, size_t size_len, int32_t mode, int32_t codec, uint32_t edge);
+extern int32_t orca_start(const char *size, size_t size_len, int32_t mode, int32_t codec, uint32_t edge, int32_t fps);
 extern int32_t orca_action(uint32_t action, uint32_t id);
 extern int32_t orca_frame(char *out, size_t capacity, uint32_t *count);
 extern int32_t orca_row(uint32_t index, orca_job_row *out, size_t capacity);
@@ -33,7 +33,7 @@ extern int32_t orca_set_language(int32_t zh);
 typedef struct { int32_t x,y,width,height,state,has_position; } orca_placement;
 extern int32_t orca_load_placement(int32_t kind, orca_placement *out);
 extern int32_t orca_save_placement(int32_t kind, const orca_placement *value);
-typedef struct { char mib[24],percent[24]; int32_t mode,codec,resolution; } orca_settings;
+typedef struct { char mib[24],percent[24]; int32_t mode,codec,resolution,fps; } orca_settings;
 extern int32_t orca_load_settings(orca_settings *out);
 extern int32_t orca_save_settings(const orca_settings *value);
 extern int32_t orca_get_directory(int32_t kind,char *out,size_t cap);
@@ -62,6 +62,7 @@ typedef struct {
     int target_mode;
     int codec;
     int resolution;
+    int fps;
     cui_app *main_app;
     detail_state *detail;
     int language;
@@ -412,6 +413,7 @@ static void frame(cui_ctx *ui, void *user) {
     const char *languages[] = { orca_label(L_ENGLISH), orca_label(L_CHINESE) };
     static const char *codecs[] = { "H264", "HEVC", "AV1" };
     static const char *resolutions[] = { "3840 px", "2560 px", "1920 px", "1280 px" };
+    const char *frame_rates[] = { orca_label(L_ORIGINAL_FPS), "60 fps", "30 fps", "24 fps" };
     window_state *window = (window_state *)user;
     if (!window->icon_tried) {
         window->icon_tried = 1;
@@ -453,6 +455,8 @@ static void frame(cui_ctx *ui, void *user) {
                        .label = orca_label(L_CODEC), .width = CUI_FILL);
             cui_select(ui, "max-edge", resolutions, 4, &window->resolution,
                        .label = orca_label(L_MAX_EDGE), .width = CUI_FILL);
+            cui_select(ui, "max-fps", frame_rates, 4, &window->fps,
+                       .label = orca_label(L_MAX_FPS), .width = CUI_FILL);
         }
         cui_secondary(ui, window->target_mode == 0
             ? orca_label(L_FIXED_HELP)
@@ -474,7 +478,7 @@ static void frame(cui_ctx *ui, void *user) {
             if (cui_button(ui, orca_label(L_START), .variant = CUI_BUTTON_PRIMARY, .disabled = !count)) {
                 const char *value = window->target_mode == 0 ? window->mib : window->percent;
                 window->callback_error = orca_start(value, strlen(value), window->target_mode,
-                    window->codec, edges[window->resolution]) < 0;
+                    window->codec, edges[window->resolution], window->fps) < 0;
                 cui_request_redraw(ui);
             }
             if (cui_button(ui, orca_label(L_CANCEL_ALL), .disabled = !count)) action(ui, window, CANCEL, 0);
@@ -574,7 +578,7 @@ int orca_cui_run(void) {
     if(orca_load_settings(&saved_settings)==1){
         memcpy(window.mib,saved_settings.mib,sizeof(window.mib));
         memcpy(window.percent,saved_settings.percent,sizeof(window.percent));
-        window.target_mode=saved_settings.mode;window.codec=saved_settings.codec;window.resolution=saved_settings.resolution;
+        window.target_mode=saved_settings.mode;window.codec=saved_settings.codec;window.resolution=saved_settings.resolution;window.fps=saved_settings.fps;
     }
     orca_placement saved;
     cui_window_placement placement={0};
@@ -599,7 +603,7 @@ int orca_cui_run(void) {
     }
     orca_settings v={0};
     memcpy(v.mib,window.mib,sizeof(v.mib));memcpy(v.percent,window.percent,sizeof(v.percent));
-    v.mode=window.target_mode;v.codec=window.codec;v.resolution=window.resolution;
+    v.mode=window.target_mode;v.codec=window.codec;v.resolution=window.resolution;v.fps=window.fps;
     orca_save_settings(&v);
     HWND hwnd=(HWND)cui_app_native_window(window.main_app);
     if(window.old_proc)SetWindowLongPtrW(hwnd,GWLP_WNDPROC,(LONG_PTR)window.old_proc);
