@@ -103,7 +103,6 @@ static void shell_drain(window_state *window) {
     size_t units = shell_pending_units;
     shell_pending = NULL;
     shell_pending_units = 0;
-    window->callback_error = 0;
     for (size_t i = 0; i < units;) {
         size_t n = wcslen(data+i);
         int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, data+i,
@@ -153,6 +152,9 @@ static int shell_start(int first) {
         HWND hwnd = NULL;
         EnumWindows(shell_find, (LPARAM)&hwnd);
         if (hwnd) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid) AllowSetForegroundWindow(pid);
             COPYDATASTRUCT copy = { SHELL_COPY_TAG, (DWORD)(units*sizeof(wchar_t)), data };
             DWORD_PTR accepted = 0;
             if (SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, (LPARAM)&copy,

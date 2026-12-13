@@ -583,6 +583,8 @@ static cui_app_desc description(void) {
     };
 }
 
+void orca_shell_shutdown(void) { shell_stop(); }
+
 int orca_cui_run(void) {
     int launch = shell_start(1);
     if (launch <= 0) {
@@ -635,7 +637,6 @@ int orca_cui_run(void) {
     if(window.old_proc)SetWindowLongPtrW(hwnd,GWLP_WNDPROC,(LONG_PTR)window.old_proc);
     RemovePropW(hwnd,L"dotOrcA.window");
     cui_app_destroy(window.main_app);
-    shell_stop();
     return 0;
 }
 
@@ -751,7 +752,6 @@ done:
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)window.old_proc);
         RemovePropW(hwnd, L"dotOrcA.window");
     }
-    shell_stop();
     close_detail(&window);
     cui_app_destroy(app);
     return result;
