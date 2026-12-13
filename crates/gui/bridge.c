@@ -83,6 +83,8 @@ typedef struct {
     bool row_click_seen;
 } window_state;
 
+#include "shell_input.h"
+
 /* No font bundled: read a local Windows font by a wide filesystem path.
    File bytes are copied by CUI; the transient buffer is then freed. */
 static int load_system_cjk(cui_ctx *ui) {
@@ -379,6 +381,14 @@ static void open_advanced(window_state *w) {
 }
 static LRESULT CALLBACK main_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     window_state *w=(window_state*)GetPropW(hwnd,L"dotOrcA.window");
+    if(w && msg==WM_COPYDATA) {
+        if (!shell_receive((const COPYDATASTRUCT *)lp)) return 0;
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        cui_request_redraw(cui_app_ui(w->main_app));
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        return 1;
+    }
     if(w && msg==WM_SYSCOMMAND && (wp&0xfff0)==ORCA_ADVANCED) {
         open_advanced(w);return 0;
     }
@@ -427,7 +437,10 @@ static void frame(cui_ctx *ui, void *user) {
         cui_request_wakeup(ui, 0.05f);
     }
 
-    if (!window->confirm_clear_all) collect_drop(ui, window);
+    if (!window->confirm_clear_all) {
+        collect_drop(ui, window);
+        shell_drain(window);
+    }
     uint32_t count = 0;
     char status[768] = {0};
     int busy = orca_frame(status, sizeof(status), &count);
@@ -571,6 +584,11 @@ static cui_app_desc description(void) {
 }
 
 int orca_cui_run(void) {
+    int launch = shell_start(1);
+    if (launch <= 0) {
+        if (launch < 0) shell_error();
+        return launch < 0 ? 1 : 0;
+    }
     window_state window = { .mib = "100", .percent = "50", .codec = 1, .resolution = 0 };
     cui_app_desc desc = description();
     window.language=orca_ui_init(PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE) == 1;
@@ -588,13 +606,21 @@ int orca_cui_run(void) {
         desc.placement=&placement;
     }
     window.main_app=cui_app_create(&desc);
-    if (!window.main_app) return 1;
+    if (!window.main_app) { shell_stop(); return 1; }
     install_advanced(&window);
+    HWND shell_hwnd = (HWND)cui_app_native_window(window.main_app);
+    if (!window.old_proc || !shell_mark(shell_hwnd)) {
+        if (window.old_proc) SetWindowLongPtrW(shell_hwnd,GWLP_WNDPROC,(LONG_PTR)window.old_proc);
+        RemovePropW(shell_hwnd,L"dotOrcA.window");
+        cui_app_destroy(window.main_app);
+        shell_stop(); shell_error(); return 1;
+    }
     while (cui_app_frame(window.main_app)) {
         frame(cui_app_ui(window.main_app),&window);
         cui_end_frame(cui_app_ui(window.main_app));
         tick_detail(&window);
     }
+    RemovePropW(shell_hwnd, shell_property);
     close_detail(&window);
     cui_window_placement pos;
     if(cui_app_placement(window.main_app,&pos)){
@@ -609,6 +635,7 @@ int orca_cui_run(void) {
     if(window.old_proc)SetWindowLongPtrW(hwnd,GWLP_WNDPROC,(LONG_PTR)window.old_proc);
     RemovePropW(hwnd,L"dotOrcA.window");
     cui_app_destroy(window.main_app);
+    shell_stop();
     return 0;
 }
 
@@ -691,8 +718,40 @@ int orca_cui_self_test(void) {
     result = 14;
     if (orca_action(CLEAR_ALL, 0) != 1 || orca_frame(status, sizeof(status), &count) < 0 ||
         count != 0) goto done;
+    /* Real argv cold import and real cross-process warm import. CI supplies
+       the two cold paths; a manual --self-test without paths still tests IPC. */
+    result = 20;
+    if (shell_start(2) != 1) goto done;
+    install_advanced(&window);
+    HWND shell_hwnd = (HWND)cui_app_native_window(app);
+    if (!window.old_proc || !shell_mark(shell_hwnd)) goto done;
+    int cold_count = shell_pending_units ? 2 : 0;
+    shell_drain(&window);
+    if (orca_frame(status, sizeof(status), &count) < 0 || count != (uint32_t)cold_count) goto done;
+    if (cold_count && (orca_row(0, &a, sizeof(a)) != 1 || orca_row(1, &b, sizeof(b)) != 1 ||
+        strcmp(a.name, "启动 小K & (黑洞) ^ % !.avi") || strcmp(b.name, "-cold 🎬.mp4"))) goto done;
+    result = 21;
+    if (!shell_test_child(shell_hwnd)) goto done;
+    shell_drain(&window);
+    if (orca_frame(status, sizeof(status), &count) < 0 || count != (uint32_t)cold_count+2 ||
+        orca_row((uint32_t)cold_count, &a, sizeof(a)) != 1 ||
+        orca_row((uint32_t)cold_count+1, &b, sizeof(b)) != 1 ||
+        strcmp(a.name, "转发 鹅腿 & (黑洞) ^ % !.avi") || strcmp(b.name, "-forward 🎬.mp4") ||
+        !(a.flags & 1u) || !(b.flags & 1u)) goto done;
+    result = 22;
+    /* Invalid IPC is not accepted or partially queued. */
+    { const wchar_t bad[] = { L'a', 0 };
+      COPYDATASTRUCT copy = { SHELL_COPY_TAG, sizeof(bad), (void *)bad };
+      if (shell_receive(&copy) || shell_pending_units) goto done; }
     result = 0;
 done:
+    if (window.old_proc) {
+        HWND hwnd = (HWND)cui_app_native_window(app);
+        RemovePropW(hwnd, shell_property);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)window.old_proc);
+        RemovePropW(hwnd, L"dotOrcA.window");
+    }
+    shell_stop();
     close_detail(&window);
     cui_app_destroy(app);
     return result;

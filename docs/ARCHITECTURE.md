@@ -27,3 +27,5 @@ v1.3.1 候选：Windows x64 通过现有驱动动态加载模块查询 SDK 12.1 
 最大帧率候选：主界面第五列（原始/60/30/24 fps），Start 冻结、settings.json 兼容旧配置。反交错后按 PTS 分桶 select，仅保留帧、不改变 PTS、不补帧，NVENC 不下载像素；长片 BPP 使用限制后的预计帧率。原始路线及命名不变，显式限制追加 _Nfps。CUDA 实机及 UI 待验收。
 
 帧率限制修正：CFR 降档用 fps 滤镜发布目标名义帧率；VFR 使用目标 tick 时钟的单帧选取及 strip_fps=1 清除旧帧率（该分支要求支持 strip_fps 的 FFmpeg），不补帧。仅主动降帧时改变时间戳精度，原始模式保持既有 PTS；NVENC 目标码率不乘旧/新帧率补偿。用户报告 60→24、100 MiB 目标实际 44.01 MiB；疑因旧 select 未更新编码器名义帧率，待同素材复测。
+
+Shell 导入候选：Windows Unicode argv 在发送者侧转绝对路径；同一 EXE 目录/登录会话以命名 mutex 排除并行主实例，窗口属性定位接收者。WM_COPYDATA 传输有界 UTF-16 双 NUL 批次，复制后普通 UI frame 转 UTF-8 并复用 orca_add_path；不在窗口回调直接操作队列，不自动编码。失败可见，不静默启动第二队列。无新依赖或注册表项；SendTo 快捷方式由用户按 README 建立。不同便携目录可独立运行（目录别名不做物理同一性识别）。
