@@ -6,12 +6,13 @@ use std::{fs, io, path::Path};
 
 const DOCUMENT: &str = "settings.json";
 const LANGUAGE: &str = "ui-language.txt";
-const LEGACY: [(&str, &str); 5] = [
+const LEGACY: [(&str, &str); 6] = [
     (LANGUAGE, "language"),
     ("settings.txt", "encoding"),
     ("directories.txt", "directories"),
     ("main-placement.txt", "main_window"),
     ("details-placement.txt", "details_window"),
+    ("advanced-placement.txt", "advanced_window"),
 ];
 
 fn invalid(name: &str) -> io::Error {
@@ -274,6 +275,9 @@ mod tests {
         assert_eq!(doc["main_window"]["x"],-200);
         assert_eq!(doc["directories"]["output"].as_str(),output.to_str());
         save(&dir,"main-placement.txt","0 0 880 640 1 1\n").unwrap();
+        assert!(read(&dir,"advanced-placement.txt").unwrap().is_none());
+        save(&dir,"advanced-placement.txt","-90 130 720 820 0 1\n").unwrap();
+        assert_eq!(read(&dir,"advanced-placement.txt").unwrap().as_deref(),Some("-90 130 720 820 0 1\n"));
         for (name,value) in old {if name!="main-placement.txt" {assert_eq!(read(&dir,name).unwrap().as_deref(),Some(value));}}
         assert_eq!(read(&dir,LANGUAGE).unwrap().as_deref(),Some("zh-CN\n"));
         assert_eq!(read(&dir,"main-placement.txt").unwrap().as_deref(),Some("0 0 880 640 1 1\n"));

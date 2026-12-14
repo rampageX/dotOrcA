@@ -148,7 +148,7 @@ impl Placement {
 pub unsafe extern "C" fn orca_load_placement(kind: i32, out: *mut Placement) -> i32 {
     if out.is_null() || !out.is_aligned() { return -1; }
     boundary(|app| {
-        match read_config(if kind == 0 { "main-placement.txt" } else { "details-placement.txt" }) {
+        match read_config(match kind {0=>"main-placement.txt",1=>"details-placement.txt",2=>"advanced-placement.txt",_=>return 0}) {
             Ok(Some(s)) => {
                 let Ok(values) = s.split_whitespace().map(str::parse::<i32>).collect::<Result<Vec<_>,_>>() else { return 0; };
                 let [x,y,width,height,state,has_position] = values.as_slice() else { return 0; };
@@ -168,7 +168,7 @@ pub unsafe extern "C" fn orca_save_placement(kind: i32, value: *const Placement)
     boundary(|app| {
         let p = unsafe { value.read() };
         if !p.valid() { return 0; }
-        match save_config(if kind == 0 { "main-placement.txt" } else { "details-placement.txt" }, &format!("{} {} {} {} {} {}\n",p.x,p.y,p.width,p.height,p.state,p.has_position)) {
+        match save_config(match kind {0=>"main-placement.txt",1=>"details-placement.txt",2=>"advanced-placement.txt",_=>return 0}, &format!("{} {} {} {} {} {}\n",p.x,p.y,p.width,p.height,p.state,p.has_position)) {
             Ok(()) => 1,
             Err(e) => { app.notice = message!(ConfigError,e); 0 }
         }
