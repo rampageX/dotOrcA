@@ -96,6 +96,7 @@ typedef struct {
     bool taskbar_com_owned;
     bool taskbar_com_ready;
     bool taskbar_dirty;
+    bool taskbar_recreate;
     int32_t taskbar_last;
     ULONGLONG taskbar_retry_at;
     ULONGLONG taskbar_refresh_at;
@@ -488,10 +489,11 @@ static int clipboard_read(HWND hwnd) {
     return result;
 }
 
-/* Native Windows 7+ taskbar integration. No extra runtime or worker.
-   Local GUID constants avoid a new import library dependency. */
-static const CLSID orca_clsid_taskbar={0x56fdf344,0xfd6d,0x11d0,{0x95,0x8a,0x00,0x60,0x97,0xc9,0xa0,0x90}};
-static const IID orca_iid_taskbar3={0xea1afb91,0x9e28,0x4b86,{0x90,0xe9,0x9e,0x9f,0x8a,0x5e,0xea,0x84}};
+/* Use the Windows SDK UUID definitions (uuid.lib), not hand-transcribed
+   GUID bytes. No extra runtime or worker. */
+static HRESULT taskbar_create(ITaskbarList3 **out){
+    return CoCreateInstance(&CLSID_TaskbarList,NULL,CLSCTX_INPROC_SERVER,&IID_ITaskbarList3,(void**)out);
+}
 static void taskbar_release(window_state *w){
     if(w->taskbar){ITaskbarList3_Release(w->taskbar);w->taskbar=NULL;}
 }
@@ -527,16 +529,16 @@ static void taskbar_update(window_state *w,int32_t value){
         else if(hr==RPC_E_CHANGED_MODE){w->taskbar_com_ready=true;hr=S_OK;}
     }
     if(SUCCEEDED(hr)&&!w->taskbar){
-        hr=CoCreateInstance(&orca_clsid_taskbar,NULL,CLSCTX_INPROC_SERVER,&orca_iid_taskbar3,(void**)&w->taskbar);
+        hr=taskbar_create(&w->taskbar);
         if(SUCCEEDED(hr))hr=ITaskbarList3_HrInit(w->taskbar);
     }
     if(SUCCEEDED(hr)&&w->taskbar){
         HWND hwnd=(HWND)cui_app_native_window(w->main_app);
         if(value<0)hr=ITaskbarList3_SetProgressState(w->taskbar,hwnd,TBPF_NOPROGRESS);
         else{
-            // SetProgressValue starts the ordinary green determinate state;
-            // do not gate it on a separate SetProgressState call.
-            hr=ITaskbarList3_SetProgressValue(w->taskbar,hwnd,(ULONGLONG)value,10000);
+            // Explicit determinate green state followed by the fraction.
+            hr=ITaskbarList3_SetProgressState(w->taskbar,hwnd,TBPF_NORMAL);
+            if(SUCCEEDED(hr))hr=ITaskbarList3_SetProgressValue(w->taskbar,hwnd,(ULONGLONG)value,10000);
         }
     }
     if(FAILED(hr)){
@@ -552,6 +554,9 @@ static void taskbar_tick(window_state *w){
     // COM may dispatch nested messages: do not recursively enter the bridge.
     if(w->taskbar_refreshing)return;
     w->taskbar_refreshing=true;
+    if(w->taskbar_recreate){
+        w->taskbar_recreate=false;taskbar_release(w);w->taskbar_dirty=true;w->taskbar_retry_at=0;
+    }
     int32_t value=orca_taskbar_progress();
     taskbar_update(w,value);
     if(value>=0)taskbar_arm(w);
@@ -565,7 +570,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         taskbar_tick(w);return 0;
     }
     if(w&&w->taskbar_created_msg&&msg==w->taskbar_created_msg){
-        w->taskbar_dirty=true;w->taskbar_retry_at=0;
+        w->taskbar_dirty=true;w->taskbar_recreate=true;w->taskbar_retry_at=0;
         // Retry on the next timer tick after the new taskbar button is ready.
         taskbar_arm(w);
         cui_request_redraw(cui_app_ui(w->main_app));
@@ -1081,6 +1086,19 @@ int orca_cui_self_test(void) {
     if(!window.taskbar_timer)goto done;
     SendMessageW(shell_hwnd,WM_TIMER,ORCA_TASKBAR_TIMER,0);
     if(window.taskbar_timer||window.taskbar_last>=0||orca_taskbar_progress()!=-1)goto done;
+    result = 26;
+    // Exercise the actual COM interface acquisition. The hidden CI window
+    // cannot attest to the appearance of an Explorer taskbar button.
+    {
+        HRESULT init=CoInitializeEx(NULL,COINIT_APARTMENTTHREADED);
+        if(FAILED(init)&&init!=RPC_E_CHANGED_MODE)goto done;
+        ITaskbarList3 *probe=NULL;
+        HRESULT hr=taskbar_create(&probe);
+        bool acquired=SUCCEEDED(hr)&&probe!=NULL;
+        if(probe)ITaskbarList3_Release(probe);
+        if(SUCCEEDED(init))CoUninitialize();
+        if(!acquired)goto done;
+    }
     result = 0;
 done:
     if (window.old_proc) {

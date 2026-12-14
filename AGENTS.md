@@ -36,3 +36,5 @@
 - 任务栏进度：Windows ITaskbarList3 仅主 HWND，绿色普通进度，按当前队列中已 Start 的任务等权聚合，终态计完成份额（非成功率），未启动任务与媒体预读不计；全部终态后清除，重试或队列变动可回退。复用 GUI 快照，不增加后台检测；COM 在 UI 线程按需初始化、平衡释放，Explorer 恢复重绘，失败不影响转码。Rust 聚合回归及 Windows 构建，任务栏视觉效果实机验收。
 
 - 任务栏刷新使用主 HWND 原生 200 ms 定时器，只在已启动任务运行或 Shell 按钮重建时启用；直接读取最新队列快照，与 CUI 绘制解耦，完成清除并停止；未启动任务不计，首项跳过仍继续跟踪剩余任务。Shell API 错误保留 HRESULT 诊断，不中断压缩。
+
+- 任务栏接口 CLSID/IID 使用 Windows SDK 的 CLSID_TaskbarList/IID_ITaskbarList3（uuid.lib，无新增运行时），禁止手填 GUID；CI 原生自检必须实际 CoCreateInstance 并释放接口，不以定时器/聚合通过代替接口可用性。TaskbarButtonCreated 后重建 COM 对象，显式 TBPF_NORMAL 与 SetProgressValue；最小化定时器保留。
