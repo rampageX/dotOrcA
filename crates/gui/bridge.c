@@ -1,6 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
 #include <windows.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <cui/cui.h>
 #include <cui/cui_app.h>
 #include <stdint.h>
@@ -28,6 +30,7 @@ extern int32_t orca_start(const char *size, size_t size_len, int32_t mode, int32
 extern int32_t orca_action(uint32_t action, uint32_t id);
 extern int32_t orca_archive_delete_count(void);
 extern int32_t orca_frame(char *out, size_t capacity, uint32_t *count);
+extern int32_t orca_taskbar_progress(void);
 extern int32_t orca_row(uint32_t index, orca_job_row *out, size_t capacity);
 extern int32_t orca_detail(uint32_t id, uint32_t section, char *out, size_t capacity);
 extern int32_t orca_ui_init(int32_t system_zh);
@@ -46,6 +49,7 @@ extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,
 #define DIR_CAP 131072
 #define ORCA_ADVANCED 0x1ff0
 #define ORCA_CLIPBOARD 0x1fe0
+#define ORCA_TASKBAR_TIMER 0x4f52
 #define DETAIL_CAP 131072
 typedef struct {
     cui_app *app;
@@ -87,6 +91,18 @@ typedef struct {
     char output_dir[DIR_CAP],tools_dir[DIR_CAP],archive_dir[DIR_CAP];
     int32_t archive_mode,archive_same_name;
     WNDPROC old_proc;
+    ITaskbarList3 *taskbar;
+    UINT taskbar_created_msg;
+    bool taskbar_com_owned;
+    bool taskbar_com_ready;
+    bool taskbar_dirty;
+    bool taskbar_recreate;
+    int32_t taskbar_last;
+    ULONGLONG taskbar_retry_at;
+    ULONGLONG taskbar_refresh_at;
+    bool taskbar_timer;
+    bool taskbar_refreshing;
+    HRESULT taskbar_error;
     uint32_t last_row_click;
     ULONGLONG last_row_click_time;
     POINT last_row_click_pos;
@@ -473,8 +489,92 @@ static int clipboard_read(HWND hwnd) {
     return result;
 }
 
+/* Use the Windows SDK UUID definitions (uuid.lib), not hand-transcribed
+   GUID bytes. No extra runtime or worker. */
+static HRESULT taskbar_create(ITaskbarList3 **out){
+    return CoCreateInstance(&CLSID_TaskbarList,NULL,CLSCTX_INPROC_SERVER,&IID_ITaskbarList3,(void**)out);
+}
+static void taskbar_release(window_state *w){
+    if(w->taskbar){ITaskbarList3_Release(w->taskbar);w->taskbar=NULL;}
+}
+static void taskbar_disarm(window_state *w){
+    if(w->taskbar_timer){KillTimer((HWND)cui_app_native_window(w->main_app),ORCA_TASKBAR_TIMER);w->taskbar_timer=false;}
+}
+static void taskbar_arm(window_state *w){
+    if(!w->taskbar_timer)w->taskbar_timer=SetTimer((HWND)cui_app_native_window(w->main_app),ORCA_TASKBAR_TIMER,200,NULL)!=0;
+}
+static void taskbar_close(window_state *w){
+    taskbar_disarm(w);
+    if(w->taskbar){
+        HWND hwnd=(HWND)cui_app_native_window(w->main_app);
+        ITaskbarList3_SetProgressState(w->taskbar,hwnd,TBPF_NOPROGRESS);
+    }
+    taskbar_release(w);
+    if(w->taskbar_com_owned)CoUninitialize();
+    w->taskbar_com_owned=false;w->taskbar_com_ready=false;
+}
+static void taskbar_update(window_state *w,int32_t value){
+    // Idle never initializes COM. Ignore optional shell failures, throttling
+    // reconnection; TaskbarButtonCreated also refreshes after Explorer restart.
+    if(value<0&&!w->taskbar&&w->taskbar_last<0)return;
+    ULONGLONG now=GetTickCount64();
+    // Reassert periodically even when progress is unchanged: Explorer can
+    // recreate the button without any change to the encoding percentage.
+    if(!w->taskbar_dirty&&value==w->taskbar_last&&(value<0||now<w->taskbar_refresh_at))return;
+    if(now<w->taskbar_retry_at)return;
+    HRESULT hr=S_OK;
+    if(!w->taskbar_com_ready){
+        hr=CoInitializeEx(NULL,COINIT_APARTMENTTHREADED);
+        if(SUCCEEDED(hr)){w->taskbar_com_owned=true;w->taskbar_com_ready=true;}
+        else if(hr==RPC_E_CHANGED_MODE){w->taskbar_com_ready=true;hr=S_OK;}
+    }
+    if(SUCCEEDED(hr)&&!w->taskbar){
+        hr=taskbar_create(&w->taskbar);
+        if(SUCCEEDED(hr))hr=ITaskbarList3_HrInit(w->taskbar);
+    }
+    if(SUCCEEDED(hr)&&w->taskbar){
+        HWND hwnd=(HWND)cui_app_native_window(w->main_app);
+        if(value<0)hr=ITaskbarList3_SetProgressState(w->taskbar,hwnd,TBPF_NOPROGRESS);
+        else{
+            // Explicit determinate green state followed by the fraction.
+            hr=ITaskbarList3_SetProgressState(w->taskbar,hwnd,TBPF_NORMAL);
+            if(SUCCEEDED(hr))hr=ITaskbarList3_SetProgressValue(w->taskbar,hwnd,(ULONGLONG)value,10000);
+        }
+    }
+    if(FAILED(hr)){
+        w->taskbar_error=hr;
+        taskbar_release(w);w->taskbar_dirty=true;w->taskbar_retry_at=now+1000;
+    }else{
+        w->taskbar_error=S_OK;
+        w->taskbar_last=value;w->taskbar_dirty=false;w->taskbar_retry_at=0;
+        w->taskbar_refresh_at=now+1000;
+    }
+}
+static void taskbar_tick(window_state *w){
+    // COM may dispatch nested messages: do not recursively enter the bridge.
+    if(w->taskbar_refreshing)return;
+    w->taskbar_refreshing=true;
+    if(w->taskbar_recreate){
+        w->taskbar_recreate=false;taskbar_release(w);w->taskbar_dirty=true;w->taskbar_retry_at=0;
+    }
+    int32_t value=orca_taskbar_progress();
+    taskbar_update(w,value);
+    if(value>=0)taskbar_arm(w);
+    else if(w->taskbar_last<0)taskbar_disarm(w);
+    w->taskbar_refreshing=false;
+}
+
 static LRESULT CALLBACK main_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     window_state *w=(window_state*)GetPropW(hwnd,L"dotOrcA.window");
+    if(w&&msg==WM_TIMER&&wp==ORCA_TASKBAR_TIMER){
+        taskbar_tick(w);return 0;
+    }
+    if(w&&w->taskbar_created_msg&&msg==w->taskbar_created_msg){
+        w->taskbar_dirty=true;w->taskbar_recreate=true;w->taskbar_retry_at=0;
+        // Retry on the next timer tick after the new taskbar button is ready.
+        taskbar_arm(w);
+        cui_request_redraw(cui_app_ui(w->main_app));
+    }
     if(w && msg==WM_COPYDATA) {
         if (!shell_receive((const COPYDATASTRUCT *)lp)) return 0;
         if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
@@ -500,6 +600,8 @@ static LRESULT CALLBACK main_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
 }
 static void install_advanced(window_state *w) {
     HWND hwnd=(HWND)cui_app_native_window(w->main_app);
+    w->taskbar_created_msg=RegisterWindowMessageW(L"TaskbarButtonCreated");
+    w->taskbar_last=-1;w->taskbar_dirty=true;
     SetPropW(hwnd,L"dotOrcA.window",w);
     w->old_proc=(WNDPROC)SetWindowLongPtrW(hwnd,GWLP_WNDPROC,(LONG_PTR)main_proc);
     HMENU menu=GetSystemMenu(hwnd,FALSE);
@@ -644,6 +746,13 @@ static void frame(cui_ctx *ui, void *user) {
     uint32_t count = 0;
     char status[768] = {0};
     int busy = orca_frame(status, sizeof(status), &count);
+    // The timer is authoritative, including minimized windows. The main
+    // frame supplies a fallback when SetTimer is unavailable.
+    if(window->old_proc&&busy>=0&&!window->taskbar_timer)taskbar_tick(window);
+    if(FAILED(window->taskbar_error)){
+        size_t used=strlen(status);
+        if(used<sizeof(status))snprintf(status+used,sizeof(status)-used," | Taskbar HRESULT 0x%08lX",(unsigned long)window->taskbar_error);
+    }
     int delete_count=orca_archive_delete_count();
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 20, .gap = 12,
                .bg = CUI_COLOR_BACKGROUND) {
@@ -701,8 +810,13 @@ static void frame(cui_ctx *ui, void *user) {
         cui_row(ui, .width = CUI_FILL, .gap = 8) {
             if (cui_button(ui, orca_label(L_START), .variant = CUI_BUTTON_PRIMARY, .disabled = !count||delete_count<0)) {
                 const char *value = window->target_mode == 0 ? window->mib : window->percent;
-                window->callback_error = orca_start(value, strlen(value), window->target_mode,
-                    window->codec, edges[window->resolution], window->fps) < 0;
+                int32_t started=orca_start(value, strlen(value), window->target_mode,
+                    window->codec, edges[window->resolution], window->fps);
+                window->callback_error = started < 0;
+                if(started==1&&window->old_proc){
+                    // Do not wait for a UI frame after the first file skips.
+                    taskbar_tick(window);
+                }
                 cui_request_redraw(ui);
             }
             if (cui_button(ui, orca_label(L_CANCEL_ALL), .disabled = !count)) action(ui, window, CANCEL, 0);
@@ -752,7 +866,7 @@ static void frame(cui_ctx *ui, void *user) {
         }
     }
     if(window->advanced_app||window->advanced_pending)cui_request_wakeup(ui,0.02f);
-    else if (busy > 0 || window->detail) cui_request_wakeup(ui, 0.1f);
+    else if (busy > 0 || window->detail || (!window->taskbar_timer&&window->taskbar_dirty&&window->taskbar_last>=0)) cui_request_wakeup(ui, 0.1f);
 }
 
 static cui_app_desc description(void) {
@@ -815,6 +929,7 @@ int orca_cui_run(void) {
     memcpy(v.mib,window.mib,sizeof(v.mib));memcpy(v.percent,window.percent,sizeof(v.percent));
     v.mode=window.target_mode;v.codec=window.codec;v.resolution=window.resolution;v.fps=window.fps;
     orca_save_settings(&v);
+    taskbar_close(&window);
     HWND hwnd=(HWND)cui_app_native_window(window.main_app);
     if(window.old_proc)SetWindowLongPtrW(hwnd,GWLP_WNDPROC,(LONG_PTR)window.old_proc);
     RemovePropW(hwnd,L"dotOrcA.window");
@@ -964,6 +1079,26 @@ int orca_cui_self_test(void) {
     if(!open_advanced(&window)||window.archive_mode!=committed_mode||window.archive_same_name!=committed_same)goto done;
     tick_advanced(&window);
     close_advanced(&window);
+    result = 25;
+    // Native timer dispatch while only unstarted tasks exist must disarm
+    // without showing a phantom bar or changing queue state.
+    taskbar_arm(&window);
+    if(!window.taskbar_timer)goto done;
+    SendMessageW(shell_hwnd,WM_TIMER,ORCA_TASKBAR_TIMER,0);
+    if(window.taskbar_timer||window.taskbar_last>=0||orca_taskbar_progress()!=-1)goto done;
+    result = 26;
+    // Exercise the actual COM interface acquisition. The hidden CI window
+    // cannot attest to the appearance of an Explorer taskbar button.
+    {
+        HRESULT init=CoInitializeEx(NULL,COINIT_APARTMENTTHREADED);
+        if(FAILED(init)&&init!=RPC_E_CHANGED_MODE)goto done;
+        ITaskbarList3 *probe=NULL;
+        HRESULT hr=taskbar_create(&probe);
+        bool acquired=SUCCEEDED(hr)&&probe!=NULL;
+        if(probe)ITaskbarList3_Release(probe);
+        if(SUCCEEDED(init))CoUninitialize();
+        if(!acquired)goto done;
+    }
     result = 0;
 done:
     if (window.old_proc) {
@@ -974,6 +1109,7 @@ done:
     }
     close_advanced(&window);
     close_detail(&window);
+    taskbar_close(&window);
     cui_app_destroy(app);
     return result;
 }
