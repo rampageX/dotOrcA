@@ -712,6 +712,29 @@ mod tests {
     }
 
     #[test]
+    fn archive_mode_is_valid_and_ignores_manual_target() {
+        assert!(settings_valid("100","50",2,2,3));
+        assert!(!settings_valid("100","50",3,2,3));
+        let path=std::env::temp_dir().join("archive-mode-ffi-missing-source.mp4");
+        let input=path.to_str().unwrap();
+        unsafe {
+            assert_eq!(orca_add_path(input.as_ptr().cast(),input.len()),1);
+            assert_eq!(orca_archive_delete_count(),0);
+            assert_eq!(orca_action(5,0),0);
+            assert_eq!(orca_start(ptr::null(),0,2,1,1280,2),1);
+        }
+        APP.with_borrow_mut(|app|{
+            let jobs=app.queue.as_ref().unwrap().snapshot();
+            let settings=jobs[0].settings.unwrap();
+            assert_eq!(settings.target(),Target::Archive);
+            assert_eq!(settings.codec(),Codec::Av1);
+            assert_eq!(settings.max_long_edge(),1280);
+            assert_eq!(settings.frame_limit(),orca_core::budget::FrameLimit::Fps30);
+        });
+        shutdown();
+    }
+
+    #[test]
     fn human_size_and_diagnostic_preserve_units_and_error_tail() {
         assert_eq!(readable_size(0), "0 B");
         assert_eq!(readable_size(1024), "1.00 KiB");
@@ -748,7 +771,7 @@ mod tests {
             assert_eq!(orca_start(size.as_ptr().cast(), 0, 0, 1, 1920, 0), 0);
             assert_eq!(orca_start(size.as_ptr().cast(), size.len(), 0, -1, 1920, 0), 0);
             assert_eq!(orca_start(b"101".as_ptr().cast(), 3, 1, 1, 1920, 0), 0);
-            assert_eq!(orca_start(size.as_ptr().cast(), size.len(), 2, 1, 1920, 0), 0);
+            assert_eq!(orca_start(size.as_ptr().cast(), size.len(), 3, 1, 1920, 0), 0);
             assert_eq!(orca_start(size.as_ptr().cast(), size.len(), 0, 1, 1920, 4), 0);
             let mut row = std::mem::MaybeUninit::<Row>::uninit();
             assert_eq!(orca_row(0, row.as_mut_ptr(), 1), -1);
