@@ -666,12 +666,12 @@ fn detail_section(job: &Job, lang: Language, section: u32) -> String {
     match section {
         0 => {
             lines.push(localized!(lang,SourceSize,source_size(job,lang)));
-            lines.push(localized!(lang,SourcePath,job.source.display()));
             lines.push(job.source_info.as_deref().map_or_else(|| {
                 if job.source_meta_pending {text::literal(lang,Msg::MetadataReading).into()}
                 else if let Some(error)=&job.source_meta_error {text::localize(lang,error)}
                 else {text::literal(lang,Msg::NoSourceMeta).into()}
             },|s|text::lines(lang,s)));
+            lines.push(localized!(lang,SourcePath,job.source.display()));
         }
         1 => {
             if let Some(target) = target_text(job,lang) { lines.push(localized!(lang,TargetStatus,target)); }
@@ -680,7 +680,6 @@ fn detail_section(job: &Job, lang: Language, section: u32) -> String {
             if let Some(path) = &job.destination { lines.push(localized!(lang,Destination,path.display())); }
         }
         2 => {
-            if let Some(path) = &job.output { lines.push(localized!(lang,SavedOutput,path.display())); }
             if let (Some(bytes),Some(elapsed)) = (job.bytes,job.elapsed) {
                 lines.push(localized!(lang,OutputStatus,readable_size(bytes),format!("{:.1}",elapsed.as_secs_f64())));
                 if let Some(limit)=job.target_bytes.filter(|&n|n>0 && bytes>n) {
@@ -688,6 +687,7 @@ fn detail_section(job: &Job, lang: Language, section: u32) -> String {
                 }
             }
             if job.output.is_some() { lines.push(job.output_info.as_deref().map_or_else(||text::literal(lang,Msg::NoOutputMeta).into(),|s|text::lines(lang,s))); }
+            if let Some(path) = &job.output { lines.push(localized!(lang,SavedOutput,path.display())); }
         }
         3 => {
             lines.push(phase_text(job.phase,lang).into());
@@ -829,6 +829,38 @@ mod tests {
             assert_eq!(settings.max_long_edge(),1280);
             assert_eq!(settings.frame_limit(),orca_core::budget::FrameLimit::Fps30);
         });
+        shutdown();
+    }
+
+    #[test]
+    fn detail_sections_show_media_duration_separately_from_encode_time(){
+        let path=std::env::temp_dir().join("duration-test.mp4");
+        let path_str=path.to_str().unwrap();
+        let mut buf=[0;4096];let mut count=0;
+        unsafe{
+            assert_eq!(orca_add_path(path_str.as_ptr().cast(),path_str.len()),1);
+            assert!(orca_frame(buf.as_mut_ptr(),buf.len(),&mut count)>=0);
+        }
+        let id=APP.with_borrow_mut(|app|{
+            let job=std::sync::Arc::make_mut(&mut app.snapshot[0]);
+            let raw=serde_json::json!({"format":{"duration":"14391.594667"},"streams":[]});
+            let info=orca_core::media::parse(path.clone(),raw.to_string().as_bytes()).unwrap();
+            job.source_info=Some(text::media_summary(&info));
+            job.output_info=job.source_info.clone();
+            job.output=Some(path.clone());
+            job.bytes=Some(1024);
+            job.elapsed=Some(std::time::Duration::from_secs(17));
+            app.language=Language::Zh;
+            job.id
+        });
+        unsafe{
+            for section in [0,2]{
+                assert_eq!(orca_detail(id,section,buf.as_mut_ptr(),buf.len()),1);
+                let content=std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap();
+                assert!(content.lines().any(|s|s=="时长：03:59:51.594"));
+                assert!(content.find("时长：").unwrap()<content.find("duration-test.mp4").unwrap());
+            }
+        }
         shutdown();
     }
 
