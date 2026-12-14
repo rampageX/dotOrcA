@@ -665,7 +665,7 @@ static void frame(cui_ctx *ui, void *user) {
             }
             bool same_name=window->archive_same_name!=0;
             if(cui_checkbox(ui,orca_label(L_ARCHIVE_SAME_NAME),&same_name))window->archive_same_name=same_name?1:0;
-            cui_secondary(ui,orca_label(L_ARCHIVE_SAME_NAME_HELP),.width=CUI_FILL);
+            cui_secondary(ui,orca_label(L_ARCHIVE_SAME_NAME_HELP));
             if(window->advanced_error)
                 cui_text(ui,orca_label(window->advanced_error==2?L_POLICY_ERROR:window->advanced_error==3?L_SAVE_ERROR:L_DIR_ERROR),.color=CUI_COLOR_DANGER,.width=CUI_FILL);
             cui_dialog_footer(ui) {

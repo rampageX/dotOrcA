@@ -106,7 +106,10 @@ mod native{
         let offset=std::mem::offset_of!(RenameInfo,name);
         let length=u32::try_from(name.len().checked_mul(2).ok_or_else(||io::Error::other("Path too long"))?)
             .map_err(|_|io::Error::other("Path too long"))?;
-        let size=(offset+length as usize).max(std::mem::size_of::<RenameInfo>());
+        // FileName is NUL-terminated, but FileNameLength excludes that NUL.
+        // Include the terminator in the actual size passed to Win32, not
+        // merely in alignment padding of the backing allocation.
+        let size=(offset+length as usize+2).max(std::mem::size_of::<RenameInfo>());
         let mut buffer=vec![0u64;size.div_ceil(8)];
         // SAFETY: aligned allocation sized for the header and UTF-16 payload.
         // Zero flags prohibit replacement; root is NULL, name is absolute.
@@ -115,7 +118,8 @@ mod native{
             std::ptr::addr_of_mut!((*p).length).write(length);
             std::ptr::copy_nonoverlapping(name.as_ptr(),buffer.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),name.len());
             if SetFileInformationByHandle(file.as_raw_handle(),3,buffer.as_ptr().cast(),size as u32)==0{
-                return Err(io::Error::last_os_error());
+                let error=io::Error::last_os_error();
+                return Err(io::Error::new(error.kind(),format!("Rename to {}: {}",destination.display(),error)));
             }
         }
         Ok(())
@@ -256,6 +260,7 @@ mod tests{
         std::fs::write(&dest,[3u8;16]).unwrap();
         let r=Receipt{source:stamp(&src).unwrap(),output:stamp(&stage).unwrap()};
         assert!(commit_same_name(&src,&stage,&dest,r,false).is_err());
+        assert_eq!(std::fs::read(&stage).unwrap(),vec![2;64]);
         assert_eq!(std::fs::read(&src).unwrap(),vec![1;128]);
         assert_eq!(std::fs::read(&dest).unwrap(),vec![3;16]);
         let outcome=commit_same_name(&src,&stage,&src,r,true).unwrap();
