@@ -23,6 +23,7 @@ typedef struct {
 } orca_job_row;
 
 extern int32_t orca_add_path(const char *path, size_t path_len);
+extern int32_t orca_import_clipboard(const char *text, size_t len);
 extern int32_t orca_start(const char *size, size_t size_len, int32_t mode, int32_t codec, uint32_t edge, int32_t fps);
 extern int32_t orca_action(uint32_t action, uint32_t id);
 extern int32_t orca_frame(char *out, size_t capacity, uint32_t *count);
@@ -42,6 +43,7 @@ extern int32_t orca_get_policy(orca_policy *out,int32_t defaults);
 extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy);
 #define DIR_CAP 131072
 #define ORCA_ADVANCED 0x1ff0
+#define ORCA_CLIPBOARD 0x1fe0
 #define DETAIL_CAP 131072
 typedef struct {
     cui_app *app;
@@ -72,6 +74,7 @@ typedef struct {
     int callback_error;
     int icon_tried;
     bool confirm_clear_all;
+    bool clipboard_pending;
     bool advanced;
     int advanced_error;
     orca_policy policy;
@@ -379,6 +382,50 @@ static void open_advanced(window_state *w) {
     w->advanced=true;w->advanced_error=0;
     cui_request_redraw(cui_app_ui(w->main_app));
 }
+/* Read only on an explicit menu action, on the UI thread. Copy the
+   bounded UTF-16 text and release the clipboard before calling Rust. */
+static int clipboard_submit(const wchar_t *text, size_t units) {
+    if (!text || units > SHELL_MAX_UNITS) return orca_import_clipboard(NULL, 0);
+    if (!units) return orca_import_clipboard("", 0);
+    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text,
+                                    (int)units, NULL, 0, NULL, NULL);
+    char *utf8 = bytes > 0 ? malloc((size_t)bytes) : NULL;
+    int result;
+    if (!utf8 || WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text,
+                      (int)units, utf8, bytes, NULL, NULL) != bytes)
+        result = orca_import_clipboard(NULL, 0);
+    else result = orca_import_clipboard(utf8, (size_t)bytes);
+    free(utf8);
+    return result;
+}
+
+static int clipboard_read(HWND hwnd) {
+    wchar_t *copy = NULL;
+    size_t units = 0;
+    if (OpenClipboard(hwnd)) {
+        HANDLE data = GetClipboardData(CF_UNICODETEXT);
+        if (data) {
+            SIZE_T bytes = GlobalSize(data);
+            const wchar_t *wide = GlobalLock(data);
+            if (wide) {
+                size_t limit = bytes / sizeof(wchar_t);
+                if (limit > SHELL_MAX_UNITS + 1u) limit = SHELL_MAX_UNITS + 1u;
+                const wchar_t *end = wmemchr(wide, 0, limit);
+                if (end) {
+                    units = (size_t)(end - wide);
+                    copy = malloc((units + 1) * sizeof(wchar_t));
+                    if (copy) memcpy(copy, wide, (units + 1) * sizeof(wchar_t));
+                }
+                GlobalUnlock(data);
+            }
+        }
+        CloseClipboard();
+    }
+    int result = clipboard_submit(copy, units);
+    free(copy);
+    return result;
+}
+
 static LRESULT CALLBACK main_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     window_state *w=(window_state*)GetPropW(hwnd,L"dotOrcA.window");
     if(w && msg==WM_COPYDATA) {
@@ -388,6 +435,12 @@ static LRESULT CALLBACK main_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         cui_request_redraw(cui_app_ui(w->main_app));
         PostMessageW(hwnd, WM_NULL, 0, 0);
         return 1;
+    }
+    if(w && msg==WM_SYSCOMMAND && (wp&0xfff0)==ORCA_CLIPBOARD) {
+        w->clipboard_pending=true;
+        cui_request_redraw(cui_app_ui(w->main_app));
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        return 0;
     }
     if(w && msg==WM_SYSCOMMAND && (wp&0xfff0)==ORCA_ADVANCED) {
         open_advanced(w);return 0;
@@ -402,12 +455,16 @@ static void install_advanced(window_state *w) {
     wchar_t title[128];
     MultiByteToWideChar(CP_UTF8,0,orca_label(L_ADVANCED),-1,title,128);
     InsertMenuW(menu,SC_CLOSE,MF_BYCOMMAND|MF_STRING,ORCA_ADVANCED,title);
+    MultiByteToWideChar(CP_UTF8,0,orca_label(L_CLIPBOARD_IMPORT),-1,title,128);
+    InsertMenuW(menu,SC_CLOSE,MF_BYCOMMAND|MF_STRING,ORCA_CLIPBOARD,title);
 }
 static void update_advanced_menu(window_state *w) {
     HWND hwnd=(HWND)cui_app_native_window(w->main_app);
     wchar_t title[128];
     MultiByteToWideChar(CP_UTF8,0,orca_label(L_ADVANCED),-1,title,128);
     ModifyMenuW(GetSystemMenu(hwnd,FALSE),ORCA_ADVANCED,MF_BYCOMMAND|MF_STRING,ORCA_ADVANCED,title);
+    MultiByteToWideChar(CP_UTF8,0,orca_label(L_CLIPBOARD_IMPORT),-1,title,128);
+    ModifyMenuW(GetSystemMenu(hwnd,FALSE),ORCA_CLIPBOARD,MF_BYCOMMAND|MF_STRING,ORCA_CLIPBOARD,title);
 }
 static void browse_directory(window_state *w,char *path,size_t cap) {
     BROWSEINFOW info={0};info.hwndOwner=(HWND)cui_app_native_window(w->main_app);
@@ -440,6 +497,10 @@ static void frame(cui_ctx *ui, void *user) {
     if (!window->confirm_clear_all) {
         collect_drop(ui, window);
         shell_drain(window);
+        if (window->clipboard_pending) {
+            window->clipboard_pending=false;
+            window->callback_error=clipboard_read((HWND)cui_app_native_window(window->main_app)) < 0;
+        }
     }
     uint32_t count = 0;
     char status[768] = {0};
@@ -744,6 +805,25 @@ int orca_cui_self_test(void) {
     { const wchar_t bad[] = { L'a', 0 };
       COPYDATASTRUCT copy = { SHELL_COPY_TAG, sizeof(bad), (void *)bad };
       if (shell_receive(&copy) || shell_pending_units) goto done; }
+    /* Exercise the native menu command and UTF-16 conversion with a synthetic
+       clipboard payload; do not overwrite the user's real clipboard. */
+    result = 23;
+    if (GetMenuState(GetSystemMenu(shell_hwnd,FALSE),ORCA_CLIPBOARD,MF_BYCOMMAND)==(UINT)-1) goto done;
+    SendMessageW(shell_hwnd, WM_SYSCOMMAND, ORCA_CLIPBOARD, 0);
+    if (!window.clipboard_pending) goto done;
+    window.clipboard_pending=false;
+    {
+        static const wchar_t clip[] =
+            L"\"C:\\Test & ( ) ^ % !\\剪贴板 鹅腿.avi\"\r\n"
+            L"C:\\Test\\-clip \xD83C" L"\xDFAC.mp4\n\nrelative.mp4";
+        if (clipboard_submit(clip, sizeof(clip)/sizeof(clip[0])-1) != 1 ||
+            orca_frame(status,sizeof(status),&count)<0 || count!=(uint32_t)cold_count+4 ||
+            orca_row((uint32_t)cold_count+2,&a,sizeof(a))!=1 ||
+            orca_row((uint32_t)cold_count+3,&b,sizeof(b))!=1 ||
+            strcmp(a.name,"剪贴板 鹅腿.avi") || strcmp(b.name,"-clip 🎬.mp4") ||
+            !(a.flags & 1u) || !(b.flags & 1u) ||
+            !strstr(status,"Clipboard: 2 added, 1 invalid, 0 rejected")) goto done;
+    }
     result = 0;
 done:
     if (window.old_proc) {

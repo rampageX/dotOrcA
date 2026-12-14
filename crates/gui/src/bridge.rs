@@ -304,6 +304,51 @@ pub unsafe extern "C" fn orca_add_path(
     })
 }
 
+// Clipboard text is one complete path per line, optionally enclosed in
+// double quotes (Everything / Explorer). No shell interpretation, file
+// extension whitelist or synchronous filesystem access.
+fn clipboard_path(line: &str) -> Option<&Path> {
+    let line = line.trim();
+    let path = if let Some(rest) = line.strip_prefix('"') {
+        rest.strip_suffix('"')?
+    } else { line };
+    if path.is_empty() || path.contains('"') || path.chars().any(char::is_control)
+        || path.len() > 131_072 {
+        return None;
+    }
+    let path = Path::new(path);
+    (path.is_absolute() && path.file_stem().is_some()).then_some(path)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn orca_import_clipboard(value: *const c_char, len: usize) -> i32 {
+    boundary(|app| {
+        let input = if !value.is_null() && len == 0 { Ok("") }
+            else { unsafe { utf8(value, len, 2 * 1024 * 1024) } };
+        let Ok(input) = input else {
+            app.notice = text::en(Msg::ClipboardUnreadable).into();
+            return 0;
+        };
+        let (mut added, mut invalid, mut rejected) = (0, 0, 0);
+        let mut first_error: Option<String> = None;
+        for line in input.lines().filter(|line| !line.trim().is_empty()) {
+            let Some(path) = clipboard_path(line) else { invalid += 1; continue; };
+            if first_error.is_some() { rejected += 1; continue; }
+            let paths = app.paths.clone();
+            let result = app.queue().and_then(|q| q.add_with_paths(path, paths).map_err(str::to_owned));
+            match result {
+                Ok(_) => added += 1,
+                Err(e) => { rejected += 1; first_error = Some(e); }
+            }
+        }
+        app.notice = match first_error {
+            Some(error) => message!(ClipboardImportError, added, invalid, rejected, error),
+            None => message!(ClipboardImport, added, invalid, rejected),
+        };
+        1
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn orca_start(
     size: *const c_char,
@@ -605,6 +650,37 @@ pub unsafe extern "C" fn orca_detail(id: u32, section: u32, out: *mut c_char, ca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_import_preserves_complete_paths_and_reports_invalid_lines() {
+        let root = std::env::temp_dir();
+        let a = root.join("小K 的鹅腿坟场 & (黑洞) ^ % !.avi");
+        let b = root.join("-clip 🎬.mp4");
+        let c = root.join("extensionless");
+        let input = format!("\"{}\"\r\n{}\n\n\"{}\"\r\nrelative.mp4\n\"broken", a.display(), b.display(), c.display());
+        assert_eq!(clipboard_path(&format!("\"{}\"", a.display())), Some(a.as_path()));
+        assert!(clipboard_path("relative.mp4").is_none());
+        assert!(clipboard_path("\"broken").is_none());
+        assert_eq!(text::localize(Language::Zh, &message!(ClipboardImportError, 1, 2, 3, text::en(Msg::QueueFull))),
+            "剪贴板：导入 1 个，无效 2 个，未入队 3 个 | 队列已满，请清除已结束任务后再添加。");
+        let mut status = [0; 768];
+        let mut count = 0;
+        unsafe {
+            assert_eq!(orca_import_clipboard(input.as_ptr().cast(), input.len()), 1);
+            assert!(orca_frame(status.as_mut_ptr(), status.len(), &mut count) >= 0);
+            assert_eq!(count, 3);
+            assert!(std::ffi::CStr::from_ptr(status.as_ptr()).to_str().unwrap()
+                .contains("Clipboard: 3 added, 2 invalid, 0 rejected"));
+            assert_eq!(orca_import_clipboard(ptr::null(), 0), 0);
+            assert_eq!(orca_import_clipboard(b"".as_ptr().cast(), 0), 1);
+            assert!(orca_frame(status.as_mut_ptr(), status.len(), &mut count) >= 0);
+            assert_eq!(count, 3);
+        }
+        APP.with_borrow_mut(|app| {
+            assert!(app.snapshot.iter().zip([a, b, c]).all(|(j,p)| j.source == p && j.phase == Phase::Waiting));
+        });
+        shutdown();
+    }
 
     #[test]
     fn config_values_and_paths_are_validated() {
