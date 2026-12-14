@@ -36,12 +36,10 @@ pub(crate) fn track_description(s:&Stream)->String{
     let attached=if s.attached_picture{"; attached_pic=1"}else{""};
     format!("#{index} {kind}/{codec} [tag={tag:?}{attached}]")
 }
-pub(crate) fn skip_reason(info:&MediaInfo)->Result<Option<&'static str>,budget::Error>{
+pub(crate) fn skip_reason(info:&MediaInfo,max_long_edge:u32,frame_limit:budget::FrameLimit)->Result<Option<&'static str>,budget::Error>{
     let v=video(info).ok_or(budget::Error::UnsupportedStreams)?;
     if v.codec.as_deref()==Some("av1"){return Ok(Some(text::en(Msg::ArchiveAlreadyAv1)));}
-    let rate=v.avg_rate.ok_or(budget::Error::UnknownGeometry)?;
-    let threshold=budget::archive_bitrate(v.width.ok_or(budget::Error::UnknownGeometry)?,
-        v.height.ok_or(budget::Error::UnknownGeometry)?,rate)?;
+    let threshold=budget::archive_target_bitrate(v,max_long_edge,frame_limit)?;
     // Unknown stream rate: file average is an upper bound, not an exact video rate.
     let avg=integer(&v.raw["bit_rate"]).or_else(||{
         let bytes=info.size_bytes?;
@@ -248,14 +246,46 @@ mod tests{
     }
     #[test]
     fn skip_already_av1_and_low_bpp(){
-        assert_eq!(skip_reason(&media("av1",9_000_000)).unwrap(),Some(text::en(Msg::ArchiveAlreadyAv1)));
-        assert_eq!(skip_reason(&media("h264",2_488_320)).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
-        assert_eq!(skip_reason(&media("h264",2_488_321)).unwrap(),None);
+        assert_eq!(skip_reason(&media("av1",9_000_000),1920,budget::FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveAlreadyAv1)));
+        assert_eq!(skip_reason(&media("h264",2_488_320),1920,budget::FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
+        assert_eq!(skip_reason(&media("h264",2_488_321),1920,budget::FrameLimit::Original).unwrap(),None);
         let mut m=media("h264",3_000_000);m.streams[0].raw["bit_rate"]=serde_json::Value::Null;
-        assert_eq!(skip_reason(&m).unwrap(),None);
-        m.size_bytes=Some(10_000_000);assert_eq!(skip_reason(&m).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
+        assert_eq!(skip_reason(&m,1920,budget::FrameLimit::Original).unwrap(),None);
+        m.size_bytes=Some(10_000_000);assert_eq!(skip_reason(&m,1920,budget::FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
         let mut m=media("h264",8_000_000);let mut other=m.streams[0].clone();other.index=Some(2);m.streams.push(other);
-        assert_eq!(skip_reason(&m).unwrap(),Some(text::en(Msg::ArchiveExtraStreams)));
+        assert_eq!(skip_reason(&m,1920,budget::FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveExtraStreams)));
+    }
+    #[test]
+    fn archive_admission_uses_actual_output_geometry_and_cadence(){
+        use budget::FrameLimit;
+        use crate::media::Rational;
+        let mut m=media("hevc",15_412_000);
+        m.size_bytes=Some(120_000_000);
+        m.streams[0].width=Some(3840);m.streams[0].height=Some(2160);
+        let rate=Rational{numerator:60000,denominator:1001};
+        m.streams[0].avg_rate=Some(rate);m.streams[0].nominal_rate=Some(rate);
+        assert_eq!(skip_reason(&m,3840,FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
+        assert_eq!(skip_reason(&m,1920,FrameLimit::Original).unwrap(),None);
+        let plan=budget::archive_plan(&m,1920,FrameLimit::Original).unwrap();
+        assert_eq!((plan.width,plan.height,plan.video_bps),(1920,1080,4_971_669));
+        assert_eq!(skip_reason(&m,3840,FrameLimit::Fps30).unwrap(),None);
+        let plan=budget::archive_plan(&m,1920,FrameLimit::Fps30).unwrap();
+        assert_eq!(plan.video_bps,2_485_835);
+        m.streams[0].raw["bit_rate"]=json!(3_000_000);
+        assert_eq!(skip_reason(&m,1920,FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
+        assert_eq!(skip_reason(&m,1920,FrameLimit::Fps30).unwrap(),None);
+        m.streams[0].raw["bit_rate"]=json!(2_485_835);
+        assert_eq!(skip_reason(&m,1920,FrameLimit::Fps30).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
+        m.streams[0].width=Some(1920);m.streams[0].height=Some(1080);
+        m.streams[0].avg_rate=Some(Rational{numerator:30000,denominator:1001});
+        m.streams[0].nominal_rate=m.streams[0].avg_rate;
+        m.streams[0].raw["field_order"]=json!("tt");
+        m.streams[0].raw["bit_rate"]=json!(3_000_000);
+        assert_eq!(skip_reason(&m,1920,FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
+        assert_eq!(skip_reason(&m,1920,FrameLimit::Fps30).unwrap(),None);
+        assert_eq!(budget::archive_plan(&m,1920,FrameLimit::Fps30).unwrap().video_bps,2_485_835);
+        m.streams[0].codec=Some("av1".into());
+        assert_eq!(skip_reason(&m,1280,FrameLimit::Fps24).unwrap(),Some(text::en(Msg::ArchiveAlreadyAv1)));
     }
     #[test]
     fn rtp_hint_tracks_are_the_only_data_exception(){
@@ -265,7 +295,7 @@ mod tests{
         hint.raw=json!({"codec_type":"data","codec_tag_string":"rtp ","tags":{"handler_name":"GPAC ISO Hint Handler"}});
         m.streams.push(hint.clone());
         hint.index=Some(3);m.streams.push(hint.clone());
-        assert_eq!(skip_reason(&m).unwrap(),None);
+        assert_eq!(skip_reason(&m,1920,budget::FrameLimit::Original).unwrap(),None);
         assert_eq!(m.streams.iter().filter(|s|is_rtp_hint(s)).count(),2);
         assert_eq!(track_description(&hint),"#3 data/unknown [tag=\"rtp \"]");
         let plan=budget::archive_plan(&m,1920,budget::FrameLimit::Original).unwrap();
@@ -276,13 +306,13 @@ mod tests{
         for tag in ["tmcd","bin ","rtp","RTP ",""]{
             let mut unknown=hint.clone();unknown.raw["codec_tag_string"]=json!(tag);
             m.streams.push(unknown);
-            assert_eq!(skip_reason(&m).unwrap(),Some(text::en(Msg::ArchiveExtraStreams)));
+            assert_eq!(skip_reason(&m,1920,budget::FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveExtraStreams)));
             assert_eq!(unsupported_tracks(&m).count(),1);
             m.streams.pop();
         }
         let mut cover=m.streams[0].clone();cover.index=Some(4);cover.codec=Some("mjpeg".into());cover.attached_picture=true;
         m.streams.push(cover);
-        assert_eq!(skip_reason(&m).unwrap(),Some(text::en(Msg::ArchiveExtraStreams)));
+        assert_eq!(skip_reason(&m,1920,budget::FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveExtraStreams)));
         assert!(track_description(unsupported_tracks(&m).next().unwrap()).contains("attached_pic=1"));
     }
     #[test]

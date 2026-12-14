@@ -164,7 +164,7 @@ const MESSAGES: &[(&str, &str)] = &[
     ("Unable to read clipboard text (unavailable, invalid or too large).", "无法读取剪贴板文本（不可用、无效或过大）。"),
     ("Clipboard: {} added, {} invalid, {} rejected | {}", "剪贴板：导入 {} 个，无效 {} 个，未入队 {} 个 | {}"),
     ("Source is already AV1", "源视频已经是 AV1"),
-    ("Source BPP is at or below 0.04", "源视频 BPP 不超过 0.04"),
+    ("Source video bitrate is at or below target AV1 bitrate (BPP 0.04)", "源视频码率不超过目标 AV1 码率（BPP 0.04）"),
     ("Archive skipped: additional streams cannot be safely retained", "存档跳过：无法安全保留额外轨道"),
     ("Archive output was not smaller; original retained", "存档成品未缩小，保留原文件"),
     ("Archive output metadata validation failed", "存档成品元数据验证失败"),

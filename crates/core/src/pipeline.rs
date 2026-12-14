@@ -621,7 +621,7 @@ fn encode_inner(
         media::probe(request.ffprobe, &source_path, cancel).map_err(|e| io_error(e, cancel))?;
     observe(Event::Source(&source));
     let plan=if archive {
-        if let Some(reason)=crate::archive::skip_reason(&source).map_err(Error::Budget)?{return Err(Error::ArchiveSkipped(reason));}
+        if let Some(reason)=crate::archive::skip_reason(&source,request.max_long_edge,request.frame_limit).map_err(Error::Budget)?{return Err(Error::ArchiveSkipped(reason));}
         budget::archive_plan(&source,request.max_long_edge,request.frame_limit)
     } else {budget::plan_with_fps(&source,request.limit_bytes,request.codec,request.max_long_edge,
         request.policy.allow_bpp_downscale,request.frame_limit)}.map_err(Error::Budget)?;

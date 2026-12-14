@@ -750,8 +750,8 @@ fn observe(job: &mut Job, event: Event<'_>) {
             job.source_video = text::video_summary(source);
             job.source_meta_pending = false;
             job.source_meta_error = None;
-            if job.settings.is_some_and(|s|s.target()==Target::Archive){
-                match crate::archive::skip_reason(source){
+            if let Some(settings)=job.settings.filter(|s|s.target()==Target::Archive){
+                match crate::archive::skip_reason(source,settings.max_long_edge(),settings.frame_limit()){
                     Ok(None)=>{
                         for stream in source.streams.iter().filter(|s|crate::archive::is_rtp_hint(s)){
                             note(job,message!(ArchiveIgnoreHint,crate::archive::track_description(stream)));
