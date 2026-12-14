@@ -618,7 +618,11 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         let lang = app.language;
         let phase = phase_text(job.phase,lang);
         let phase = if let Some(reason) = job.failure.as_deref().or(job.skip_reason) {
-            format!("{phase}: {}",text::localize(lang,reason))
+            let mut result=format!("{phase}: {}",text::localize(lang,reason));
+            if job.phase==Phase::Skipped&&reason==text::en(Msg::ArchiveExtraStreams){
+                if let Some(track)=&job.archive_skip_detail{result.push_str(" | ");result.push_str(track);}
+            }
+            result
         } else { phase.to_owned() };
         let mut status = format!("{phase}  |  {}",localized!(lang,SourceStatus,source_size(job,lang)));
         if let Some(settings) = job.settings {

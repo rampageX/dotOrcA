@@ -11,6 +11,31 @@ fn integer(v:&serde_json::Value)->Option<u64>{
 fn subtitle(s:&Stream)->bool{
     s.index.is_some()&&matches!(s.codec.as_deref(),Some("subrip"|"ass"|"ssa"|"mov_text"|"webvtt"|"text"))
 }
+// ISO BMFF RTP hint tracks describe packetization of existing media,
+// not independent audiovisual content. Only the exact data/fourcc pair
+// is exempt; similar names, other data, and attached pictures are not.
+pub(crate) fn is_rtp_hint(s:&Stream)->bool{
+    s.kind.as_deref()==Some("data")&&s.raw["codec_tag_string"].as_str()==Some("rtp ")
+}
+pub(crate) fn unsupported_tracks(info:&MediaInfo)->impl Iterator<Item=&Stream>{
+    let main=video(info);
+    info.streams.iter().filter(move |s|!match s.kind.as_deref(){
+        Some("video")=>main.is_some_and(|v|std::ptr::eq(*s,v)),
+        Some("audio")=>true,
+        Some("subtitle")=>subtitle(s),
+        Some("data")=>is_rtp_hint(s),
+        _=>false,
+    })
+}
+pub(crate) fn track_description(s:&Stream)->String{
+    let clean=|v:&str|v.chars().filter(|c|!c.is_control()).take(48).collect::<String>();
+    let index=s.index.map_or_else(||"?".into(),|n|n.to_string());
+    let kind=clean(s.kind.as_deref().unwrap_or("unknown"));
+    let codec=clean(s.codec.as_deref().unwrap_or("unknown"));
+    let tag=clean(s.raw["codec_tag_string"].as_str().unwrap_or("unknown"));
+    let attached=if s.attached_picture{"; attached_pic=1"}else{""};
+    format!("#{index} {kind}/{codec} [tag={tag:?}{attached}]")
+}
 pub(crate) fn skip_reason(info:&MediaInfo)->Result<Option<&'static str>,budget::Error>{
     let v=video(info).ok_or(budget::Error::UnsupportedStreams)?;
     if v.codec.as_deref()==Some("av1"){return Ok(Some(text::en(Msg::ArchiveAlreadyAv1)));}
@@ -24,13 +49,7 @@ pub(crate) fn skip_reason(info:&MediaInfo)->Result<Option<&'static str>,budget::
         u64::try_from((u128::from(bytes)*8_000_000).div_ceil(u128::from(duration))).ok()
     }).ok_or(budget::Error::UnknownDuration)?;
     if avg<=threshold{return Ok(Some(text::en(Msg::ArchiveLowRate)));}
-    let supported=info.streams.iter().all(|s|match s.kind.as_deref(){
-        Some("video")=>std::ptr::eq(s,v),
-        Some("audio")=>true,
-        Some("subtitle")=>subtitle(s),
-        _=>false,
-    });
-    if !supported{return Ok(Some(text::en(Msg::ArchiveExtraStreams)));}
+    if unsupported_tracks(info).next().is_some(){return Ok(Some(text::en(Msg::ArchiveExtraStreams)));}
     Ok(None)
 }
 fn close_duration(a:u64,b:u64)->bool{a.abs_diff(b)<=(a/100).clamp(250_000,1_000_000)}
@@ -237,6 +256,34 @@ mod tests{
         m.size_bytes=Some(10_000_000);assert_eq!(skip_reason(&m).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
         let mut m=media("h264",8_000_000);let mut other=m.streams[0].clone();other.index=Some(2);m.streams.push(other);
         assert_eq!(skip_reason(&m).unwrap(),Some(text::en(Msg::ArchiveExtraStreams)));
+    }
+    #[test]
+    fn rtp_hint_tracks_are_the_only_data_exception(){
+        let mut m=media("h264",5_991_303);
+        let mut hint=m.streams[1].clone();
+        hint.kind=Some("data".into());hint.codec=None;hint.index=Some(2);
+        hint.raw=json!({"codec_type":"data","codec_tag_string":"rtp ","tags":{"handler_name":"GPAC ISO Hint Handler"}});
+        m.streams.push(hint.clone());
+        hint.index=Some(3);m.streams.push(hint.clone());
+        assert_eq!(skip_reason(&m).unwrap(),None);
+        assert_eq!(m.streams.iter().filter(|s|is_rtp_hint(s)).count(),2);
+        assert_eq!(track_description(&hint),"#3 data/unknown [tag=\"rtp \"]");
+        let plan=budget::archive_plan(&m,1920,budget::FrameLimit::Original).unwrap();
+        assert_eq!(plan.audio_bps.len(),1);
+        let mut out=media("av1",2_488_320);out.streams[0].bit_depth=Some(10);
+        assert!(valid_output(&m,&out,&plan));
+        out.streams.pop();assert!(!valid_output(&m,&out,&plan));
+        for tag in ["tmcd","bin ","rtp","RTP ",""]{
+            let mut unknown=hint.clone();unknown.raw["codec_tag_string"]=json!(tag);
+            m.streams.push(unknown);
+            assert_eq!(skip_reason(&m).unwrap(),Some(text::en(Msg::ArchiveExtraStreams)));
+            assert_eq!(unsupported_tracks(&m).count(),1);
+            m.streams.pop();
+        }
+        let mut cover=m.streams[0].clone();cover.index=Some(4);cover.codec=Some("mjpeg".into());cover.attached_picture=true;
+        m.streams.push(cover);
+        assert_eq!(skip_reason(&m).unwrap(),Some(text::en(Msg::ArchiveExtraStreams)));
+        assert!(track_description(unsupported_tracks(&m).next().unwrap()).contains("attached_pic=1"));
     }
     #[test]
     fn rejects_incomplete_output(){

@@ -113,3 +113,6 @@ S00 基线验收通过（2026-11-26）。S01 核心 CI 与 Ryzen 5800H/T600、i5
 - 对照 FGS `dotnet/FilmGrain_Studio_NET_Preview.cs` 的 ITaskbarProgress（0c630fc）：发现旧手填 IID 最后两字节 EA84 错误，正确为 EFAF；改用 SDK 标准 IID/CLSID，显式绿色状态、Shell 按钮重建后重连，增加真实 COM 创建自检。先前首项跳过不是聚合缺陷；任务栏视觉效果仍待实机。
 
 - [x] v1.5.1：候选 c7093ca，CI 49295821290 五项适用作业全绿，真实 COM 创建自检通过；用户截图确认绿色任务栏进度正常并授权正式发行。未逐项记录全部最小化、恢复和 Explorer 重启组合；正式发行由 main 完整 CI 门禁控制。
+
+## 存档 RTP Hint Track 兼容候选
+- 用户 FFprobe 样本含 H264/AAC 与两条 `data` / `rtp `（GPAC ISO Hint Handler），现仅豁免明确 RTP 提示轨，沿用音视频显式映射；未知数据轨/封面仍跳过。新增双 hint、未知 tag、封面、成品音轨验证及任务诊断回归；待 CI 与实机复测。

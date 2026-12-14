@@ -195,6 +195,7 @@ pub struct Job {
     pub failure: Option<String>,
     pub destination: Option<PathBuf>,
     pub skip_reason: Option<&'static str>,
+    pub archive_skip_detail: Option<String>,
     archive_receipt: Option<crate::archive::Receipt>,
     pub source_deleted:bool,
     pub archive_delete_error:Option<String>,
@@ -232,6 +233,7 @@ impl Job {
             failure: None,
             destination: None,
             skip_reason: None,
+            archive_skip_detail:None,
             archive_receipt:None,
             source_deleted:false,
             archive_delete_error:None,
@@ -748,6 +750,27 @@ fn observe(job: &mut Job, event: Event<'_>) {
             job.source_video = text::video_summary(source);
             job.source_meta_pending = false;
             job.source_meta_error = None;
+            if job.settings.is_some_and(|s|s.target()==Target::Archive){
+                match crate::archive::skip_reason(source){
+                    Ok(None)=>{
+                        for stream in source.streams.iter().filter(|s|crate::archive::is_rtp_hint(s)){
+                            note(job,message!(ArchiveIgnoreHint,crate::archive::track_description(stream)));
+                        }
+                    }
+                    Ok(Some(reason)) if reason==text::en(Msg::ArchiveExtraStreams)=>{
+                        let mut blocked=crate::archive::unsupported_tracks(source);
+                        if let Some(first)=blocked.next(){
+                            let summary=crate::archive::track_description(first);
+                            job.archive_skip_detail=Some(summary.clone());
+                            note(job,message!(ArchiveBlockedTrack,summary));
+                        }
+                        for stream in blocked{
+                            note(job,message!(ArchiveBlockedTrack,crate::archive::track_description(stream)));
+                        }
+                    }
+                    _=>{}
+                }
+            }
         }
         Event::Plan(plan) => {
             if let Some(settings)=job.settings {
@@ -1114,6 +1137,30 @@ mod tests {
     };
 
     #[test]
+    fn archive_track_diagnostics_follow_admission_policy(){
+        let raw=serde_json::json!({"format":{"duration":"60","size":"60000000"},"streams":[
+            {"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"avg_frame_rate":"30/1","bit_rate":"5991303","pix_fmt":"yuv420p"},
+            {"index":1,"codec_type":"audio","codec_name":"aac","channels":2},
+            {"index":2,"codec_type":"data","codec_tag_string":"rtp "},
+            {"index":3,"codec_type":"data","codec_tag_string":"rtp "}
+        ]});
+        let source=crate::media::parse("test.mp4".into(),raw.to_string().as_bytes()).unwrap();
+        let mut job=Job::waiting(1,Path::new("test.mp4"));
+        job.settings=Some(Settings::archive(1920).unwrap());
+        observe(&mut job,Event::Source(&source));
+        assert_eq!(job.detail.iter().filter(|s|s.starts_with("Archive: ignoring RTP hint track")).count(),2);
+        assert!(job.archive_skip_detail.is_none());
+        let mut raw=raw;raw["streams"][3]["codec_tag_string"]=serde_json::json!("tmcd");
+        let source=crate::media::parse("test.mp4".into(),raw.to_string().as_bytes()).unwrap();
+        let mut job=Job::waiting(2,Path::new("test.mp4"));
+        job.settings=Some(Settings::archive(1920).unwrap());
+        observe(&mut job,Event::Source(&source));
+        assert_eq!(job.archive_skip_detail.as_deref(),Some("#3 data/unknown [tag=\"tmcd\"]"));
+        assert_eq!(job.detail.len(),1);
+        assert!(job.detail[0].starts_with("Archive: unsupported track"));
+    }
+
+    #[test]
     fn video_acceleration_follows_per_job_route_and_reset() {
         use crate::decision::Route;
         let mut a=Job::waiting(1,Path::new("one.mp4"));
@@ -1268,6 +1315,7 @@ mod tests {
                 job.retries = 2;
                 job.failure = Some("old failure".into());
                 job.skip_reason = Some("old skip");
+                job.archive_skip_detail=Some("old track".into());
                 job.encoder_error = Some("old stderr".into());
                 job.detail.push("old detail".into());
             });
@@ -1277,7 +1325,7 @@ mod tests {
             assert_ne!(job.id,id);
             assert_eq!(job.source,source);
             assert_eq!(job.phase,Phase::Waiting);
-            assert!(job.skip_reason.is_none() && job.settings.is_none() && job.target_bytes.is_none());
+            assert!(job.skip_reason.is_none() && job.archive_skip_detail.is_none() && job.settings.is_none() && job.target_bytes.is_none());
             assert!(job.progress_percent.is_none() && job.output.is_none() && job.bytes.is_none());
             assert!(job.failure.is_none() && job.encoder_error.is_none() && job.detail.is_empty());
             assert_eq!(job.retries,0);

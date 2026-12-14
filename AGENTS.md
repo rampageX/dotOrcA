@@ -38,3 +38,5 @@
 - 任务栏刷新使用主 HWND 原生 200 ms 定时器，只在已启动任务运行或 Shell 按钮重建时启用；直接读取最新队列快照，与 CUI 绘制解耦，完成清除并停止；未启动任务不计，首项跳过仍继续跟踪剩余任务。Shell API 错误保留 HRESULT 诊断，不中断压缩。
 
 - 任务栏接口 CLSID/IID 使用 Windows SDK 的 CLSID_TaskbarList/IID_ITaskbarList3（uuid.lib，无新增运行时），禁止手填 GUID；CI 原生自检必须实际 CoCreateInstance 并释放接口，不以定时器/聚合通过代替接口可用性。TaskbarButtonCreated 后重建 COM 对象，显式 TBPF_NORMAL 与 SetProgressValue；最小化定时器保留。
+
+- 存档额外轨道白名单仅增加 codec_type=data 且 codec_tag_string 精确为 `rtp ` 的 ISO BMFF RTP hint 轨；既有明确映射不输出数据轨，重新编码不保留旧 RTP 分包提示。其他数据、未知轨道、封面和多视频保护不变。任务详情/会话日志记录忽略的 RTP 轨号/类型/tag，额外轨道跳过在主列表指出首个阻断轨，详情列出阻断原因；不改变成品验证、删除及普通容量模式。
