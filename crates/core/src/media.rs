@@ -90,7 +90,7 @@ pub fn probe(ffprobe:&Path,path:&Path,cancel:&AtomicBool)->io::Result<MediaInfo>
     let path=std::fs::canonicalize(path)?;
     let meta=std::fs::metadata(&path)?;
     if !meta.is_file(){return Err(io::Error::new(io::ErrorKind::InvalidInput,crate::text::en(crate::text::Msg::NotRegular)));}
-    let req=Request::new(ffprobe).args(["-v","error","-show_format","-show_streams","-of","json","-i"]).args([OsString::from(&path)]);
+    let req=Request::new(ffprobe).args(["-v","error","-show_format","-show_streams","-show_chapters","-of","json","-i"]).args([OsString::from(&path)]);
     let result=process::run(&req,cancel)?;
     if result.stop!=Stop::Exited || !result.status.success() {
         return Err(io::Error::other(crate::message!(ProbeError,format!("{:?}",result.stop),result.status,String::from_utf8_lossy(&result.stderr.bytes))));

@@ -153,7 +153,7 @@ pub struct UiSettings { mib:[c_char;24], percent:[c_char;24], mode:i32, codec:i3
 fn settings_valid(mib:&str, percent:&str, mode:i32, codec:i32, resolution:i32) -> bool {
     !mib.is_empty() && !percent.is_empty() && mib.len()<24 && percent.len()<24
         && mib.bytes().all(|b|b.is_ascii_digit()) && percent.bytes().all(|b|b.is_ascii_digit())
-        && (0..=1).contains(&mode) && (0..=2).contains(&codec) && (0..=3).contains(&resolution)
+        && (0..=2).contains(&mode) && (0..=2).contains(&codec) && (0..=3).contains(&resolution)
 }
 #[no_mangle]
 pub unsafe extern "C" fn orca_load_settings(out:*mut UiSettings) -> i32 {
@@ -361,10 +361,8 @@ pub unsafe extern "C" fn orca_start(
     boundary(|app| {
         app.notice.clear();
         let started = (|| {
-            let value = unsafe { utf8(size, size_len, 24) }?
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| text::en(Msg::WholeTarget))?;
+            let value = if mode==2 {0} else {unsafe { utf8(size,size_len,24) }?
+                .trim().parse::<u64>().map_err(|_|text::en(Msg::WholeTarget))?};
             let codec = match codec {
                 0 => Codec::H264,
                 1 => Codec::Hevc,
@@ -374,6 +372,7 @@ pub unsafe extern "C" fn orca_start(
             let settings = match mode {
                 0 => Settings::new(value, codec, edge)?,
                 1 => Settings::percentage(value, codec, edge)?,
+                2 => Settings::archive(edge)?,
                 _ => return Err(text::en(Msg::InvalidMode).into()),
             };
             let paths = app.paths.clone();
@@ -403,6 +402,7 @@ pub extern "C" fn orca_action(action: u32, id: u32) -> i32 {
             1 => queue.cancel(id),
             2 => queue.clear_finished(),
             3 => queue.clear_all(),
+            5 => if let Err(error)=queue.delete_archived_sources(){app.notice=error.into();return 0;},
             4 => if let Err(error) = queue.reset(id) {
                 app.notice = error.into();
                 return 0;
@@ -411,6 +411,13 @@ pub extern "C" fn orca_action(action: u32, id: u32) -> i32 {
         }
         1
     })
+}
+
+#[no_mangle]
+pub extern "C" fn orca_archive_delete_count()->i32{
+    boundary(|app|app.queue.as_ref().map_or(0,|q|{
+        let (count,deleting,_)=q.archive_delete_status();if deleting{-1}else{count as i32}
+    }))
 }
 
 #[no_mangle]
@@ -435,7 +442,8 @@ pub unsafe extern "C" fn orca_frame(out: *mut c_char, capacity: usize, count: *m
             .iter()
             .filter(|j| j.phase == Phase::Failed)
             .count();
-         let active = clearing || app
+         let (_,deleting,archive_notice)=app.queue.as_ref().map_or((0,false,None),Queue::archive_delete_status);
+        let active = clearing || deleting || app
             .snapshot
             .iter()
             .any(|j| j.source_size_pending || j.source_meta_pending || (!j.phase.finished() && j.phase != Phase::Waiting));
@@ -449,6 +457,7 @@ pub unsafe extern "C" fn orca_frame(out: *mut c_char, capacity: usize, count: *m
             text.push_str("   |   ");
             text.push_str(&text::localize(lang, &app.notice));
         }
+        if let Some(notice)=archive_notice{text.push_str("   |   ");text.push_str(&text::localize(lang,&notice));}
         if let Some(error)=app.queue.as_ref().and_then(Queue::log_error) {
             text.push_str("   |   ");
             text.push_str(&text::localize(lang,&error));
@@ -503,6 +512,7 @@ fn target_text(job: &Job, lang: Language) -> Option<String> {
     let settings = job.settings?;
     Some(match settings.target() {
         Target::Bytes(bytes) => format!("{} MiB", bytes / 1_048_576),
+        Target::Archive=>text::literal(lang,Msg::ArchiveAuto).into(),
         Target::Percent(percent) => {
             let bytes = job.target_bytes.or_else(|| job.source_bytes.map(|n| settings.limit_bytes(n)));
             format!("{percent}% ({})", bytes.map_or_else(|| text::literal(lang,Msg::SizeUnknown).into(),readable_size))
@@ -533,7 +543,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         };
         let mut row = Row {
             id: job.id,
-            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2),
+            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3),
             percent: job.progress_percent.map_or(-1, i32::from),
             video_acceleration: job.video_acceleration as u32,
             name: [0; 1024],
@@ -562,6 +572,9 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         } else if job.phase == Phase::Waiting {
             status.push_str(&format!("  |  {}",text::literal(lang,Msg::SettingsStart)));
         }
+        if job.source_deleted{status.push_str(&format!("  |  {}",text::literal(lang,Msg::ArchiveDeleted)));}
+        else if let Some(error)=&job.archive_delete_error{status.push_str(&format!("  |  {}",text::localize(lang,error)));}
+        else if job.phase==Phase::Published&&job.settings.is_some_and(|s|s.target()==Target::Archive)&&!job.archive_delete_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ArchiveNoReceipt)));}
         if job.retries > 0 { status.push_str(&format!("  |  {}",localized!(lang,RetryStatus,job.retries))); }
         if let Some(encoder) = job.encoder { status.push_str(&format!("  |  {encoder}")); }
         if job.phase==Phase::Encoding {if let Some(speed)=job.speed {status.push_str(&format!("  |  {}",localized!(lang,SpeedStatus,format!("{speed:.2}"))));}}

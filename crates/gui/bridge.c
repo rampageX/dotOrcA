@@ -26,6 +26,7 @@ extern int32_t orca_add_path(const char *path, size_t path_len);
 extern int32_t orca_import_clipboard(const char *text, size_t len);
 extern int32_t orca_start(const char *size, size_t size_len, int32_t mode, int32_t codec, uint32_t edge, int32_t fps);
 extern int32_t orca_action(uint32_t action, uint32_t id);
+extern int32_t orca_archive_delete_count(void);
 extern int32_t orca_frame(char *out, size_t capacity, uint32_t *count);
 extern int32_t orca_row(uint32_t index, orca_job_row *out, size_t capacity);
 extern int32_t orca_detail(uint32_t id, uint32_t section, char *out, size_t capacity);
@@ -55,7 +56,7 @@ typedef struct {
     char all[DETAIL_CAP * 2];
 } detail_state;
 
-enum { CANCEL = 1, CLEAR_FINISHED, CLEAR_ALL, RESET };
+enum { CANCEL = 1, CLEAR_FINISHED, CLEAR_ALL, RESET, ARCHIVE_DELETE };
 static const uint32_t edges[] = { 3840, 2560, 1920, 1280 };
 
 typedef struct {
@@ -74,6 +75,7 @@ typedef struct {
     int callback_error;
     int icon_tried;
     bool confirm_clear_all;
+    bool confirm_archive_delete;
     bool clipboard_pending;
     bool advanced;
     int advanced_error;
@@ -330,7 +332,7 @@ static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect
             }
             button_hit=rect_has(cui_last_rect(ui),mouse);
             if (job.flags & 2u) {
-                if (cui_button(ui, orca_label(L_RESET))) {
+                if (cui_button(ui, orca_label(L_RESET), .disabled=(job.flags&8u)!=0)) {
                     if (window->detail && window->detail->id == job.id) close_detail(window);
                     action(ui, window, RESET, job.id);
                 }
@@ -476,7 +478,7 @@ static void browse_directory(window_state *w,char *path,size_t cap) {
     CoTaskMemFree(id);
 }
 static void frame(cui_ctx *ui, void *user) {
-    const char *modes[] = { orca_label(L_FIXED), orca_label(L_PERCENT) };
+    const char *modes[] = { orca_label(L_FIXED), orca_label(L_PERCENT), orca_label(L_ARCHIVE) };
     const char *languages[] = { orca_label(L_ENGLISH), orca_label(L_CHINESE) };
     static const char *codecs[] = { "H264", "HEVC", "AV1" };
     static const char *resolutions[] = { "3840 px", "2560 px", "1920 px", "1280 px" };
@@ -494,7 +496,7 @@ static void frame(cui_ctx *ui, void *user) {
         cui_request_wakeup(ui, 0.05f);
     }
 
-    if (!window->confirm_clear_all) {
+    if (!window->confirm_clear_all && !window->confirm_archive_delete) {
         collect_drop(ui, window);
         shell_drain(window);
         if (window->clipboard_pending) {
@@ -505,6 +507,7 @@ static void frame(cui_ctx *ui, void *user) {
     uint32_t count = 0;
     char status[768] = {0};
     int busy = orca_frame(status, sizeof(status), &count);
+    int delete_count=orca_archive_delete_count();
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 20, .gap = 12,
                .bg = CUI_COLOR_BACKGROUND) {
         cui_row(ui,.width=CUI_FILL,.gap=12) {
@@ -516,17 +519,27 @@ static void frame(cui_ctx *ui, void *user) {
             }
         }
         cui_row(ui, .width = CUI_FILL, .gap = 12) {
-            cui_select(ui, "target-mode", modes, 2, &window->target_mode,
+            cui_select(ui, "target-mode", modes, 3, &window->target_mode,
                        .label = orca_label(L_CAP_MODE), .width = CUI_FILL);
             if (window->target_mode == 0) {
                 cui_input(ui, "mib", window->mib, sizeof(window->mib),
                           .label = orca_label(L_CAP_FILE), .suffix = "MiB", .width = CUI_FILL);
-            } else {
+            } else if(window->target_mode==1) {
                 cui_input(ui, "percent", window->percent, sizeof(window->percent),
                           .label = orca_label(L_OUTPUT_SOURCE), .suffix = "%", .width = CUI_FILL);
+            } else {
+                const char *auto_mode[]={orca_label(L_AUTO)};
+                int only=0;
+                cui_select(ui,"archive-auto",auto_mode,1,&only,.label=orca_label(L_OUTPUT_SOURCE),.width=CUI_FILL);
             }
-            cui_select(ui, "codec", codecs, 3, &window->codec,
-                       .label = orca_label(L_CODEC), .width = CUI_FILL);
+            if(window->target_mode==2){
+                const char *archive_codec[]={"AV1"};
+                int only=0;
+                cui_select(ui,"archive-codec",archive_codec,1,&only,.label=orca_label(L_CODEC),.width=CUI_FILL);
+            }else{
+                cui_select(ui, "codec", codecs, 3, &window->codec,
+                           .label = orca_label(L_CODEC), .width = CUI_FILL);
+            }
             cui_select(ui, "max-edge", resolutions, 4, &window->resolution,
                        .label = orca_label(L_MAX_EDGE), .width = CUI_FILL);
             cui_select(ui, "max-fps", frame_rates, 4, &window->fps,
@@ -534,7 +547,7 @@ static void frame(cui_ctx *ui, void *user) {
         }
         cui_secondary(ui, window->target_mode == 0
             ? orca_label(L_FIXED_HELP)
-            : orca_label(L_PERCENT_HELP));
+            : (window->target_mode==1?orca_label(L_PERCENT_HELP):orca_label(L_ARCHIVE_HELP)));
         cui_column(ui, .width = CUI_FILL, .pad = 10, .bg = CUI_COLOR_SURFACE_RAISED) {
             cui_text(ui, orca_label(L_DROP));
         }
@@ -549,19 +562,38 @@ static void frame(cui_ctx *ui, void *user) {
         if(cui_mouse_clicked(ui,CUI_MOUSE_LEFT) && !window->row_click_seen) window->last_row_click=0;
         cui_text(ui, busy < 0 || window->callback_error ? orca_label(L_QUEUE_ERROR) : status, .width = CUI_FILL);
         cui_row(ui, .width = CUI_FILL, .gap = 8) {
-            if (cui_button(ui, orca_label(L_START), .variant = CUI_BUTTON_PRIMARY, .disabled = !count)) {
+            if (cui_button(ui, orca_label(L_START), .variant = CUI_BUTTON_PRIMARY, .disabled = !count||delete_count<0)) {
                 const char *value = window->target_mode == 0 ? window->mib : window->percent;
                 window->callback_error = orca_start(value, strlen(value), window->target_mode,
                     window->codec, edges[window->resolution], window->fps) < 0;
                 cui_request_redraw(ui);
             }
             if (cui_button(ui, orca_label(L_CANCEL_ALL), .disabled = !count)) action(ui, window, CANCEL, 0);
-            if (cui_button(ui, orca_label(L_CLEAR_FINISHED), .disabled = !count)) {
+            if (cui_button(ui, orca_label(L_CLEAR_FINISHED), .disabled = !count||delete_count<0)) {
                 action(ui, window, CLEAR_FINISHED, 0);
             }
-            if (cui_button(ui, orca_label(L_CLEAR_ALL), .disabled = !count)) {
+            if (cui_button(ui, orca_label(L_CLEAR_ALL), .disabled = !count||delete_count<0)) {
                 window->confirm_clear_all = true;
                 cui_request_redraw(ui);
+            }
+            if(window->target_mode==2||delete_count!=0){
+                if(cui_button(ui,orca_label(L_ARCHIVE_DELETE),.disabled=delete_count<=0)){
+                    window->confirm_archive_delete=true;cui_request_redraw(ui);
+                }
+            }
+        }
+    }
+    if(window->confirm_archive_delete){
+        char warning[512];
+        snprintf(warning,sizeof(warning),orca_label(L_ARCHIVE_DELETE_WARNING),delete_count>0?delete_count:0);
+        cui_dialog(ui,orca_label(L_ARCHIVE_DELETE),&window->confirm_archive_delete,
+                   .width=480,.description=orca_label(L_ARCHIVE_DELETE_CONFIRM)){
+            cui_text(ui,warning,.width=CUI_FILL);
+            cui_dialog_footer(ui){
+                if(cui_button(ui,orca_label(L_KEEP))){window->confirm_archive_delete=false;cui_request_redraw(ui);}
+                if(cui_button(ui,orca_label(L_ARCHIVE_DELETE),.variant=CUI_BUTTON_PRIMARY,.disabled=delete_count<=0)){
+                    window->confirm_archive_delete=false;action(ui,window,ARCHIVE_DELETE,0);
+                }
             }
         }
     }

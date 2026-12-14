@@ -8,3 +8,5 @@ pub mod decision;
 pub mod pipeline;
 pub mod queue;
 pub mod text;
+
+mod archive;
