@@ -25,7 +25,11 @@ pub const CAPACITY: usize = 256;
 pub enum Target {
     Bytes(u64),
     Percent(u8),
+    Archive,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArchiveDirectory { Global, #[default] Source, Custom }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
@@ -34,6 +38,8 @@ pub struct Settings {
     max_long_edge: u32,
     frame_limit: crate::budget::FrameLimit,
     policy: pipeline::CompressionPolicy,
+    archive_directory:ArchiveDirectory,
+    archive_same_name:bool,
 }
 
 impl Settings {
@@ -52,13 +58,17 @@ impl Settings {
         Self::with_target(Target::Percent(percent as u8), codec, max_long_edge)
     }
 
+    pub fn archive(max_long_edge:u32)->Result<Self,&'static str>{Self::with_target(Target::Archive,Codec::Av1,max_long_edge)}
+
     fn with_target(target: Target, codec: Codec, max_long_edge: u32) -> Result<Self, &'static str> {
         if max_long_edge < 2 {
             return Err(text::en(Msg::InvalidResolution));
         }
-        Ok(Self { target, codec, max_long_edge, frame_limit:crate::budget::FrameLimit::Original, policy:pipeline::CompressionPolicy::default() })
+        Ok(Self { target, codec, max_long_edge, frame_limit:crate::budget::FrameLimit::Original, policy:pipeline::CompressionPolicy::default(),archive_directory:ArchiveDirectory::Source,archive_same_name:false })
     }
 
+    pub fn with_archive_options(mut self,directory:ArchiveDirectory,same_name:bool)->Self{self.archive_directory=directory;self.archive_same_name=same_name;self}
+    pub fn archive_same_name(self)->bool{self.target==Target::Archive&&self.archive_same_name}
     pub fn with_frame_limit(mut self,limit:crate::budget::FrameLimit)->Self{self.frame_limit=limit;self}
     pub fn frame_limit(self)->crate::budget::FrameLimit{self.frame_limit}
 
@@ -75,6 +85,7 @@ impl Settings {
         match self.target {
             Target::Bytes(bytes) => bytes,
             Target::Percent(percent) => ((u128::from(source_bytes) * u128::from(percent)) / 100) as u64,
+            Target::Archive => source_bytes.saturating_sub(1),
         }
     }
 
@@ -184,9 +195,13 @@ pub struct Job {
     pub failure: Option<String>,
     pub destination: Option<PathBuf>,
     pub skip_reason: Option<&'static str>,
+    archive_receipt: Option<crate::archive::Receipt>,
+    pub source_deleted:bool,
+    pub archive_delete_error:Option<String>,
 }
 
 impl Job {
+    pub fn archive_delete_ready(&self)->bool{self.phase==Phase::Published&&!self.source_deleted&&self.archive_receipt.is_some()&&self.output.is_some()&&self.settings.is_some_and(|s|s.target()==Target::Archive)}
     fn waiting(id: u32, source: &Path) -> Self {
         Self {
             id,
@@ -217,6 +232,9 @@ impl Job {
             failure: None,
             destination: None,
             skip_reason: None,
+            archive_receipt:None,
+            source_deleted:false,
+            archive_delete_error:None,
         }
     }
 }
@@ -236,6 +254,9 @@ struct State {
     parallelism: usize,
     log_sender: Option<mpsc::SyncSender<Arc<Job>>>,
     log_error: Option<String>,
+    archive_pending:Option<Vec<Arc<Job>>>,
+    archive_deleting:bool,
+    archive_notice:Option<String>,
 }
 
 #[derive(Default)]
@@ -347,6 +368,7 @@ impl Queue {
         if state.closing {
             return Err(text::en(Msg::WorkerUnavailable));
         }
+        if state.archive_deleting{return Err(text::en(Msg::ArchiveDeleting));}
         if state.clearing {
             return Err(text::en(Msg::WaitStop));
         }
@@ -377,6 +399,7 @@ impl Queue {
         if state.closing {
             return Err(text::en(Msg::WorkerUnavailable));
         }
+        if state.archive_deleting{return Err(text::en(Msg::ArchiveDeleting));}
         if state.clearing {
             return Err(text::en(Msg::WaitClear));
         }
@@ -412,6 +435,22 @@ impl Queue {
         cancel_matching(&mut state,id);
     }
 
+    pub fn archive_delete_status(&self)->(usize,bool,Option<String>){
+        let state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        let count=if archive_idle(&state){state.entries.iter().filter(|e|e.view.archive_delete_ready()).count()}else{0};
+        (count,state.archive_deleting,state.archive_notice.clone())
+    }
+    pub fn delete_archived_sources(&self)->Result<(),&'static str>{
+        let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        if !archive_idle(&state){return Err(text::en(Msg::ArchiveQueueBusy));}
+        let batch:Vec<_>=state.entries.iter().filter(|e|e.view.archive_delete_ready()).map(|e|Arc::clone(&e.view)).collect();
+        if batch.is_empty(){return Err(text::en(Msg::ArchiveNothingToDelete));}
+        state.archive_deleting=true;
+        state.archive_notice=Some(text::en(Msg::ArchiveDeleting).into());
+        state.archive_pending=Some(batch);
+        self.shared.ready.notify_all();
+        Ok(())
+    }
     pub fn log_error(&self) -> Option<String> {
         self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).log_error.clone()
     }
@@ -420,11 +459,13 @@ impl Queue {
     /// delayed update from the previous attempt from contaminating the new one.
     pub fn reset(&self, id: u32) -> Result<(), &'static str> {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.archive_deleting{return Err(text::en(Msg::ArchiveDeleting));}
         if state.closing || state.clearing {
             return Err(text::en(Msg::QueueUnavailable));
         }
         let index = state.entries.iter().position(|e| e.view.id == id && e.view.phase.finished())
             .ok_or(text::en(Msg::ResetFinished))?;
+        if state.entries[index].view.source_deleted{return Err(text::en(Msg::ArchiveDeleted));}
         let next = state.next.checked_add(1).ok_or(text::en(Msg::IdExhausted))?;
         let source = state.entries[index].view.source.clone();
         let mut job = Job::waiting(next, &source);
@@ -440,7 +481,7 @@ impl Queue {
 
     pub fn clear_finished(&self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.clearing {
+        if !state.clearing&&!state.archive_deleting {
             state.entries.retain(|entry| !entry.view.phase.finished());
         }
     }
@@ -449,6 +490,7 @@ impl Queue {
     /// queue only after the encoder has exited and its cleanup has returned.
     pub fn clear_all(&self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.archive_deleting{return;}
         cancel_matching(&mut state,0);
         if state.active.is_empty() && state.entries.iter().all(|entry| entry.view.phase.finished()) {
             state.entries.clear();
@@ -590,6 +632,34 @@ fn output_key(source: &Path) -> String {
     source.file_stem().unwrap_or_default().to_string_lossy().to_lowercase()
 }
 
+fn archive_idle(state:&State)->bool{
+    !state.closing&&!state.clearing&&!state.archive_deleting&&state.active.is_empty()&&
+        state.entries.iter().all(|e|e.view.phase.finished())
+}
+fn delete_archive_batch(shared:&Shared,batch:Vec<Arc<Job>>){
+    let (mut deleted,mut failed)=(0,0);
+    for job in batch{
+        if shared.state.lock().unwrap_or_else(|e|e.into_inner()).closing{break;}
+        let result=match (job.archive_receipt,job.output.as_deref()){
+            (Some(receipt),Some(output))=>crate::archive::remove_checked(&job.source,output,receipt),
+            _=>Err(io::Error::other("Missing validated archive receipt")),
+        };
+        let mut state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(entry)=state.entries.iter_mut().find(|e|e.view.id==job.id){
+            let view=Arc::make_mut(&mut entry.view);
+            match result{
+                Ok(())=>{deleted+=1;view.source_deleted=true;view.archive_delete_error=None;note(view,text::en(Msg::ArchiveDeleted).into());}
+                Err(e)=>{failed+=1;let msg=message!(ArchiveDeleteFailed,e);view.archive_delete_error=Some(msg.clone());note(view,msg);}
+            }
+            let record=Arc::clone(&entry.view);
+            enqueue_log(&mut state,record);
+        }
+    }
+    let mut state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
+    state.archive_deleting=false;
+    state.archive_notice=Some(message!(ArchiveDeleteSummary,deleted,failed));
+    shared.ready.notify_all();
+}
 fn work(shared: &Shared, mut run: impl FnMut(&Job, &AtomicBool, &Updates<'_>)) {
     loop {
         let (job, cancel) = {
@@ -597,6 +667,11 @@ fn work(shared: &Shared, mut run: impl FnMut(&Job, &AtomicBool, &Updates<'_>)) {
             loop {
                 if state.closing {
                     return;
+                }
+                if let Some(batch)=state.archive_pending.take(){
+                    drop(state);delete_archive_batch(shared,batch);
+                    state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
+                    continue;
                 }
                 if let Some(index) = state.entries.iter().position(|e| {
                     e.view.phase == Phase::Ready && !state.active.iter()
@@ -677,7 +752,8 @@ fn observe(job: &mut Job, event: Event<'_>) {
         Event::Plan(plan) => {
             if let Some(settings)=job.settings {
                 let p=settings.policy;
-                note(job,message!(CompressionPolicy,p.video_budget_percent,p.peak_percent,p.vbv_percent,p.retry_limit_minutes,text::en(if p.allow_bpp_downscale {Msg::Enabled} else {Msg::Disabled})));
+                if plan.archive{note(job,text::en(Msg::ArchivePlan).into());}
+                else{note(job,message!(CompressionPolicy,p.video_budget_percent,p.peak_percent,p.vbv_percent,p.retry_limit_minutes,text::en(if p.allow_bpp_downscale {Msg::Enabled} else {Msg::Disabled})));}
             }
             job.target_info = Some(text::target_summary(plan));
             if plan.low_bpp {note(job,text::en(Msg::LowBpp).into());}
@@ -760,11 +836,30 @@ fn observe(job: &mut Job, event: Event<'_>) {
 }
 
 // Naming uses the settings frozen at Start, not the actual encoded size.
+fn output_directory(root:&Path,source:&Path,settings:Settings,paths:&Paths)->Result<PathBuf,pipeline::Error>{
+    if settings.target()==Target::Archive {
+        match settings.archive_directory{
+            ArchiveDirectory::Source=>return source.parent().map(Path::to_path_buf).ok_or(pipeline::Error::InvalidDestination),
+            ArchiveDirectory::Custom=>return paths.output.clone().ok_or(pipeline::Error::InvalidDestination),
+            ArchiveDirectory::Global=>{}
+        }
+    }
+    Ok(paths.output.clone().unwrap_or_else(||root.join("output")))
+}
 fn output_path(dir: &Path, source: &Path, settings: Settings) -> PathBuf {
+    if settings.archive_same_name(){
+        if source.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case("mp4")){
+            return dir.join(source.file_name().expect("checked on admission"));
+        }
+        let mut name=source.file_stem().expect("checked on admission").to_os_string();
+        name.push(".MP4");
+        return dir.join(name);
+    }
     let mut name = source.file_stem().expect("checked on admission").to_os_string();
     let target = match settings.target() {
         Target::Bytes(bytes) => format!("{}M", bytes / 1_048_576),
         Target::Percent(percent) => format!("{percent}%"),
+        Target::Archive => "ARCHIVE".into(),
     };
     let codec = settings.codec().label();
     let fps=settings.frame_limit().fps().map_or_else(String::new,|n|format!("_{n}fps"));
@@ -794,13 +889,14 @@ fn encode(
         }
         let source_bytes = meta.len();
         let settings = job.settings.expect("started job");
+        let archive=settings.target()==Target::Archive;
         let limit = settings.limit_bytes(source_bytes);
         update.modify(|job| {
             job.source_bytes = Some(source_bytes);
             job.source_size_pending = false;
-            job.target_bytes = Some(limit);
+            job.target_bytes = if archive{None}else{Some(limit)};
         });
-        if source_bytes <= limit {
+        if !archive && source_bytes <= limit {
             // Size is the primary goal, regardless of requested codec/edge.
             // Do not create a duplicate or invoke FFmpeg.
             return Ok(None);
@@ -808,7 +904,7 @@ fn encode(
         if limit == 0 {
             return Err(pipeline::Error::UnsupportedMedia(text::en(Msg::ZeroLimit)));
         }
-        let dir = job.paths.output.clone().unwrap_or_else(||root.join("output"));
+        let dir = output_directory(root,&job.source,settings,&job.paths)?;
         fs::create_dir_all(&dir).map_err(|e| {
             pipeline::Error::Io(io::Error::new(
                 e.kind(),
@@ -820,6 +916,7 @@ fn encode(
         // Skip existing targets before launching any media or encoder process.
         // The pipeline also protects against a destination created concurrently.
         match fs::symlink_metadata(&destination) {
+            Ok(_) if settings.archive_same_name()&&crate::archive::same_path(&job.source,&destination)=>{},
             Ok(_) => return Err(pipeline::Error::DestinationExists),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(pipeline::Error::Io(e)),
@@ -845,7 +942,8 @@ fn encode(
         let report = |percent,speed| { update.modify(|job| {
             if job.phase == Phase::Encoding { job.progress_percent = Some(percent);job.speed=Some(speed); }
         }); };
-        let publication = pipeline::encode_with_progress(&request, detector, cancel, observer, Some(&report))?;
+        let publication=if archive {pipeline::encode_archive_with_progress(&request,detector,cancel,observer,Some(&report),settings.archive_same_name())}
+            else {pipeline::encode_with_progress(&request,detector,cancel,observer,Some(&report))}?;
         // One metadata-only read of the saved container, never a frame scan.
         // This is presentation only and cannot turn a saved output into failure.
         match crate::media::probe(&ffprobe, &publication.path, cancel) {
@@ -871,11 +969,21 @@ fn encode(
             }
             Ok(Some(out)) => {
                 job.phase = Phase::Published;
+                job.archive_receipt=out.archive_receipt;
+                job.source_deleted=out.archive_original_deleted||out.archive_original_replaced;
+                job.archive_delete_error=out.archive_warning;
+                if job.source_deleted{note(job,text::en(Msg::ArchiveSameNameDone).into());}
+                if let Some(warning)=job.archive_delete_error.clone(){note(job,warning);}
+                if job.settings.is_some_and(|s|s.target()==Target::Archive)&&job.archive_receipt.is_none()&&!job.source_deleted&&job.archive_delete_error.is_none(){note(job,text::en(Msg::ArchiveNoReceipt).into());}
                 job.output = Some(out.path);
                 job.bytes = Some(out.bytes);
                 job.elapsed = Some(out.elapsed);
                 job.selection = Some(out.selection);
                 job.encoder = Some(out.route.encoder(job.settings.expect("started job").codec));
+            }
+            Err(pipeline::Error::ArchiveSkipped(reason))=>{
+                job.phase=if cancel.load(Ordering::Acquire){Phase::Cancelled}else{Phase::Skipped};
+                if job.phase==Phase::Skipped{job.skip_reason=Some(reason);note(job,text::en(Msg::SourceRetained).into());}
             }
             Err(pipeline::Error::DestinationExists) => {
                 if cancel.load(Ordering::Acquire) {
@@ -1178,6 +1286,28 @@ mod tests {
             queue.clear_finished();
         }
         queue.shutdown();
+    }
+
+    #[test]
+    fn archive_output_directory_and_same_name(){
+        let root=std::env::temp_dir();
+        let source=root.join("library").join("a.b.mp4");
+        let global=root.join("global");
+        let paths=Paths{output:Some(global.clone()),tools:None};
+        let settings=Settings::archive(1920).unwrap();
+        assert_eq!(output_directory(&root,&source,settings,&paths).unwrap(),source.parent().unwrap());
+        let inherited=settings.with_archive_options(ArchiveDirectory::Global,false);
+        assert_eq!(output_directory(&root,&source,inherited,&paths).unwrap(),global);
+        assert_eq!(output_directory(&root,&source,inherited,&Paths::default()).unwrap(),root.join("output"));
+        let custom=settings.with_archive_options(ArchiveDirectory::Custom,true);
+        assert_eq!(output_directory(&root,&source,custom,&paths).unwrap(),global);
+        assert!(output_directory(&root,&source,custom,&Paths::default()).is_err());
+        assert_eq!(output_path(&global,&source,custom),global.join("a.b.mp4"));
+        assert_eq!(output_path(&global,&source.with_extension("mkv"),custom),global.join("a.b.MP4"));
+        assert!(output_path(&global,&source,settings).ends_with("a.b_ARCHIVE_AV1_1920.MP4"));
+        let ordinary=Settings::new(100,Codec::Av1,1920).unwrap().with_archive_options(ArchiveDirectory::Source,true);
+        assert_eq!(output_directory(&root,&source,ordinary,&paths).unwrap(),global);
+        assert!(output_path(&global,&source,ordinary).ends_with("a.b_100M_AV1_1920.MP4"));
     }
 
     #[test]

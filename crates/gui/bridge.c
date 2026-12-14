@@ -23,8 +23,10 @@ typedef struct {
 } orca_job_row;
 
 extern int32_t orca_add_path(const char *path, size_t path_len);
+extern int32_t orca_import_clipboard(const char *text, size_t len);
 extern int32_t orca_start(const char *size, size_t size_len, int32_t mode, int32_t codec, uint32_t edge, int32_t fps);
 extern int32_t orca_action(uint32_t action, uint32_t id);
+extern int32_t orca_archive_delete_count(void);
 extern int32_t orca_frame(char *out, size_t capacity, uint32_t *count);
 extern int32_t orca_row(uint32_t index, orca_job_row *out, size_t capacity);
 extern int32_t orca_detail(uint32_t id, uint32_t section, char *out, size_t capacity);
@@ -39,9 +41,11 @@ extern int32_t orca_save_settings(const orca_settings *value);
 extern int32_t orca_get_directory(int32_t kind,char *out,size_t cap);
 typedef struct { char retry[12],budget[12],peak[12],vbv[12]; int32_t bpp; } orca_policy;
 extern int32_t orca_get_policy(orca_policy *out,int32_t defaults);
-extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy);
+extern int32_t orca_get_archive(int32_t *mode,int32_t *same_name);
+extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy,int32_t archive_mode,const char *archive_path,size_t archive_len,int32_t same_name);
 #define DIR_CAP 131072
 #define ORCA_ADVANCED 0x1ff0
+#define ORCA_CLIPBOARD 0x1fe0
 #define DETAIL_CAP 131072
 typedef struct {
     cui_app *app;
@@ -53,7 +57,7 @@ typedef struct {
     char all[DETAIL_CAP * 2];
 } detail_state;
 
-enum { CANCEL = 1, CLEAR_FINISHED, CLEAR_ALL, RESET };
+enum { CANCEL = 1, CLEAR_FINISHED, CLEAR_ALL, RESET, ARCHIVE_DELETE };
 static const uint32_t edges[] = { 3840, 2560, 1920, 1280 };
 
 typedef struct {
@@ -72,10 +76,16 @@ typedef struct {
     int callback_error;
     int icon_tried;
     bool confirm_clear_all;
-    bool advanced;
+    bool confirm_archive_delete;
+    bool clipboard_pending;
+    bool advanced_pending;
+    cui_app *advanced_app;
+    int advanced_language;
+    int advanced_font_ok;
     int advanced_error;
     orca_policy policy;
-    char output_dir[DIR_CAP],tools_dir[DIR_CAP];
+    char output_dir[DIR_CAP],tools_dir[DIR_CAP],archive_dir[DIR_CAP];
+    int32_t archive_mode,archive_same_name;
     WNDPROC old_proc;
     uint32_t last_row_click;
     ULONGLONG last_row_click_time;
@@ -327,7 +337,7 @@ static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect
             }
             button_hit=rect_has(cui_last_rect(ui),mouse);
             if (job.flags & 2u) {
-                if (cui_button(ui, orca_label(L_RESET))) {
+                if (cui_button(ui, orca_label(L_RESET), .disabled=(job.flags&8u)!=0)) {
                     if (window->detail && window->detail->id == job.id) close_detail(window);
                     action(ui, window, RESET, job.id);
                 }
@@ -351,7 +361,7 @@ static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect
                          .label = orca_label(L_ENCODE_PASS), .show_value = true,.tone=tone);
         }
     }
-    if (!button_hit && !window->confirm_clear_all && !window->advanced &&
+    if (!button_hit && !window->confirm_clear_all &&
         cui_mouse_clicked(ui,CUI_MOUSE_LEFT) && rect_has(viewport,mouse) && rect_has(bounds,mouse))
         row_click(ui,window,job.id);
     cui_pop_id(ui);
@@ -372,13 +382,97 @@ static int apply_window_icon(HWND hwnd) {
            SendMessageW(hwnd, WM_GETICON, ICON_SMALL, 0) == (LRESULT)small_icon;
 }
 
-static void open_advanced(window_state *w) {
+static void close_advanced(window_state *w) {
+    if (!w->advanced_app) return;
+    cui_window_placement p;
+    if (cui_app_placement(w->advanced_app,&p)) {
+        orca_placement saved={p.x,p.y,p.width,p.height,p.state==CUI_WINDOW_MAXIMIZED,p.has_position};
+        orca_save_placement(2,&saved);
+    }
+    cui_app_destroy(w->advanced_app);
+    w->advanced_app=NULL;
+    cui_request_redraw(cui_app_ui(w->main_app));
+}
+static int open_advanced(window_state *w) {
+    if (w->advanced_app) {
+        HWND hwnd=(HWND)cui_app_native_window(w->advanced_app);
+        if(IsIconic(hwnd)) ShowWindow(hwnd,SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        return 1;
+    }
+    // Reopen preserves the existing draft; a new window reads committed values.
     orca_get_directory(0,w->output_dir,sizeof(w->output_dir));
     orca_get_directory(1,w->tools_dir,sizeof(w->tools_dir));
     orca_get_policy(&w->policy,0);
-    w->advanced=true;w->advanced_error=0;
+    orca_get_directory(2,w->archive_dir,sizeof(w->archive_dir));
+    orca_get_archive(&w->archive_mode,&w->archive_same_name);
+    w->advanced_error=0;
+    orca_placement saved;
+    cui_window_placement placement={0};
+    if(orca_load_placement(2,&saved)==1){
+        placement.x=saved.x;placement.y=saved.y;
+        placement.width=saved.width;placement.height=saved.height;
+        placement.state=saved.state?CUI_WINDOW_MAXIMIZED:CUI_WINDOW_NORMAL;
+        placement.has_position=saved.has_position!=0;
+    }
+    cui_app_desc desc={.title=orca_label(L_ADVANCED),.width=720,.height=820,
+        .min_width=540,.min_height=340,.theme=CUI_THEME_DARK,
+        .renderer=CUI_RENDERER_SOFTWARE,.continuous=false,
+        .placement=placement.width?&placement:NULL};
+    w->advanced_app=cui_app_create(&desc);
+    if(!w->advanced_app)return 0;
+    HWND hwnd=(HWND)cui_app_native_window(w->advanced_app);
+    DragAcceptFiles(hwnd,FALSE);
+    apply_window_icon(hwnd);
+    w->advanced_language=w->language;
+    w->advanced_font_ok=load_system_cjk(cui_app_ui(w->advanced_app));
     cui_request_redraw(cui_app_ui(w->main_app));
+    return 1;
 }
+/* Read only on an explicit menu action, on the UI thread. Copy the
+   bounded UTF-16 text and release the clipboard before calling Rust. */
+static int clipboard_submit(const wchar_t *text, size_t units) {
+    if (!text || units > SHELL_MAX_UNITS) return orca_import_clipboard(NULL, 0);
+    if (!units) return orca_import_clipboard("", 0);
+    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text,
+                                    (int)units, NULL, 0, NULL, NULL);
+    char *utf8 = bytes > 0 ? malloc((size_t)bytes) : NULL;
+    int result;
+    if (!utf8 || WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text,
+                      (int)units, utf8, bytes, NULL, NULL) != bytes)
+        result = orca_import_clipboard(NULL, 0);
+    else result = orca_import_clipboard(utf8, (size_t)bytes);
+    free(utf8);
+    return result;
+}
+
+static int clipboard_read(HWND hwnd) {
+    wchar_t *copy = NULL;
+    size_t units = 0;
+    if (OpenClipboard(hwnd)) {
+        HANDLE data = GetClipboardData(CF_UNICODETEXT);
+        if (data) {
+            SIZE_T bytes = GlobalSize(data);
+            const wchar_t *wide = GlobalLock(data);
+            if (wide) {
+                size_t limit = bytes / sizeof(wchar_t);
+                if (limit > SHELL_MAX_UNITS + 1u) limit = SHELL_MAX_UNITS + 1u;
+                const wchar_t *end = wmemchr(wide, 0, limit);
+                if (end) {
+                    units = (size_t)(end - wide);
+                    copy = malloc((units + 1) * sizeof(wchar_t));
+                    if (copy) memcpy(copy, wide, (units + 1) * sizeof(wchar_t));
+                }
+                GlobalUnlock(data);
+            }
+        }
+        CloseClipboard();
+    }
+    int result = clipboard_submit(copy, units);
+    free(copy);
+    return result;
+}
+
 static LRESULT CALLBACK main_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     window_state *w=(window_state*)GetPropW(hwnd,L"dotOrcA.window");
     if(w && msg==WM_COPYDATA) {
@@ -389,8 +483,18 @@ static LRESULT CALLBACK main_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         PostMessageW(hwnd, WM_NULL, 0, 0);
         return 1;
     }
+    if(w && msg==WM_SYSCOMMAND && (wp&0xfff0)==ORCA_CLIPBOARD) {
+        w->clipboard_pending=true;
+        cui_request_redraw(cui_app_ui(w->main_app));
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        return 0;
+    }
     if(w && msg==WM_SYSCOMMAND && (wp&0xfff0)==ORCA_ADVANCED) {
-        open_advanced(w);return 0;
+        // Open only after the main frame finishes, not inside WndProc.
+        w->advanced_pending=true;
+        cui_request_redraw(cui_app_ui(w->main_app));
+        PostMessageW(hwnd,WM_NULL,0,0);
+        return 0;
     }
     return w && w->old_proc?CallWindowProcW(w->old_proc,hwnd,msg,wp,lp):DefWindowProcW(hwnd,msg,wp,lp);
 }
@@ -402,15 +506,19 @@ static void install_advanced(window_state *w) {
     wchar_t title[128];
     MultiByteToWideChar(CP_UTF8,0,orca_label(L_ADVANCED),-1,title,128);
     InsertMenuW(menu,SC_CLOSE,MF_BYCOMMAND|MF_STRING,ORCA_ADVANCED,title);
+    MultiByteToWideChar(CP_UTF8,0,orca_label(L_CLIPBOARD_IMPORT),-1,title,128);
+    InsertMenuW(menu,SC_CLOSE,MF_BYCOMMAND|MF_STRING,ORCA_CLIPBOARD,title);
 }
 static void update_advanced_menu(window_state *w) {
     HWND hwnd=(HWND)cui_app_native_window(w->main_app);
     wchar_t title[128];
     MultiByteToWideChar(CP_UTF8,0,orca_label(L_ADVANCED),-1,title,128);
     ModifyMenuW(GetSystemMenu(hwnd,FALSE),ORCA_ADVANCED,MF_BYCOMMAND|MF_STRING,ORCA_ADVANCED,title);
+    MultiByteToWideChar(CP_UTF8,0,orca_label(L_CLIPBOARD_IMPORT),-1,title,128);
+    ModifyMenuW(GetSystemMenu(hwnd,FALSE),ORCA_CLIPBOARD,MF_BYCOMMAND|MF_STRING,ORCA_CLIPBOARD,title);
 }
 static void browse_directory(window_state *w,char *path,size_t cap) {
-    BROWSEINFOW info={0};info.hwndOwner=(HWND)cui_app_native_window(w->main_app);
+    BROWSEINFOW info={0};info.hwndOwner=(HWND)cui_app_native_window(w->advanced_app?w->advanced_app:w->main_app);
     info.ulFlags=BIF_RETURNONLYFSDIRS;
     LPITEMIDLIST id=SHBrowseForFolderW(&info);
     if(!id)return;
@@ -418,111 +526,25 @@ static void browse_directory(window_state *w,char *path,size_t cap) {
     if(SHGetPathFromIDListW(id,dir))WideCharToMultiByte(CP_UTF8,0,dir,-1,path,(int)cap,NULL,NULL);
     CoTaskMemFree(id);
 }
-static void frame(cui_ctx *ui, void *user) {
-    const char *modes[] = { orca_label(L_FIXED), orca_label(L_PERCENT) };
-    const char *languages[] = { orca_label(L_ENGLISH), orca_label(L_CHINESE) };
-    static const char *codecs[] = { "H264", "HEVC", "AV1" };
-    static const char *resolutions[] = { "3840 px", "2560 px", "1920 px", "1280 px" };
-    const char *frame_rates[] = { orca_label(L_ORIGINAL_FPS), "60 fps", "30 fps", "24 fps" };
-    window_state *window = (window_state *)user;
-    if (!window->icon_tried) {
-        window->icon_tried = 1;
-        apply_window_icon((HWND)cui_app_native_window(window->main_app));
+/* Separate native HWND; scroll settings only, not the footer. */
+static void tick_advanced(window_state *window) {
+    if(window->advanced_pending){
+        window->advanced_pending=false;
+        if(!open_advanced(window))window->callback_error=1;
     }
-    if (window->font_pending && !window->font_tried) {
-        window->font_tried = 1;
-        window->font_ok = load_system_cjk(ui);
-    } else if (!window->font_pending) {
-        window->font_pending = 1;
-        cui_request_wakeup(ui, 0.05f);
+    if(!window->advanced_app)return;
+    if(!cui_app_frame(window->advanced_app)){
+        close_advanced(window);return;
     }
-
-    if (!window->confirm_clear_all) {
-        collect_drop(ui, window);
-        shell_drain(window);
+    if(window->advanced_language!=window->language){
+        window->advanced_language=window->language;
+        cui_app_set_title(window->advanced_app,orca_label(L_ADVANCED));
     }
-    uint32_t count = 0;
-    char status[768] = {0};
-    int busy = orca_frame(status, sizeof(status), &count);
-    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 20, .gap = 12,
-               .bg = CUI_COLOR_BACKGROUND) {
-        cui_row(ui,.width=CUI_FILL,.gap=12) {
-            cui_column(ui,.width=CUI_FILL) { cui_heading(ui,"dotOrcA",1); }
-            if (cui_select(ui,"language",languages,2,&window->language,.label=orca_label(L_LANG),.width=CUI_PX(156))) {
-                orca_set_language(window->language);
-                if(window->old_proc)update_advanced_menu(window);
-                cui_request_redraw(ui);
-            }
-        }
-        cui_row(ui, .width = CUI_FILL, .gap = 12) {
-            cui_select(ui, "target-mode", modes, 2, &window->target_mode,
-                       .label = orca_label(L_CAP_MODE), .width = CUI_FILL);
-            if (window->target_mode == 0) {
-                cui_input(ui, "mib", window->mib, sizeof(window->mib),
-                          .label = orca_label(L_CAP_FILE), .suffix = "MiB", .width = CUI_FILL);
-            } else {
-                cui_input(ui, "percent", window->percent, sizeof(window->percent),
-                          .label = orca_label(L_OUTPUT_SOURCE), .suffix = "%", .width = CUI_FILL);
-            }
-            cui_select(ui, "codec", codecs, 3, &window->codec,
-                       .label = orca_label(L_CODEC), .width = CUI_FILL);
-            cui_select(ui, "max-edge", resolutions, 4, &window->resolution,
-                       .label = orca_label(L_MAX_EDGE), .width = CUI_FILL);
-            cui_select(ui, "max-fps", frame_rates, 4, &window->fps,
-                       .label = orca_label(L_MAX_FPS), .width = CUI_FILL);
-        }
-        cui_secondary(ui, window->target_mode == 0
-            ? orca_label(L_FIXED_HELP)
-            : orca_label(L_PERCENT_HELP));
-        cui_column(ui, .width = CUI_FILL, .pad = 10, .bg = CUI_COLOR_SURFACE_RAISED) {
-            cui_text(ui, orca_label(L_DROP));
-        }
-        if (window->font_tried && !window->font_ok) {
-            cui_secondary(ui, orca_label(L_FONT_ERROR));
-        }
-        cui_rect viewport=cui_get_rect(ui,cui_make_id(ui,"queue"));
-        window->row_click_seen=false;
-        cui_scroll(ui, .id = "queue", .width = CUI_FILL, .height = CUI_FILL, .gap = 8) {
-            for (uint32_t i = 0; i < count; ++i) draw_job(ui, window, i,viewport);
-        }
-        if(cui_mouse_clicked(ui,CUI_MOUSE_LEFT) && !window->row_click_seen) window->last_row_click=0;
-        cui_text(ui, busy < 0 || window->callback_error ? orca_label(L_QUEUE_ERROR) : status, .width = CUI_FILL);
-        cui_row(ui, .width = CUI_FILL, .gap = 8) {
-            if (cui_button(ui, orca_label(L_START), .variant = CUI_BUTTON_PRIMARY, .disabled = !count)) {
-                const char *value = window->target_mode == 0 ? window->mib : window->percent;
-                window->callback_error = orca_start(value, strlen(value), window->target_mode,
-                    window->codec, edges[window->resolution], window->fps) < 0;
-                cui_request_redraw(ui);
-            }
-            if (cui_button(ui, orca_label(L_CANCEL_ALL), .disabled = !count)) action(ui, window, CANCEL, 0);
-            if (cui_button(ui, orca_label(L_CLEAR_FINISHED), .disabled = !count)) {
-                action(ui, window, CLEAR_FINISHED, 0);
-            }
-            if (cui_button(ui, orca_label(L_CLEAR_ALL), .disabled = !count)) {
-                window->confirm_clear_all = true;
-                cui_request_redraw(ui);
-            }
-        }
-    }
-    if (window->confirm_clear_all) {
-        cui_dialog(ui, orca_label(L_CLEAR_ALL), &window->confirm_clear_all,
-                   .width = 440, .description = orca_label(L_CLEAR_CONFIRM)) {
-            cui_text(ui, orca_label(L_CLEAR_SAFE), .width = CUI_FILL);
-            cui_dialog_footer(ui) {
-                if (cui_button(ui, orca_label(L_KEEP))) {
-                    window->confirm_clear_all = false;
-                    cui_request_redraw(ui);
-                }
-                if (cui_button(ui, orca_label(L_CLEAR_ALL), .variant = CUI_BUTTON_PRIMARY)) {
-                    window->confirm_clear_all = false;
-                    close_detail(window);
-                    action(ui, window, CLEAR_ALL, 0);
-                }
-            }
-        }
-    }
-    if(window->advanced) {
-        cui_dialog(ui,orca_label(L_ADVANCED),&window->advanced,.width=620) {
+    cui_ctx *ui=cui_app_ui(window->advanced_app);
+    cui_column(ui,.width=CUI_FILL,.height=CUI_FILL,.pad=16,.gap=10,.bg=CUI_COLOR_BACKGROUND){
+        cui_heading(ui,orca_label(L_ADVANCED),1);
+        if(!window->advanced_font_ok)cui_secondary(ui,orca_label(L_FONT_ERROR));
+        cui_scroll(ui,.id="advanced-scroll",.width=CUI_FILL,.height=CUI_FILL,.gap=10){
             cui_text(ui,orca_label(L_DIR_GROUP),.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
             cui_text(ui,orca_label(L_OUTPUT_DIR));
             cui_row(ui,.width=CUI_FILL,.gap=8) {
@@ -554,25 +576,183 @@ static void frame(cui_ctx *ui, void *user) {
             bool allow_bpp=window->policy.bpp!=0;
             if(cui_checkbox(ui,orca_label(L_BPP),&allow_bpp))window->policy.bpp=allow_bpp?1:0;
             cui_secondary(ui,orca_label(L_BPP_HELP));
+            cui_separator(ui);
+            cui_text(ui,orca_label(L_ARCHIVE_GROUP),.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
+            const char *archive_dirs[]={orca_label(L_ARCHIVE_GLOBAL),orca_label(L_ARCHIVE_SOURCE),orca_label(L_ARCHIVE_CUSTOM)};
+            cui_select(ui,"archive-directory-mode",archive_dirs,3,&window->archive_mode,.label=orca_label(L_ARCHIVE_DIRECTORY),.width=CUI_FILL);
+            if(window->archive_mode==2){
+                cui_row(ui,.width=CUI_FILL,.gap=8){
+                    cui_input(ui,"archive-directory",window->archive_dir,sizeof(window->archive_dir),.width=CUI_FILL);
+                    cui_push_id_int(ui,2);
+                    if(cui_button(ui,orca_label(L_BROWSE)))browse_directory(window,window->archive_dir,sizeof(window->archive_dir));
+                    cui_pop_id(ui);
+                }
+            }
+            bool same_name=window->archive_same_name!=0;
+            if(cui_checkbox(ui,orca_label(L_ARCHIVE_SAME_NAME),&same_name))window->archive_same_name=same_name?1:0;
+            cui_secondary(ui,orca_label(L_ARCHIVE_SAME_NAME_HELP));
+        }
             if(window->advanced_error)
                 cui_text(ui,orca_label(window->advanced_error==2?L_POLICY_ERROR:window->advanced_error==3?L_SAVE_ERROR:L_DIR_ERROR),.color=CUI_COLOR_DANGER,.width=CUI_FILL);
-            cui_dialog_footer(ui) {
+        cui_row(ui,.width=CUI_FILL,.gap=8){
                 if(cui_button(ui,orca_label(L_DEFAULTS))) {
                     orca_get_policy(&window->policy,1);
-                    window->output_dir[0]=0;window->tools_dir[0]=0;
+                    window->output_dir[0]=0;window->tools_dir[0]=0;window->archive_dir[0]=0;
+                    window->archive_mode=1;window->archive_same_name=0;
                     window->advanced_error=0;
                     cui_request_redraw(ui);
                 }
-                if(cui_button(ui,orca_label(L_CANCEL)))window->advanced=false;
+                if(cui_button(ui,orca_label(L_CANCEL)))cui_app_quit(window->advanced_app);
                 if(cui_button(ui,orca_label(L_SAVE),.variant=CUI_BUTTON_PRIMARY)) {
-                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy);
-                    if(result==1)window->advanced=false;
+                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy,window->archive_mode,window->archive_dir,strlen(window->archive_dir),window->archive_same_name);
+                    if(result==1){cui_request_redraw(cui_app_ui(window->main_app));cui_app_quit(window->advanced_app);}
                     else window->advanced_error=result==2?2:result==3?3:1;
+                }
+        }
+    }
+    cui_request_wakeup(ui,0.001f);
+    cui_end_frame(ui);
+}
+
+static void frame(cui_ctx *ui, void *user) {
+    const char *modes[] = { orca_label(L_FIXED), orca_label(L_PERCENT), orca_label(L_ARCHIVE) };
+    const char *languages[] = { orca_label(L_ENGLISH), orca_label(L_CHINESE) };
+    static const char *codecs[] = { "H264", "HEVC", "AV1" };
+    static const char *resolutions[] = { "3840 px", "2560 px", "1920 px", "1280 px" };
+    const char *frame_rates[] = { orca_label(L_ORIGINAL_FPS), "60 fps", "30 fps", "24 fps" };
+    window_state *window = (window_state *)user;
+    if (!window->icon_tried) {
+        window->icon_tried = 1;
+        apply_window_icon((HWND)cui_app_native_window(window->main_app));
+    }
+    if (window->font_pending && !window->font_tried) {
+        window->font_tried = 1;
+        window->font_ok = load_system_cjk(ui);
+    } else if (!window->font_pending) {
+        window->font_pending = 1;
+        cui_request_wakeup(ui, 0.05f);
+    }
+
+    if (!window->confirm_clear_all && !window->confirm_archive_delete) {
+        collect_drop(ui, window);
+        shell_drain(window);
+        if (window->clipboard_pending) {
+            window->clipboard_pending=false;
+            window->callback_error=clipboard_read((HWND)cui_app_native_window(window->main_app)) < 0;
+        }
+    }
+    uint32_t count = 0;
+    char status[768] = {0};
+    int busy = orca_frame(status, sizeof(status), &count);
+    int delete_count=orca_archive_delete_count();
+    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 20, .gap = 12,
+               .bg = CUI_COLOR_BACKGROUND) {
+        cui_row(ui,.width=CUI_FILL,.gap=12) {
+            cui_column(ui,.width=CUI_FILL) { cui_heading(ui,"dotOrcA",1); }
+            if (cui_select(ui,"language",languages,2,&window->language,.label=orca_label(L_LANG),.width=CUI_PX(156))) {
+                orca_set_language(window->language);
+                if(window->old_proc)update_advanced_menu(window);
+                cui_request_redraw(ui);
+            }
+        }
+        cui_row(ui, .width = CUI_FILL, .gap = 12) {
+            cui_select(ui, "target-mode", modes, 3, &window->target_mode,
+                       .label = orca_label(L_CAP_MODE), .width = CUI_FILL);
+            if (window->target_mode == 0) {
+                cui_input(ui, "mib", window->mib, sizeof(window->mib),
+                          .label = orca_label(L_CAP_FILE), .suffix = "MiB", .width = CUI_FILL);
+            } else if(window->target_mode==1) {
+                cui_input(ui, "percent", window->percent, sizeof(window->percent),
+                          .label = orca_label(L_OUTPUT_SOURCE), .suffix = "%", .width = CUI_FILL);
+            } else {
+                const char *auto_mode[]={orca_label(L_AUTO)};
+                int only=0;
+                cui_select(ui,"archive-auto",auto_mode,1,&only,.label=orca_label(L_OUTPUT_SOURCE),.width=CUI_FILL);
+            }
+            if(window->target_mode==2){
+                const char *archive_codec[]={"AV1"};
+                int only=0;
+                cui_select(ui,"archive-codec",archive_codec,1,&only,.label=orca_label(L_CODEC),.width=CUI_FILL);
+            }else{
+                cui_select(ui, "codec", codecs, 3, &window->codec,
+                           .label = orca_label(L_CODEC), .width = CUI_FILL);
+            }
+            cui_select(ui, "max-edge", resolutions, 4, &window->resolution,
+                       .label = orca_label(L_MAX_EDGE), .width = CUI_FILL);
+            cui_select(ui, "max-fps", frame_rates, 4, &window->fps,
+                       .label = orca_label(L_MAX_FPS), .width = CUI_FILL);
+        }
+        cui_secondary(ui, window->target_mode == 0
+            ? orca_label(L_FIXED_HELP)
+            : (window->target_mode==1?orca_label(L_PERCENT_HELP):orca_label(L_ARCHIVE_HELP)));
+        cui_column(ui, .width = CUI_FILL, .pad = 10, .bg = CUI_COLOR_SURFACE_RAISED) {
+            cui_text(ui, orca_label(L_DROP));
+        }
+        if (window->font_tried && !window->font_ok) {
+            cui_secondary(ui, orca_label(L_FONT_ERROR));
+        }
+        cui_rect viewport=cui_get_rect(ui,cui_make_id(ui,"queue"));
+        window->row_click_seen=false;
+        cui_scroll(ui, .id = "queue", .width = CUI_FILL, .height = CUI_FILL, .gap = 8) {
+            for (uint32_t i = 0; i < count; ++i) draw_job(ui, window, i,viewport);
+        }
+        if(cui_mouse_clicked(ui,CUI_MOUSE_LEFT) && !window->row_click_seen) window->last_row_click=0;
+        cui_text(ui, busy < 0 || window->callback_error ? orca_label(L_QUEUE_ERROR) : status, .width = CUI_FILL);
+        cui_row(ui, .width = CUI_FILL, .gap = 8) {
+            if (cui_button(ui, orca_label(L_START), .variant = CUI_BUTTON_PRIMARY, .disabled = !count||delete_count<0)) {
+                const char *value = window->target_mode == 0 ? window->mib : window->percent;
+                window->callback_error = orca_start(value, strlen(value), window->target_mode,
+                    window->codec, edges[window->resolution], window->fps) < 0;
+                cui_request_redraw(ui);
+            }
+            if (cui_button(ui, orca_label(L_CANCEL_ALL), .disabled = !count)) action(ui, window, CANCEL, 0);
+            if (cui_button(ui, orca_label(L_CLEAR_FINISHED), .disabled = !count||delete_count<0)) {
+                action(ui, window, CLEAR_FINISHED, 0);
+            }
+            if (cui_button(ui, orca_label(L_CLEAR_ALL), .disabled = !count||delete_count<0)) {
+                window->confirm_clear_all = true;
+                cui_request_redraw(ui);
+            }
+            if(window->target_mode==2||delete_count!=0){
+                if(cui_button(ui,orca_label(L_ARCHIVE_DELETE),.disabled=delete_count<=0)){
+                    window->confirm_archive_delete=true;cui_request_redraw(ui);
                 }
             }
         }
     }
-    if (busy > 0 || window->detail) cui_request_wakeup(ui, 0.1f);
+    if(window->confirm_archive_delete){
+        char warning[512];
+        snprintf(warning,sizeof(warning),orca_label(L_ARCHIVE_DELETE_WARNING),delete_count>0?delete_count:0);
+        cui_dialog(ui,orca_label(L_ARCHIVE_DELETE),&window->confirm_archive_delete,
+                   .width=480,.description=orca_label(L_ARCHIVE_DELETE_CONFIRM)){
+            cui_text(ui,warning,.width=CUI_FILL);
+            cui_dialog_footer(ui){
+                if(cui_button(ui,orca_label(L_KEEP))){window->confirm_archive_delete=false;cui_request_redraw(ui);}
+                if(cui_button(ui,orca_label(L_ARCHIVE_DELETE),.variant=CUI_BUTTON_PRIMARY,.disabled=delete_count<=0)){
+                    window->confirm_archive_delete=false;action(ui,window,ARCHIVE_DELETE,0);
+                }
+            }
+        }
+    }
+    if (window->confirm_clear_all) {
+        cui_dialog(ui, orca_label(L_CLEAR_ALL), &window->confirm_clear_all,
+                   .width = 440, .description = orca_label(L_CLEAR_CONFIRM)) {
+            cui_text(ui, orca_label(L_CLEAR_SAFE), .width = CUI_FILL);
+            cui_dialog_footer(ui) {
+                if (cui_button(ui, orca_label(L_KEEP))) {
+                    window->confirm_clear_all = false;
+                    cui_request_redraw(ui);
+                }
+                if (cui_button(ui, orca_label(L_CLEAR_ALL), .variant = CUI_BUTTON_PRIMARY)) {
+                    window->confirm_clear_all = false;
+                    close_detail(window);
+                    action(ui, window, CLEAR_ALL, 0);
+                }
+            }
+        }
+    }
+    if(window->advanced_app||window->advanced_pending)cui_request_wakeup(ui,0.02f);
+    else if (busy > 0 || window->detail) cui_request_wakeup(ui, 0.1f);
 }
 
 static cui_app_desc description(void) {
@@ -621,8 +801,10 @@ int orca_cui_run(void) {
         frame(cui_app_ui(window.main_app),&window);
         cui_end_frame(cui_app_ui(window.main_app));
         tick_detail(&window);
+        tick_advanced(&window);
     }
     RemovePropW(shell_hwnd, shell_property);
+    close_advanced(&window);
     close_detail(&window);
     cui_window_placement pos;
     if(cui_app_placement(window.main_app,&pos)){
@@ -744,6 +926,44 @@ int orca_cui_self_test(void) {
     { const wchar_t bad[] = { L'a', 0 };
       COPYDATASTRUCT copy = { SHELL_COPY_TAG, sizeof(bad), (void *)bad };
       if (shell_receive(&copy) || shell_pending_units) goto done; }
+    /* Exercise the native menu command and UTF-16 conversion with a synthetic
+       clipboard payload; do not overwrite the user's real clipboard. */
+    result = 23;
+    if (GetMenuState(GetSystemMenu(shell_hwnd,FALSE),ORCA_CLIPBOARD,MF_BYCOMMAND)==(UINT)-1) goto done;
+    SendMessageW(shell_hwnd, WM_SYSCOMMAND, ORCA_CLIPBOARD, 0);
+    if (!window.clipboard_pending) goto done;
+    window.clipboard_pending=false;
+    {
+        static const wchar_t clip[] =
+            L"\"C:\\Test & ( ) ^ % !\\剪贴板 鹅腿.avi\"\r\n"
+            L"C:\\Test\\-clip \xD83C" L"\xDFAC.mp4\n\nrelative.mp4";
+        if (clipboard_submit(clip, sizeof(clip)/sizeof(clip[0])-1) != 1 ||
+            orca_frame(status,sizeof(status),&count)<0 || count!=(uint32_t)cold_count+4 ||
+            orca_row((uint32_t)cold_count+2,&a,sizeof(a))!=1 ||
+            orca_row((uint32_t)cold_count+3,&b,sizeof(b))!=1 ||
+            strcmp(a.name,"剪贴板 鹅腿.avi") || strcmp(b.name,"-clip 🎬.mp4") ||
+            !(a.flags & 1u) || !(b.flags & 1u) ||
+            !strstr(status,"Clipboard: 2 added, 1 invalid, 0 rejected")) goto done;
+    }
+    result = 24;
+    /* Real menu, separate HWND; repeat open retains draft, closing discards it. */
+    SendMessageW(shell_hwnd,WM_SYSCOMMAND,ORCA_ADVANCED,0);
+    if(!window.advanced_pending||window.advanced_app)goto done;
+    tick_advanced(&window);
+    if(!window.advanced_app||!cui_app_is_software(window.advanced_app))goto done;
+    HWND settings_hwnd=(HWND)cui_app_native_window(window.advanced_app);
+    if(!settings_hwnd||settings_hwnd==shell_hwnd||(GetWindowLongPtrW(settings_hwnd,GWL_STYLE)&WS_CHILD))goto done;
+    window.archive_mode=2;
+    window.archive_same_name=1;
+    SendMessageW(shell_hwnd,WM_SYSCOMMAND,ORCA_ADVANCED,0);
+    tick_advanced(&window);
+    if(!window.advanced_app||cui_app_native_window(window.advanced_app)!=settings_hwnd||window.archive_mode!=2||window.archive_same_name!=1)goto done;
+    int32_t committed_mode=0,committed_same=0;
+    if(orca_get_archive(&committed_mode,&committed_same)!=1)goto done;
+    close_advanced(&window);
+    if(!open_advanced(&window)||window.archive_mode!=committed_mode||window.archive_same_name!=committed_same)goto done;
+    tick_advanced(&window);
+    close_advanced(&window);
     result = 0;
 done:
     if (window.old_proc) {
@@ -752,6 +972,7 @@ done:
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)window.old_proc);
         RemovePropW(hwnd, L"dotOrcA.window");
     }
+    close_advanced(&window);
     close_detail(&window);
     cui_app_destroy(app);
     return result;

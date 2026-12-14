@@ -5,7 +5,7 @@ use orca_core::{
     pipeline::CompressionPolicy,
     localized, message,
     text::{self, Language, Msg},
-    queue::{Job, Paths, Phase, Queue, Settings, Target},
+    queue::{ArchiveDirectory, Job, Paths, Phase, Queue, Settings, Target},
 };
 use std::{cell::RefCell, ffi::c_char, fs, io, path::{Path, PathBuf}, ptr, sync::Arc};
 
@@ -17,6 +17,30 @@ struct Gui {
     language: Language,
     paths: Paths,
     policy: CompressionPolicy,
+    archive:ArchiveOptions,
+}
+
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+struct ArchiveOptions {
+    directory:ArchiveDirectory,
+    custom:Option<PathBuf>,
+    same_name:bool,
+}
+impl ArchiveOptions {
+    fn parse(mode:i32,path:&str,same_name:i32)->Option<Self>{
+        let directory=match mode{0=>ArchiveDirectory::Global,1=>ArchiveDirectory::Source,2=>ArchiveDirectory::Custom,_=>return None};
+        if !(0..=1).contains(&same_name){return None;}
+        let custom=parse_paths(path,"").ok()?.output;
+        if directory==ArchiveDirectory::Custom&&custom.is_none(){return None;}
+        Some(Self{directory,custom,same_name:same_name==1})
+    }
+    fn mode(&self)->i32{match self.directory{ArchiveDirectory::Global=>0,ArchiveDirectory::Source=>1,ArchiveDirectory::Custom=>2}}
+    fn apply(&self,settings:Settings,mut paths:Paths)->(Settings,Paths){
+        if settings.target()==Target::Archive{
+            if self.directory==ArchiveDirectory::Custom{paths.output=self.custom.clone();}
+            (settings.with_archive_options(self.directory,self.same_name),paths)
+        }else{(settings,paths)}
+    }
 }
 
 impl Gui {
@@ -87,6 +111,10 @@ pub extern "C" fn orca_ui_init(system_zh: i32) -> i32 {
             Ok(policy)=>app.policy=policy,
             Err(e)=>app.notice=message!(ConfigRead,e),
         }
+        match config_dir().and_then(|root|config::archive(&root)){
+            Ok(options)=>app.archive=options,
+            Err(e)=>{app.archive=ArchiveOptions::default();app.notice=message!(ConfigRead,e);}
+        }
         i32::from(app.language == Language::Zh)
     })
 }
@@ -120,7 +148,7 @@ impl Placement {
 pub unsafe extern "C" fn orca_load_placement(kind: i32, out: *mut Placement) -> i32 {
     if out.is_null() || !out.is_aligned() { return -1; }
     boundary(|app| {
-        match read_config(if kind == 0 { "main-placement.txt" } else { "details-placement.txt" }) {
+        match read_config(match kind {0=>"main-placement.txt",1=>"details-placement.txt",2=>"advanced-placement.txt",_=>return 0}) {
             Ok(Some(s)) => {
                 let Ok(values) = s.split_whitespace().map(str::parse::<i32>).collect::<Result<Vec<_>,_>>() else { return 0; };
                 let [x,y,width,height,state,has_position] = values.as_slice() else { return 0; };
@@ -140,7 +168,7 @@ pub unsafe extern "C" fn orca_save_placement(kind: i32, value: *const Placement)
     boundary(|app| {
         let p = unsafe { value.read() };
         if !p.valid() { return 0; }
-        match save_config(if kind == 0 { "main-placement.txt" } else { "details-placement.txt" }, &format!("{} {} {} {} {} {}\n",p.x,p.y,p.width,p.height,p.state,p.has_position)) {
+        match save_config(match kind {0=>"main-placement.txt",1=>"details-placement.txt",2=>"advanced-placement.txt",_=>return 0}, &format!("{} {} {} {} {} {}\n",p.x,p.y,p.width,p.height,p.state,p.has_position)) {
             Ok(()) => 1,
             Err(e) => { app.notice = message!(ConfigError,e); 0 }
         }
@@ -153,7 +181,7 @@ pub struct UiSettings { mib:[c_char;24], percent:[c_char;24], mode:i32, codec:i3
 fn settings_valid(mib:&str, percent:&str, mode:i32, codec:i32, resolution:i32) -> bool {
     !mib.is_empty() && !percent.is_empty() && mib.len()<24 && percent.len()<24
         && mib.bytes().all(|b|b.is_ascii_digit()) && percent.bytes().all(|b|b.is_ascii_digit())
-        && (0..=1).contains(&mode) && (0..=2).contains(&codec) && (0..=3).contains(&resolution)
+        && (0..=2).contains(&mode) && (0..=2).contains(&codec) && (0..=3).contains(&resolution)
 }
 #[no_mangle]
 pub unsafe extern "C" fn orca_load_settings(out:*mut UiSettings) -> i32 {
@@ -200,7 +228,7 @@ fn parse_paths(output:&str,tools:&str) -> Result<Paths,()> {
 #[no_mangle]
 pub unsafe extern "C" fn orca_get_directory(kind:i32,out:*mut c_char,cap:usize) -> i32 {
     boundary(|app| {
-        let path=if kind==0 {&app.paths.output} else {&app.paths.tools};
+        let path=match kind{0=>&app.paths.output,1=>&app.paths.tools,2=>&app.archive.custom,_=>return 0};
         let s=path.as_deref().map(|p|p.to_string_lossy()).unwrap_or_default();
         i32::from(unsafe{write_text(out,cap,&s)})
     })
@@ -240,7 +268,13 @@ pub unsafe extern "C" fn orca_get_policy(out:*mut UiPolicy,defaults:i32)->i32 {
     })
 }
 #[no_mangle]
-pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*const c_char,tn:usize,value:*const UiPolicy) -> i32 {
+pub unsafe extern "C" fn orca_get_archive(mode:*mut i32,same_name:*mut i32)->i32{
+    if mode.is_null()||same_name.is_null()||!mode.is_aligned()||!same_name.is_aligned(){return -1;}
+    boundary(|app|{unsafe{mode.write(app.archive.mode());same_name.write(i32::from(app.archive.same_name));}1})
+}
+#[no_mangle]
+pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*const c_char,tn:usize,value:*const UiPolicy,
+    archive_mode:i32,archive_path:*const c_char,archive_len:usize,same_name:i32) -> i32 {
     if value.is_null() || !value.is_aligned(){return -1;}
     boundary(|app| {
         let out=if on==0 {""} else {match unsafe{utf8(output,on,131072)}{Ok(v)=>v,Err(_)=>return 0}};
@@ -248,8 +282,10 @@ pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*
         let Ok(paths)=parse_paths(out,tool) else{return 0;};
         if paths.tools.is_some() && paths.resolve_tools(Path::new("")).is_none(){return 0;}
         let Some(policy)=(unsafe{value.read()}).parse() else{return 2;};
-        match config_dir().and_then(|root|config::save_advanced(&root,&format!("{out}\n{tool}\n"),policy)){
-            Ok(())=>{app.paths=paths;app.policy=policy;app.notice.clear();1},
+        let custom=if archive_len==0{""}else{match unsafe{utf8(archive_path,archive_len,131072)}{Ok(v)=>v,Err(_)=>return 0}};
+        let Some(archive)=ArchiveOptions::parse(archive_mode,custom,same_name)else{return 0;};
+        match config_dir().and_then(|root|config::save_advanced_with_archive(&root,&format!("{out}\n{tool}\n"),policy,&archive)){
+            Ok(())=>{app.paths=paths;app.policy=policy;app.archive=archive;app.notice.clear();1},
             Err(e)=>{app.notice=message!(ConfigError,e);3}
         }
     })
@@ -304,6 +340,51 @@ pub unsafe extern "C" fn orca_add_path(
     })
 }
 
+// Clipboard text is one complete path per line, optionally enclosed in
+// double quotes (Everything / Explorer). No shell interpretation, file
+// extension whitelist or synchronous filesystem access.
+fn clipboard_path(line: &str) -> Option<&Path> {
+    let line = line.trim();
+    let path = if let Some(rest) = line.strip_prefix('"') {
+        rest.strip_suffix('"')?
+    } else { line };
+    if path.is_empty() || path.contains('"') || path.chars().any(char::is_control)
+        || path.len() > 131_072 {
+        return None;
+    }
+    let path = Path::new(path);
+    (path.is_absolute() && path.file_stem().is_some()).then_some(path)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn orca_import_clipboard(value: *const c_char, len: usize) -> i32 {
+    boundary(|app| {
+        let input = if !value.is_null() && len == 0 { Ok("") }
+            else { unsafe { utf8(value, len, 2 * 1024 * 1024) } };
+        let Ok(input) = input else {
+            app.notice = text::en(Msg::ClipboardUnreadable).into();
+            return 0;
+        };
+        let (mut added, mut invalid, mut rejected) = (0, 0, 0);
+        let mut first_error: Option<String> = None;
+        for line in input.lines().filter(|line| !line.trim().is_empty()) {
+            let Some(path) = clipboard_path(line) else { invalid += 1; continue; };
+            if first_error.is_some() { rejected += 1; continue; }
+            let paths = app.paths.clone();
+            let result = app.queue().and_then(|q| q.add_with_paths(path, paths).map_err(str::to_owned));
+            match result {
+                Ok(_) => added += 1,
+                Err(e) => { rejected += 1; first_error = Some(e); }
+            }
+        }
+        app.notice = match first_error {
+            Some(error) => message!(ClipboardImportError, added, invalid, rejected, error),
+            None => message!(ClipboardImport, added, invalid, rejected),
+        };
+        1
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn orca_start(
     size: *const c_char,
@@ -316,10 +397,8 @@ pub unsafe extern "C" fn orca_start(
     boundary(|app| {
         app.notice.clear();
         let started = (|| {
-            let value = unsafe { utf8(size, size_len, 24) }?
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| text::en(Msg::WholeTarget))?;
+            let value = if mode==2 {0} else {unsafe { utf8(size,size_len,24) }?
+                .trim().parse::<u64>().map_err(|_|text::en(Msg::WholeTarget))?};
             let codec = match codec {
                 0 => Codec::H264,
                 1 => Codec::Hevc,
@@ -329,11 +408,13 @@ pub unsafe extern "C" fn orca_start(
             let settings = match mode {
                 0 => Settings::new(value, codec, edge)?,
                 1 => Settings::percentage(value, codec, edge)?,
+                2 => Settings::archive(edge)?,
                 _ => return Err(text::en(Msg::InvalidMode).into()),
             };
             let paths = app.paths.clone();
             let frame_limit=orca_core::budget::FrameLimit::from_index(fps).ok_or(text::en(Msg::InvalidFrameLimit))?;
             let settings=settings.with_frame_limit(frame_limit).with_policy(app.policy);
+            let (settings,paths)=app.archive.apply(settings,paths);
             app.queue()?.start_with_paths(settings,paths)?;
             Ok::<_, String>(())
         })();
@@ -358,6 +439,7 @@ pub extern "C" fn orca_action(action: u32, id: u32) -> i32 {
             1 => queue.cancel(id),
             2 => queue.clear_finished(),
             3 => queue.clear_all(),
+            5 => if let Err(error)=queue.delete_archived_sources(){app.notice=error.into();return 0;},
             4 => if let Err(error) = queue.reset(id) {
                 app.notice = error.into();
                 return 0;
@@ -366,6 +448,13 @@ pub extern "C" fn orca_action(action: u32, id: u32) -> i32 {
         }
         1
     })
+}
+
+#[no_mangle]
+pub extern "C" fn orca_archive_delete_count()->i32{
+    boundary(|app|app.queue.as_ref().map_or(0,|q|{
+        let (count,deleting,_)=q.archive_delete_status();if deleting{-1}else{count as i32}
+    }))
 }
 
 #[no_mangle]
@@ -390,7 +479,8 @@ pub unsafe extern "C" fn orca_frame(out: *mut c_char, capacity: usize, count: *m
             .iter()
             .filter(|j| j.phase == Phase::Failed)
             .count();
-         let active = clearing || app
+         let (_,deleting,archive_notice)=app.queue.as_ref().map_or((0,false,None),Queue::archive_delete_status);
+        let active = clearing || deleting || app
             .snapshot
             .iter()
             .any(|j| j.source_size_pending || j.source_meta_pending || (!j.phase.finished() && j.phase != Phase::Waiting));
@@ -404,6 +494,7 @@ pub unsafe extern "C" fn orca_frame(out: *mut c_char, capacity: usize, count: *m
             text.push_str("   |   ");
             text.push_str(&text::localize(lang, &app.notice));
         }
+        if let Some(notice)=archive_notice{text.push_str("   |   ");text.push_str(&text::localize(lang,&notice));}
         if let Some(error)=app.queue.as_ref().and_then(Queue::log_error) {
             text.push_str("   |   ");
             text.push_str(&text::localize(lang,&error));
@@ -458,6 +549,7 @@ fn target_text(job: &Job, lang: Language) -> Option<String> {
     let settings = job.settings?;
     Some(match settings.target() {
         Target::Bytes(bytes) => format!("{} MiB", bytes / 1_048_576),
+        Target::Archive=>text::literal(lang,Msg::ArchiveAuto).into(),
         Target::Percent(percent) => {
             let bytes = job.target_bytes.or_else(|| job.source_bytes.map(|n| settings.limit_bytes(n)));
             format!("{percent}% ({})", bytes.map_or_else(|| text::literal(lang,Msg::SizeUnknown).into(),readable_size))
@@ -488,7 +580,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         };
         let mut row = Row {
             id: job.id,
-            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2),
+            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3),
             percent: job.progress_percent.map_or(-1, i32::from),
             video_acceleration: job.video_acceleration as u32,
             name: [0; 1024],
@@ -517,6 +609,9 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         } else if job.phase == Phase::Waiting {
             status.push_str(&format!("  |  {}",text::literal(lang,Msg::SettingsStart)));
         }
+        if job.source_deleted{status.push_str(&format!("  |  {}",text::literal(lang,if job.settings.is_some_and(|s|s.archive_same_name()){Msg::ArchiveSameNameDone}else{Msg::ArchiveDeleted})));}
+        if let Some(error)=&job.archive_delete_error{status.push_str(&format!("  |  {}",text::localize(lang,error)));}
+        else if !job.source_deleted&&job.phase==Phase::Published&&job.settings.is_some_and(|s|s.target()==Target::Archive)&&!job.archive_delete_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ArchiveNoReceipt)));}
         if job.retries > 0 { status.push_str(&format!("  |  {}",localized!(lang,RetryStatus,job.retries))); }
         if let Some(encoder) = job.encoder { status.push_str(&format!("  |  {encoder}")); }
         if job.phase==Phase::Encoding {if let Some(speed)=job.speed {status.push_str(&format!("  |  {}",localized!(lang,SpeedStatus,format!("{speed:.2}"))));}}
@@ -607,6 +702,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clipboard_import_preserves_complete_paths_and_reports_invalid_lines() {
+        let root = std::env::temp_dir();
+        let a = root.join("小K 的鹅腿坟场 & (黑洞) ^ % !.avi");
+        let b = root.join("-clip 🎬.mp4");
+        let c = root.join("extensionless");
+        let input = format!("\"{}\"\r\n{}\n\n\"{}\"\r\nrelative.mp4\n\"broken", a.display(), b.display(), c.display());
+        assert_eq!(clipboard_path(&format!("\"{}\"", a.display())), Some(a.as_path()));
+        assert!(clipboard_path("relative.mp4").is_none());
+        assert!(clipboard_path("\"broken").is_none());
+        assert_eq!(text::localize(Language::Zh, &message!(ClipboardImportError, 1, 2, 3, text::en(Msg::QueueFull))),
+            "剪贴板：导入 1 个，无效 2 个，未入队 3 个 | 队列已满，请清除已结束任务后再添加。");
+        let mut status = [0; 768];
+        let mut count = 0;
+        unsafe {
+            assert_eq!(orca_import_clipboard(input.as_ptr().cast(), input.len()), 1);
+            assert!(orca_frame(status.as_mut_ptr(), status.len(), &mut count) >= 0);
+            assert_eq!(count, 3);
+            assert!(std::ffi::CStr::from_ptr(status.as_ptr()).to_str().unwrap()
+                .contains("Clipboard: 3 added, 2 invalid, 0 rejected"));
+            assert_eq!(orca_import_clipboard(ptr::null(), 0), 0);
+            assert_eq!(orca_import_clipboard(b"".as_ptr().cast(), 0), 1);
+            assert!(orca_frame(status.as_mut_ptr(), status.len(), &mut count) >= 0);
+            assert_eq!(count, 3);
+        }
+        APP.with_borrow_mut(|app| {
+            assert!(app.snapshot.iter().zip([a, b, c]).all(|(j,p)| j.source == p && j.phase == Phase::Waiting));
+        });
+        shutdown();
+    }
+
+    #[test]
     fn config_values_and_paths_are_validated() {
         let default=CompressionPolicy::default();
         assert_eq!(UiPolicy::from_policy(default).parse(),Some(default));
@@ -620,6 +746,43 @@ mod tests {
         assert!(parse_paths("relative","").is_err());
         let abs=std::env::temp_dir();
         assert_eq!(parse_paths(abs.to_str().unwrap(),"").unwrap().output,Some(abs));
+    }
+
+    #[test]
+    fn archive_options_only_override_archive_jobs(){
+        let dir=std::env::temp_dir();
+        let global=dir.join("global");
+        let custom=dir.join("custom");
+        let options=ArchiveOptions::parse(2,custom.to_str().unwrap(),1).unwrap();
+        assert!(ArchiveOptions::parse(2,"",1).is_none());
+        assert!(ArchiveOptions::parse(1,"",2).is_none());
+        let paths=Paths{output:Some(global.clone()),tools:None};
+        let (a,p)=options.apply(Settings::archive(1920).unwrap(),paths.clone());
+        assert!(a.archive_same_name());assert_eq!(p.output,Some(custom));
+        let (a,p)=options.apply(Settings::new(100,Codec::Hevc,1920).unwrap(),paths);
+        assert!(!a.archive_same_name());assert_eq!(p.output,Some(global));
+    }
+    #[test]
+    fn archive_mode_is_valid_and_ignores_manual_target() {
+        assert!(settings_valid("100","50",2,2,3));
+        assert!(!settings_valid("100","50",3,2,3));
+        let path=std::env::temp_dir().join("archive-mode-ffi-missing-source.mp4");
+        let input=path.to_str().unwrap();
+        unsafe {
+            assert_eq!(orca_add_path(input.as_ptr().cast(),input.len()),1);
+            assert_eq!(orca_archive_delete_count(),0);
+            assert_eq!(orca_action(5,0),0);
+            assert_eq!(orca_start(ptr::null(),0,2,1,1280,2),1);
+        }
+        APP.with_borrow_mut(|app|{
+            let jobs=app.queue.as_ref().unwrap().snapshot();
+            let settings=jobs[0].settings.unwrap();
+            assert_eq!(settings.target(),Target::Archive);
+            assert_eq!(settings.codec(),Codec::Av1);
+            assert_eq!(settings.max_long_edge(),1280);
+            assert_eq!(settings.frame_limit(),orca_core::budget::FrameLimit::Fps30);
+        });
+        shutdown();
     }
 
     #[test]
@@ -659,7 +822,7 @@ mod tests {
             assert_eq!(orca_start(size.as_ptr().cast(), 0, 0, 1, 1920, 0), 0);
             assert_eq!(orca_start(size.as_ptr().cast(), size.len(), 0, -1, 1920, 0), 0);
             assert_eq!(orca_start(b"101".as_ptr().cast(), 3, 1, 1, 1920, 0), 0);
-            assert_eq!(orca_start(size.as_ptr().cast(), size.len(), 2, 1, 1920, 0), 0);
+            assert_eq!(orca_start(size.as_ptr().cast(), size.len(), 3, 1, 1920, 0), 0);
             assert_eq!(orca_start(size.as_ptr().cast(), size.len(), 0, 1, 1920, 4), 0);
             let mut row = std::mem::MaybeUninit::<Row>::uninit();
             assert_eq!(orca_row(0, row.as_mut_ptr(), 1), -1);

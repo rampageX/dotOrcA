@@ -6,12 +6,13 @@ use std::{fs, io, path::Path};
 
 const DOCUMENT: &str = "settings.json";
 const LANGUAGE: &str = "ui-language.txt";
-const LEGACY: [(&str, &str); 5] = [
+const LEGACY: [(&str, &str); 6] = [
     (LANGUAGE, "language"),
     ("settings.txt", "encoding"),
     ("directories.txt", "directories"),
     ("main-placement.txt", "main_window"),
     ("details-placement.txt", "details_window"),
+    ("advanced-placement.txt", "advanced_window"),
 ];
 
 fn invalid(name: &str) -> io::Error {
@@ -191,7 +192,20 @@ pub(super) fn policy(root:&Path)->io::Result<CompressionPolicy> {
     if !p.valid(){return Err(invalid("compression policy"));}
     Ok(p)
 }
+pub(super) fn archive(root:&Path)->io::Result<super::ArchiveOptions>{
+    let doc=document(root)?;
+    let Some(v)=doc.get("archive")else{return Ok(super::ArchiveOptions::default());};
+    let mode=v.get("directory").and_then(Value::as_i64).and_then(|n|i32::try_from(n).ok()).ok_or_else(||invalid("archive directory"))?;
+    let path=v.get("custom").and_then(Value::as_str).ok_or_else(||invalid("archive custom"))?;
+    let same=v.get("same_name").and_then(Value::as_bool).ok_or_else(||invalid("archive same_name"))?;
+    super::ArchiveOptions::parse(mode,path,i32::from(same)).ok_or_else(||invalid("archive"))
+}
+#[cfg(test)]
 pub(super) fn save_advanced(root:&Path,dirs:&str,p:CompressionPolicy)->io::Result<()> {
+    let a=archive(root)?;
+    save_advanced_with_archive(root,dirs,p,&a)
+}
+pub(super) fn save_advanced_with_archive(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions)->io::Result<()> {
     if !p.valid(){return Err(invalid("compression policy"));}
     let mut doc=document(root)?;
     doc.insert("directories".into(),from_legacy("directories.txt",dirs)?);
@@ -200,6 +214,7 @@ pub(super) fn save_advanced(root:&Path,dirs:&str,p:CompressionPolicy)->io::Resul
     doc.insert("peak_percent".into(),json!(p.peak_percent));
     doc.insert("vbv_percent".into(),json!(p.vbv_percent));
     doc.insert("allow_bpp_downscale".into(),json!(p.allow_bpp_downscale));
+    doc.insert("archive".into(),json!({"directory":a.mode(),"custom":a.custom.as_deref().map(|p|p.to_string_lossy()).unwrap_or_default(),"same_name":a.same_name}));
     write_document(root,&doc)
 }
 
@@ -207,6 +222,19 @@ pub(super) fn save_advanced(root:&Path,dirs:&str,p:CompressionPolicy)->io::Resul
 mod tests {
     use super::*;
 
+    #[test]
+    fn archive_options_round_trip_and_safe_default(){
+        let dir=std::env::temp_dir().join(format!("orca-archive-config-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(archive(&dir).unwrap(),super::super::ArchiveOptions::default());
+        let custom=dir.join("自定义");
+        let a=super::super::ArchiveOptions::parse(2,custom.to_str().unwrap(),1).unwrap();
+        save_advanced_with_archive(&dir,"\n\n",CompressionPolicy::default(),&a).unwrap();
+        assert_eq!(archive(&dir).unwrap(),a);
+        save_advanced(&dir,"\n\n",CompressionPolicy::strict()).unwrap();
+        assert_eq!(archive(&dir).unwrap(),a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn frame_limit_round_trip_and_legacy_default(){
         let old=from_legacy("settings.txt","100 50 0 1 3\n").unwrap();
@@ -247,6 +275,9 @@ mod tests {
         assert_eq!(doc["main_window"]["x"],-200);
         assert_eq!(doc["directories"]["output"].as_str(),output.to_str());
         save(&dir,"main-placement.txt","0 0 880 640 1 1\n").unwrap();
+        assert!(read(&dir,"advanced-placement.txt").unwrap().is_none());
+        save(&dir,"advanced-placement.txt","-90 130 720 820 0 1\n").unwrap();
+        assert_eq!(read(&dir,"advanced-placement.txt").unwrap().as_deref(),Some("-90 130 720 820 0 1\n"));
         for (name,value) in old {if name!="main-placement.txt" {assert_eq!(read(&dir,name).unwrap().as_deref(),Some(value));}}
         assert_eq!(read(&dir,LANGUAGE).unwrap().as_deref(),Some("zh-CN\n"));
         assert_eq!(read(&dir,"main-placement.txt").unwrap().as_deref(),Some("0 0 880 640 1 1\n"));

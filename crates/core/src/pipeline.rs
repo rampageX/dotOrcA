@@ -80,6 +80,7 @@ pub enum Error {
     NoRoute,
     HardwareRouteUnavailable,
     CapacityExceeded { limit: u64, measured: u64 },
+    ArchiveSkipped(&'static str),
 }
 
 #[derive(Debug)]
@@ -119,6 +120,10 @@ pub struct Published {
     pub selection: Selection,
     pub video_bps: u64,
     pub elapsed: Duration,
+    pub(crate) archive_receipt: Option<crate::archive::Receipt>,
+    pub(crate) archive_original_deleted:bool,
+    pub(crate) archive_original_replaced:bool,
+    pub(crate) archive_warning:Option<String>,
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), Error> {
@@ -242,7 +247,7 @@ fn nvenc_quality(caps:Option<NvencCaps>)->Vec<&'static str>{
 // Reserve part of the video budget for rate-control variation, particularly
 // on short clips. The mux/audio reserves and final hard cap are unchanged.
 fn initial_bitrate(plan: &Plan<'_>, route: Route, policy:CompressionPolicy) -> u64 {
-    if route == Route::Software { return plan.video_bps; }
+    if plan.archive || route == Route::Software { return plan.video_bps; }
     // Conservative fixed reserve, not a content-dependent prediction.
     percent_rate(plan.video_bps,policy.video_budget_percent)
 }
@@ -465,9 +470,9 @@ fn encode_command(
     cmd = cmd
         .args([
             "-map_metadata",
-            "-1",
+            if plan.archive {"0"}else{"-1"},
             "-map_chapters",
-            "-1",
+            if plan.archive {"0"}else{"-1"},
             "-avoid_negative_ts",
             "disabled",
             "-video_track_timescale",
@@ -571,7 +576,7 @@ pub fn encode(
     cancel: &AtomicBool,
     observe: impl FnMut(Event<'_>),
 ) -> Result<Published, Error> {
-    encode_inner(request, detector, cancel, observe, None)
+    encode_inner(request, detector, cancel, observe, None, false,false)
 }
 
 /// Reports measured progress in the current encoding pass.
@@ -582,7 +587,14 @@ pub fn encode_with_progress(
     observe: impl FnMut(Event<'_>),
     progress: Option<&(dyn Fn(u8,f64) + Sync)>,
 ) -> Result<Published, Error> {
-    encode_inner(request, detector, cancel, observe, progress)
+    encode_inner(request, detector, cancel, observe, progress, false,false)
+}
+
+pub(crate) fn encode_archive_with_progress(
+    request:&EncodeRequest<'_>,detector:&mut Detector,cancel:&AtomicBool,
+    observe:impl FnMut(Event<'_>),progress:Option<&(dyn Fn(u8,f64)+Sync)>,same_name:bool,
+)->Result<Published,Error>{
+    encode_inner(request,detector,cancel,observe,progress,true,same_name)
 }
 
 // Only a successful nonempty first pass may bypass the size ceiling.
@@ -596,24 +608,23 @@ fn encode_inner(
     cancel: &AtomicBool,
     mut observe: impl FnMut(Event<'_>),
     progress: Option<&(dyn Fn(u8,f64) + Sync)>,
+    archive: bool,
+    same_name:bool,
 ) -> Result<Published, Error> {
     let start = Instant::now();
     check_cancel(cancel)?;
     if !request.policy.valid() {return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::InvalidPolicy)));}
     let source_path = fs::canonicalize(request.source).map_err(|e| io_error(e, cancel))?;
     let source_meta = fs::metadata(&source_path).map_err(|e| io_error(e, cancel))?;
+    let source_stamp=if archive {crate::archive::stamp(&source_path).ok()}else{None};
     let source =
         media::probe(request.ffprobe, &source_path, cancel).map_err(|e| io_error(e, cancel))?;
     observe(Event::Source(&source));
-    let plan = budget::plan_with_fps(
-        &source,
-        request.limit_bytes,
-        request.codec,
-        request.max_long_edge,
-        request.policy.allow_bpp_downscale,
-        request.frame_limit,
-    )
-    .map_err(Error::Budget)?;
+    let plan=if archive {
+        if let Some(reason)=crate::archive::skip_reason(&source).map_err(Error::Budget)?{return Err(Error::ArchiveSkipped(reason));}
+        budget::archive_plan(&source,request.max_long_edge,request.frame_limit)
+    } else {budget::plan_with_fps(&source,request.limit_bytes,request.codec,request.max_long_edge,
+        request.policy.allow_bpp_downscale,request.frame_limit)}.map_err(Error::Budget)?;
     observe(Event::Plan(&plan));
     if plan.source.hdr == Hdr::DolbyVision || timeline::dynamic_hdr(&plan.source.raw.to_string()) {
         return Err(Error::UnsupportedDynamicHdr);
@@ -636,7 +647,9 @@ fn encode_inner(
         .unwrap_or_else(|| Path::new("."));
     let directory = fs::canonicalize(directory).map_err(|e| io_error(e, cancel))?;
     let destination = directory.join(name);
-    check_destination(&destination)?;
+    let in_place=archive&&same_name&&crate::archive::same_path(&source_path,&destination);
+    if !in_place{check_destination(&destination)?;}
+    if same_name&&(source_stamp.is_none()||crate::archive::stamp(request.source).ok()!=source_stamp){return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::ArchiveNoReceipt)));}
     unchanged(&source.path, &source_meta, cancel)?;
     let interlaced = matches!(
         plan.source.raw["field_order"].as_str(),
@@ -660,7 +673,12 @@ fn encode_inner(
         detector.list_for_transcode(request.ffmpeg, cancel)
     };
     let hardware = hardware.map_err(|e| io_error(e, cancel))?;
-    let decision = decision::decide(Ok(&plan), &hardware, &[]).map_err(Error::Budget)?;
+    let mut decision = decision::decide(Ok(&plan), &hardware, &[]).map_err(Error::Budget)?;
+    if archive {
+        decision.selection=if decision.candidates.iter().any(|c|c.route==Route::Nvenc&&c.capability!=decision::Capability::Unavailable){
+            Selection::DefaultHardware(Route::Nvenc)
+        }else{Selection::NoRoute};
+    }
     observe(Event::Decision(&decision));
     let route = match decision.selection {
         Selection::DefaultHardware(route) => route,
@@ -684,7 +702,7 @@ fn encode_inner(
     for reencodes in 0..=MAX_REENCODES {
         check_cancel(cancel)?;
         unchanged(&source.path, &source_meta, cancel)?;
-        check_destination(&destination)?;
+        if !in_place{check_destination(&destination)?;}
         observe(Event::Encoding {
             route,
             video_bps: rate,
@@ -715,6 +733,32 @@ fn encode_inner(
         if bytes == 0 {
             return Err(Error::Process(crate::text::en(crate::text::Msg::EmptyOutput).into()));
         }
+        if archive {
+            if bytes>=source_meta.len(){return Err(Error::ArchiveSkipped(crate::text::en(crate::text::Msg::ArchiveNoGain)));}
+            let verified=media::probe(request.ffprobe,&output,cancel).map_err(|e|io_error(e,cancel))?;
+            if !crate::archive::valid_output(&source,&verified,&plan){
+                return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::ArchiveInvalidOutput)));
+            }
+            unchanged(&source.path,&source_meta,cancel)?;
+            let current=crate::archive::stamp(&source_path).ok();
+            if source_stamp.is_some()&&current!=source_stamp{return Err(Error::SourceChanged);}
+            let archive_receipt=source_stamp.filter(|s|crate::archive::stamp(request.source).ok()==Some(*s))
+                .zip(crate::archive::stamp(&output).ok()).map(|(source,output)|crate::archive::Receipt{source,output});
+            if same_name{
+                let receipt=archive_receipt.ok_or(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::ArchiveNoReceipt)))?;
+                File::options().write(true).open(&output).and_then(|f|f.sync_all()).map_err(|e|io_error(e,cancel))?;
+                check_cancel(cancel)?;
+                let outcome=crate::archive::commit_same_name(&source_path,&output,&destination,receipt,in_place).map_err(Error::Io)?;
+                return Ok(Published{path:destination,bytes,route,selection:decision.selection,
+                    video_bps:rate,elapsed:start.elapsed(),
+                    archive_receipt:if outcome.original_deleted||outcome.original_replaced{None}else{Some(receipt)},
+                    archive_original_deleted:outcome.original_deleted,archive_original_replaced:outcome.original_replaced,archive_warning:outcome.warning});
+            }
+            publish(&output,&destination,cancel)?;
+            return Ok(Published{path:destination,bytes,route,selection:decision.selection,
+                video_bps:rate,elapsed:start.elapsed(),archive_receipt,
+                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None});
+        }
         let overage_allowed=accept_oversize(plan.duration_us,request.policy.retry_limit_minutes,reencodes,bytes,plan.limit_bytes);
         if budget::fits(plan.limit_bytes, Some(bytes)) || overage_allowed {
             unchanged(&source.path, &source_meta, cancel)?;
@@ -730,6 +774,8 @@ fn encode_inner(
                 selection: decision.selection,
                 video_bps: rate,
                 elapsed,
+                archive_receipt:None,
+                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None,
             });
         }
         let next = (reencodes < MAX_REENCODES)

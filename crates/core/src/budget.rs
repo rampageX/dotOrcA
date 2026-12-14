@@ -46,6 +46,7 @@ fn drop_rate(source:&Stream,interlaced:bool,limit:FrameLimit)->Option<Rational>{
 
 #[derive(Debug)]
 pub struct Plan<'a> {
+    pub archive: bool,
     pub limit_bytes: u64,
     pub duration_us: u64,
     pub audio_bps: Vec<u64>,
@@ -177,9 +178,32 @@ pub fn plan_with_fps(media: &MediaInfo, limit: u64, codec: Codec, max_long_edge:
         }
     }
     let low_bpp=!adequate_bpp(codec,video_bps,width,height,bpp_rate,bpp_interlaced);
-    Ok(Plan { limit_bytes: limit, duration_us: duration, audio_bps, audio_copy, audio_bytes,
+    Ok(Plan { archive: false, limit_bytes: limit, duration_us: duration, audio_bps, audio_copy, audio_bytes,
         mux_reserve_bytes: mux, video_bytes, video_bps, codec, width, height, low_bpp, adaptive_downscale,
         source_rate: rate, drop_rate, source })
+}
+
+/// AV1 BPP at actual output geometry and cadence.
+pub fn archive_bitrate(w:u64,h:u64,rate:Rational)->Result<u64,Error>{
+    if w<2 || h<2 || rate.numerator==0 || rate.denominator==0 {return Err(Error::UnknownGeometry);}
+    let bits=u128::from(w).checked_mul(u128::from(h)).and_then(|n|n.checked_mul(u128::from(rate.numerator)))
+        .and_then(|n|n.checked_mul(threshold(Codec::Av1))).ok_or(Error::RateOverflow)?;
+    u64::try_from(bits.div_ceil(u128::from(rate.denominator)*100)).map_err(|_|Error::RateOverflow)
+}
+pub fn archive_plan(media:&MediaInfo,max_long_edge:u32,frame_limit:FrameLimit)->Result<Plan<'_>,Error>{
+    let size=media.size_bytes.filter(|&n|n>1).ok_or(Error::InsufficientCapacity)?;
+    let mut plan=plan_with_fps(media,size-1,Codec::Av1,max_long_edge,false,frame_limit)?;
+    let interlaced=matches!(plan.source.raw["field_order"].as_str(),Some("tt"|"bb"|"tb"|"bt"));
+    let rate=post_rate(plan.source_rate,interlaced).ok_or(Error::UnknownGeometry)?;
+    let rate=match plan.drop_rate {
+        Some(target) if u128::from(target.numerator)*u128::from(rate.denominator)<u128::from(rate.numerator)*u128::from(target.denominator)=>target,
+        _=>rate,
+    };
+    plan.video_bps=archive_bitrate(plan.width,plan.height,rate)?;
+    plan.video_bytes=u64::try_from((u128::from(plan.video_bps)*u128::from(plan.duration_us)).div_ceil(8_000_000)).map_err(|_|Error::RateOverflow)?;
+    plan.archive=true;
+    plan.low_bpp=false;
+    Ok(plan)
 }
 
 #[cfg(test)]
@@ -195,6 +219,18 @@ mod tests {
             {"codec_type":"audio","channels":2},{"codec_type":"audio","channels":1}]});
         parse("clip".into(),probe.to_string().as_bytes()).unwrap()
     }
+    #[test]
+    fn archive_bpp_uses_output_geometry_and_rate() {
+        assert_eq!(archive_bitrate(1920,1080,Rational{numerator:30,denominator:1}),Ok(2_488_320));
+        let mut m=media();
+        m.size_bytes=Some(100_000_000);
+        let v=&mut m.streams[0];
+        v.avg_rate=Some(Rational{numerator:60,denominator:1});v.nominal_rate=v.avg_rate;
+        let plan=archive_plan(&m,1280,FrameLimit::Fps30).unwrap();
+        assert_eq!((plan.width,plan.height,plan.video_bps),(720,1280,1_105_920));
+        assert!(plan.archive&&!plan.adaptive_downscale&&!plan.low_bpp);
+    }
+
     #[test]
     fn explicit_frame_limit_preserves_or_decimates_cadence(){
         let mut m=media();
