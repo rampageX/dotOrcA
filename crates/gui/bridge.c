@@ -41,7 +41,8 @@ extern int32_t orca_save_settings(const orca_settings *value);
 extern int32_t orca_get_directory(int32_t kind,char *out,size_t cap);
 typedef struct { char retry[12],budget[12],peak[12],vbv[12]; int32_t bpp; } orca_policy;
 extern int32_t orca_get_policy(orca_policy *out,int32_t defaults);
-extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy);
+extern int32_t orca_get_archive(int32_t *mode,int32_t *same_name);
+extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy,int32_t archive_mode,const char *archive_path,size_t archive_len,int32_t same_name);
 #define DIR_CAP 131072
 #define ORCA_ADVANCED 0x1ff0
 #define ORCA_CLIPBOARD 0x1fe0
@@ -80,7 +81,8 @@ typedef struct {
     bool advanced;
     int advanced_error;
     orca_policy policy;
-    char output_dir[DIR_CAP],tools_dir[DIR_CAP];
+    char output_dir[DIR_CAP],tools_dir[DIR_CAP],archive_dir[DIR_CAP];
+    int32_t archive_mode,archive_same_name;
     WNDPROC old_proc;
     uint32_t last_row_click;
     ULONGLONG last_row_click_time;
@@ -381,6 +383,8 @@ static void open_advanced(window_state *w) {
     orca_get_directory(0,w->output_dir,sizeof(w->output_dir));
     orca_get_directory(1,w->tools_dir,sizeof(w->tools_dir));
     orca_get_policy(&w->policy,0);
+    orca_get_directory(2,w->archive_dir,sizeof(w->archive_dir));
+    orca_get_archive(&w->archive_mode,&w->archive_same_name);
     w->advanced=true;w->advanced_error=0;
     cui_request_redraw(cui_app_ui(w->main_app));
 }
@@ -647,18 +651,34 @@ static void frame(cui_ctx *ui, void *user) {
             bool allow_bpp=window->policy.bpp!=0;
             if(cui_checkbox(ui,orca_label(L_BPP),&allow_bpp))window->policy.bpp=allow_bpp?1:0;
             cui_secondary(ui,orca_label(L_BPP_HELP));
+            cui_separator(ui);
+            cui_text(ui,orca_label(L_ARCHIVE_GROUP),.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
+            const char *archive_dirs[]={orca_label(L_ARCHIVE_GLOBAL),orca_label(L_ARCHIVE_SOURCE),orca_label(L_ARCHIVE_CUSTOM)};
+            cui_select(ui,"archive-directory-mode",archive_dirs,3,&window->archive_mode,.label=orca_label(L_ARCHIVE_DIRECTORY),.width=CUI_FILL);
+            if(window->archive_mode==2){
+                cui_row(ui,.width=CUI_FILL,.gap=8){
+                    cui_input(ui,"archive-directory",window->archive_dir,sizeof(window->archive_dir),.width=CUI_FILL);
+                    cui_push_id_int(ui,2);
+                    if(cui_button(ui,orca_label(L_BROWSE)))browse_directory(window,window->archive_dir,sizeof(window->archive_dir));
+                    cui_pop_id(ui);
+                }
+            }
+            bool same_name=window->archive_same_name!=0;
+            if(cui_checkbox(ui,orca_label(L_ARCHIVE_SAME_NAME),&same_name))window->archive_same_name=same_name?1:0;
+            cui_secondary(ui,orca_label(L_ARCHIVE_SAME_NAME_HELP),.width=CUI_FILL);
             if(window->advanced_error)
                 cui_text(ui,orca_label(window->advanced_error==2?L_POLICY_ERROR:window->advanced_error==3?L_SAVE_ERROR:L_DIR_ERROR),.color=CUI_COLOR_DANGER,.width=CUI_FILL);
             cui_dialog_footer(ui) {
                 if(cui_button(ui,orca_label(L_DEFAULTS))) {
                     orca_get_policy(&window->policy,1);
-                    window->output_dir[0]=0;window->tools_dir[0]=0;
+                    window->output_dir[0]=0;window->tools_dir[0]=0;window->archive_dir[0]=0;
+                    window->archive_mode=1;window->archive_same_name=0;
                     window->advanced_error=0;
                     cui_request_redraw(ui);
                 }
                 if(cui_button(ui,orca_label(L_CANCEL)))window->advanced=false;
                 if(cui_button(ui,orca_label(L_SAVE),.variant=CUI_BUTTON_PRIMARY)) {
-                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy);
+                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy,window->archive_mode,window->archive_dir,strlen(window->archive_dir),window->archive_same_name);
                     if(result==1)window->advanced=false;
                     else window->advanced_error=result==2?2:result==3?3:1;
                 }

@@ -121,6 +121,9 @@ pub struct Published {
     pub video_bps: u64,
     pub elapsed: Duration,
     pub(crate) archive_receipt: Option<crate::archive::Receipt>,
+    pub(crate) archive_original_deleted:bool,
+    pub(crate) archive_original_replaced:bool,
+    pub(crate) archive_warning:Option<String>,
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), Error> {
@@ -573,7 +576,7 @@ pub fn encode(
     cancel: &AtomicBool,
     observe: impl FnMut(Event<'_>),
 ) -> Result<Published, Error> {
-    encode_inner(request, detector, cancel, observe, None, false)
+    encode_inner(request, detector, cancel, observe, None, false,false)
 }
 
 /// Reports measured progress in the current encoding pass.
@@ -584,14 +587,14 @@ pub fn encode_with_progress(
     observe: impl FnMut(Event<'_>),
     progress: Option<&(dyn Fn(u8,f64) + Sync)>,
 ) -> Result<Published, Error> {
-    encode_inner(request, detector, cancel, observe, progress, false)
+    encode_inner(request, detector, cancel, observe, progress, false,false)
 }
 
 pub(crate) fn encode_archive_with_progress(
     request:&EncodeRequest<'_>,detector:&mut Detector,cancel:&AtomicBool,
-    observe:impl FnMut(Event<'_>),progress:Option<&(dyn Fn(u8,f64)+Sync)>,
+    observe:impl FnMut(Event<'_>),progress:Option<&(dyn Fn(u8,f64)+Sync)>,same_name:bool,
 )->Result<Published,Error>{
-    encode_inner(request,detector,cancel,observe,progress,true)
+    encode_inner(request,detector,cancel,observe,progress,true,same_name)
 }
 
 // Only a successful nonempty first pass may bypass the size ceiling.
@@ -606,6 +609,7 @@ fn encode_inner(
     mut observe: impl FnMut(Event<'_>),
     progress: Option<&(dyn Fn(u8,f64) + Sync)>,
     archive: bool,
+    same_name:bool,
 ) -> Result<Published, Error> {
     let start = Instant::now();
     check_cancel(cancel)?;
@@ -643,7 +647,9 @@ fn encode_inner(
         .unwrap_or_else(|| Path::new("."));
     let directory = fs::canonicalize(directory).map_err(|e| io_error(e, cancel))?;
     let destination = directory.join(name);
-    check_destination(&destination)?;
+    let in_place=archive&&same_name&&crate::archive::same_path(&source_path,&destination);
+    if !in_place{check_destination(&destination)?;}
+    if same_name&&(source_stamp.is_none()||crate::archive::stamp(request.source).ok()!=source_stamp){return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::ArchiveNoReceipt)));}
     unchanged(&source.path, &source_meta, cancel)?;
     let interlaced = matches!(
         plan.source.raw["field_order"].as_str(),
@@ -696,7 +702,7 @@ fn encode_inner(
     for reencodes in 0..=MAX_REENCODES {
         check_cancel(cancel)?;
         unchanged(&source.path, &source_meta, cancel)?;
-        check_destination(&destination)?;
+        if !in_place{check_destination(&destination)?;}
         observe(Event::Encoding {
             route,
             video_bps: rate,
@@ -738,9 +744,20 @@ fn encode_inner(
             if source_stamp.is_some()&&current!=source_stamp{return Err(Error::SourceChanged);}
             let archive_receipt=source_stamp.filter(|s|crate::archive::stamp(request.source).ok()==Some(*s))
                 .zip(crate::archive::stamp(&output).ok()).map(|(source,output)|crate::archive::Receipt{source,output});
+            if same_name{
+                let receipt=archive_receipt.ok_or(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::ArchiveNoReceipt)))?;
+                File::options().write(true).open(&output).and_then(|f|f.sync_all()).map_err(|e|io_error(e,cancel))?;
+                check_cancel(cancel)?;
+                let outcome=crate::archive::commit_same_name(&source_path,&output,&destination,receipt,in_place).map_err(Error::Io)?;
+                return Ok(Published{path:destination,bytes,route,selection:decision.selection,
+                    video_bps:rate,elapsed:start.elapsed(),
+                    archive_receipt:if outcome.original_deleted||outcome.original_replaced{None}else{Some(receipt)},
+                    archive_original_deleted:outcome.original_deleted,archive_original_replaced:outcome.original_replaced,archive_warning:outcome.warning});
+            }
             publish(&output,&destination,cancel)?;
             return Ok(Published{path:destination,bytes,route,selection:decision.selection,
-                video_bps:rate,elapsed:start.elapsed(),archive_receipt});
+                video_bps:rate,elapsed:start.elapsed(),archive_receipt,
+                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None});
         }
         let overage_allowed=accept_oversize(plan.duration_us,request.policy.retry_limit_minutes,reencodes,bytes,plan.limit_bytes);
         if budget::fits(plan.limit_bytes, Some(bytes)) || overage_allowed {
@@ -758,6 +775,7 @@ fn encode_inner(
                 video_bps: rate,
                 elapsed,
                 archive_receipt:None,
+                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None,
             });
         }
         let next = (reencodes < MAX_REENCODES)

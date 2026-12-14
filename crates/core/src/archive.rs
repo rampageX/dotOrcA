@@ -53,11 +53,20 @@ pub(crate) fn valid_output(input:&MediaInfo,output:&MediaInfo,plan:&Plan<'_>)->b
 pub(crate) struct Stamp{volume:u32,index:u64,length:u64,created:u64,modified:u64}
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct Receipt{pub source:Stamp,pub output:Stamp}
+#[derive(Debug,Default)]
+pub(crate) struct CommitOutcome{pub original_deleted:bool,pub original_replaced:bool,pub warning:Option<String>}
+
+/// Only allow an existing target if it is the very same source path, not
+/// another hard link or another file sharing a basename.
+pub(crate) fn same_path(source:&Path,destination:&Path)->bool{
+    std::fs::canonicalize(source).ok().zip(std::fs::canonicalize(destination).ok())
+        .is_some_and(|(a,b)|a==b)
+}
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod native{
     use super::*;
-    use std::{fs::{File,OpenOptions},os::windows::{fs::OpenOptionsExt,io::AsRawHandle},ffi::c_void};
+    use std::{fs::{File,OpenOptions},os::windows::{fs::OpenOptionsExt,io::AsRawHandle,ffi::OsStrExt},ffi::c_void};
     #[repr(C)]
     #[derive(Default)]
     struct Info{
@@ -84,18 +93,110 @@ mod native{
             created:join(v.creation_high,v.creation_low),modified:join(v.write_high,v.write_low)})
     }
     pub(super) fn stamp(path:&Path)->io::Result<Stamp>{info(&open(path,0x80,7)?)}
+    // FILE_RENAME_INFO uses an anonymous BOOL/DWORD union, a HANDLE, a
+    // byte count, then an inline UTF-16 filename. The allocated u64 buffer
+    // provides the required alignment on Windows x64 and x86.
+    #[repr(C)]
+    struct RenameInfo{flags:u32,root:*mut c_void,length:u32,name:[u16;1]}
+    fn rename(file:&File,destination:&Path)->io::Result<()>{
+        let name:Vec<u16>=destination.as_os_str().encode_wide().collect();
+        if !destination.is_absolute()||name.is_empty()||name.contains(&0){
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,"Invalid rename destination"));
+        }
+        let offset=std::mem::offset_of!(RenameInfo,name);
+        let length=u32::try_from(name.len().checked_mul(2).ok_or_else(||io::Error::other("Path too long"))?)
+            .map_err(|_|io::Error::other("Path too long"))?;
+        let size=(offset+length as usize).max(std::mem::size_of::<RenameInfo>());
+        let mut buffer=vec![0u64;size.div_ceil(8)];
+        // SAFETY: aligned allocation sized for the header and UTF-16 payload.
+        // Zero flags prohibit replacement; root is NULL, name is absolute.
+        unsafe{
+            let p=buffer.as_mut_ptr().cast::<RenameInfo>();
+            std::ptr::addr_of_mut!((*p).length).write(length);
+            std::ptr::copy_nonoverlapping(name.as_ptr(),buffer.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),name.len());
+            if SetFileInformationByHandle(file.as_raw_handle(),3,buffer.as_ptr().cast(),size as u32)==0{
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+    fn dispose(file:&File)->io::Result<()>{
+        let delete:i32=1;
+        // SAFETY: file is an open handle with DELETE access; BOOL is live.
+        if unsafe{SetFileInformationByHandle(file.as_raw_handle(),4,(&delete as *const i32).cast(),4)}==0{
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    fn check_receipt(src:&File,out:&File,receipt:Receipt)->io::Result<()>{
+        let a=info(src)?;let b=info(out)?;
+        if a!=receipt.source||b!=receipt.output||b.length==0||b.length>=a.length||
+            (a.volume,a.index)==(b.volume,b.index){
+            return Err(io::Error::other("Source/output changed or not a smaller distinct file"));
+        }
+        Ok(())
+    }
+    fn recovery_dir(source:&Path)->io::Result<std::path::PathBuf>{
+        use std::sync::atomic::{AtomicU64,Ordering};
+        static NEXT:AtomicU64=AtomicU64::new(0);
+        let parent=source.parent().ok_or_else(||io::Error::other("No source directory"))?;
+        for _ in 0..256{
+            let dir=parent.join(format!(".dotorca-recovery-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+            match std::fs::create_dir(&dir){
+                Ok(())=>return Ok(dir),
+                Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>continue,
+                Err(e)=>return Err(e),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists,"Recovery names exhausted"))
+    }
+
+    /// Commit only after output validation and flush. The source and output
+    /// handles deny external writes/deletes. Never overwrite any third file.
+    /// Same-path replacement keeps the original in a separate recovery
+    /// directory until the new name is published; Stage::drop cannot touch it.
+    pub(super) fn commit(source:&Path,staged:&Path,destination:&Path,receipt:Receipt,in_place:bool)->io::Result<CommitOutcome>{
+        let src=open(source,0x10080,1)?;
+        let out=open(staged,0x10080,1)?;
+        check_receipt(&src,&out,receipt)?;
+        if in_place{
+            if !same_path(source,destination){return Err(io::Error::other("Original target changed"));}
+            let dir=recovery_dir(source)?;
+            let backup=dir.join(source.file_name().ok_or_else(||io::Error::other("No source name"))?);
+            if let Err(e)=rename(&src,&backup){
+                let _=std::fs::remove_dir(&dir);return Err(e);
+            }
+            if let Err(e)=rename(&out,destination){
+                match rename(&src,source){
+                    Ok(())=>{let _=std::fs::remove_dir(&dir);return Err(e);}
+                    Err(rollback)=>return Err(io::Error::other(crate::message!(ArchiveRecovery,backup.display(),format!("{e}; {rollback}")))),
+                }
+            }
+            let result=dispose(&src);
+            drop(src);drop(out);
+            return match result{
+                Ok(())=>{let _=std::fs::remove_dir(&dir);Ok(CommitOutcome{original_deleted:true,original_replaced:true,warning:None})}
+                Err(e)=>Ok(CommitOutcome{original_deleted:false,original_replaced:true,
+                    warning:Some(crate::message!(ArchiveRecovery,backup.display(),e))}),
+            };
+        }
+        // Staging is in destination's directory. A no-replace handle rename
+        // publishes the output, even if the source is on a different volume.
+        rename(&out,destination)?;
+        let result=dispose(&src);
+        drop(src);drop(out);
+        match result{
+            Ok(())=>Ok(CommitOutcome{original_deleted:true,original_replaced:false,warning:None}),
+            Err(e)=>Ok(CommitOutcome{original_deleted:false,original_replaced:false,warning:Some(crate::message!(ArchiveDeleteFailed,e))}),
+        }
+    }
+
     pub(super) fn remove(source:&Path,output:&Path,receipt:Receipt)->io::Result<()>{
         // Hold both files against write, rename or deletion.
         let out=open(output,0x80,1)?;
         let src=open(source,0x10080,1)?;
-        let a=info(&src)?;let b=info(&out)?;
-        if a!=receipt.source||b!=receipt.output||b.length==0||b.length>=a.length||
-            (a.volume,a.index)==(b.volume,b.index){return Err(io::Error::other("Source/output changed or not a smaller distinct file"));}
-        // Delete the exact open file. FILE_DISPOSITION_INFO is one BOOL.
-        let delete:i32=1;
-        if unsafe{SetFileInformationByHandle(src.as_raw_handle(),4,(&delete as *const i32).cast(),4)}==0{
-            return Err(io::Error::last_os_error());
-        }
+        check_receipt(&src,&out,receipt)?;
+        dispose(&src)?;
         drop(src);drop(out);Ok(())
     }
 }
@@ -106,6 +207,10 @@ pub(crate) fn stamp(path:&Path)->io::Result<Stamp>{
 pub(crate) fn remove_checked(source:&Path,output:&Path,receipt:Receipt)->io::Result<()>{
     #[cfg(windows)]{native::remove(source,output,receipt)}
     #[cfg(not(windows))]{let _=(source,output,receipt);Err(io::Error::new(io::ErrorKind::Unsupported,"Windows handle deletion required"))}
+}
+pub(crate) fn commit_same_name(source:&Path,staged:&Path,destination:&Path,receipt:Receipt,in_place:bool)->io::Result<CommitOutcome>{
+    #[cfg(windows)]{native::commit(source,staged,destination,receipt,in_place)}
+    #[cfg(not(windows))]{let _=(source,staged,destination,receipt,in_place);Err(io::Error::new(io::ErrorKind::Unsupported,"Windows handle replacement required"))}
 }
 #[cfg(test)]
 mod tests{
@@ -137,6 +242,35 @@ mod tests{
         assert!(valid_output(&input,&out,&plan));
         out.duration_us=Some(30_000_000);assert!(!valid_output(&input,&out,&plan));
         out.duration_us=Some(60_000_000);out.streams.pop();assert!(!valid_output(&input,&out,&plan));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn same_name_commit_keeps_original_until_publication_and_refuses_collisions(){
+        let dir=std::env::temp_dir().join(format!("orca-archive-replace-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir=std::fs::canonicalize(&dir).unwrap();
+        let src=dir.join("原文件 & !.MP4");let stage=dir.join("encoded.tmp");
+        let dest=dir.join("other.mp4");
+        std::fs::write(&src,[1u8;128]).unwrap();
+        std::fs::write(&stage,[2u8;64]).unwrap();
+        std::fs::write(&dest,[3u8;16]).unwrap();
+        let r=Receipt{source:stamp(&src).unwrap(),output:stamp(&stage).unwrap()};
+        assert!(commit_same_name(&src,&stage,&dest,r,false).is_err());
+        assert_eq!(std::fs::read(&src).unwrap(),vec![1;128]);
+        assert_eq!(std::fs::read(&dest).unwrap(),vec![3;16]);
+        let outcome=commit_same_name(&src,&stage,&src,r,true).unwrap();
+        assert!(outcome.original_deleted&&outcome.original_replaced&&outcome.warning.is_none());
+        assert_eq!(std::fs::read(&src).unwrap(),vec![2;64]);
+        assert!(!stage.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(),2);
+        std::fs::write(&stage,[4u8;32]).unwrap();
+        let r=Receipt{source:stamp(&src).unwrap(),output:stamp(&stage).unwrap()};
+        let new=dir.join("new.mp4");
+        let outcome=commit_same_name(&src,&stage,&new,r,false).unwrap();
+        assert!(outcome.original_deleted&&!outcome.original_replaced&&outcome.warning.is_none());
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(new).unwrap(),vec![4;32]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(windows)]
     #[test]

@@ -28,6 +28,9 @@ pub enum Target {
     Archive,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArchiveDirectory { Global, #[default] Source, Custom }
+
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     target: Target,
@@ -35,6 +38,8 @@ pub struct Settings {
     max_long_edge: u32,
     frame_limit: crate::budget::FrameLimit,
     policy: pipeline::CompressionPolicy,
+    archive_directory:ArchiveDirectory,
+    archive_same_name:bool,
 }
 
 impl Settings {
@@ -59,9 +64,11 @@ impl Settings {
         if max_long_edge < 2 {
             return Err(text::en(Msg::InvalidResolution));
         }
-        Ok(Self { target, codec, max_long_edge, frame_limit:crate::budget::FrameLimit::Original, policy:pipeline::CompressionPolicy::default() })
+        Ok(Self { target, codec, max_long_edge, frame_limit:crate::budget::FrameLimit::Original, policy:pipeline::CompressionPolicy::default(),archive_directory:ArchiveDirectory::Source,archive_same_name:false })
     }
 
+    pub fn with_archive_options(mut self,directory:ArchiveDirectory,same_name:bool)->Self{self.archive_directory=directory;self.archive_same_name=same_name;self}
+    pub fn archive_same_name(self)->bool{self.target==Target::Archive&&self.archive_same_name}
     pub fn with_frame_limit(mut self,limit:crate::budget::FrameLimit)->Self{self.frame_limit=limit;self}
     pub fn frame_limit(self)->crate::budget::FrameLimit{self.frame_limit}
 
@@ -829,7 +836,25 @@ fn observe(job: &mut Job, event: Event<'_>) {
 }
 
 // Naming uses the settings frozen at Start, not the actual encoded size.
+fn output_directory(root:&Path,source:&Path,settings:Settings,paths:&Paths)->Result<PathBuf,pipeline::Error>{
+    if settings.target()==Target::Archive {
+        match settings.archive_directory{
+            ArchiveDirectory::Source=>return source.parent().map(Path::to_path_buf).ok_or(pipeline::Error::InvalidDestination),
+            ArchiveDirectory::Custom=>return paths.output.clone().ok_or(pipeline::Error::InvalidDestination),
+            ArchiveDirectory::Global=>{}
+        }
+    }
+    Ok(paths.output.clone().unwrap_or_else(||root.join("output")))
+}
 fn output_path(dir: &Path, source: &Path, settings: Settings) -> PathBuf {
+    if settings.archive_same_name(){
+        if source.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case("mp4")){
+            return dir.join(source.file_name().expect("checked on admission"));
+        }
+        let mut name=source.file_stem().expect("checked on admission").to_os_string();
+        name.push(".MP4");
+        return dir.join(name);
+    }
     let mut name = source.file_stem().expect("checked on admission").to_os_string();
     let target = match settings.target() {
         Target::Bytes(bytes) => format!("{}M", bytes / 1_048_576),
@@ -879,7 +904,7 @@ fn encode(
         if limit == 0 {
             return Err(pipeline::Error::UnsupportedMedia(text::en(Msg::ZeroLimit)));
         }
-        let dir = job.paths.output.clone().unwrap_or_else(||root.join("output"));
+        let dir = output_directory(root,&job.source,settings,&job.paths)?;
         fs::create_dir_all(&dir).map_err(|e| {
             pipeline::Error::Io(io::Error::new(
                 e.kind(),
@@ -891,6 +916,7 @@ fn encode(
         // Skip existing targets before launching any media or encoder process.
         // The pipeline also protects against a destination created concurrently.
         match fs::symlink_metadata(&destination) {
+            Ok(_) if settings.archive_same_name()&&crate::archive::same_path(&job.source,&destination)=>{},
             Ok(_) => return Err(pipeline::Error::DestinationExists),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(pipeline::Error::Io(e)),
@@ -916,7 +942,7 @@ fn encode(
         let report = |percent,speed| { update.modify(|job| {
             if job.phase == Phase::Encoding { job.progress_percent = Some(percent);job.speed=Some(speed); }
         }); };
-        let publication=if archive {pipeline::encode_archive_with_progress(&request,detector,cancel,observer,Some(&report))}
+        let publication=if archive {pipeline::encode_archive_with_progress(&request,detector,cancel,observer,Some(&report),settings.archive_same_name())}
             else {pipeline::encode_with_progress(&request,detector,cancel,observer,Some(&report))}?;
         // One metadata-only read of the saved container, never a frame scan.
         // This is presentation only and cannot turn a saved output into failure.
@@ -944,7 +970,11 @@ fn encode(
             Ok(Some(out)) => {
                 job.phase = Phase::Published;
                 job.archive_receipt=out.archive_receipt;
-                if job.settings.is_some_and(|s|s.target()==Target::Archive)&&job.archive_receipt.is_none(){note(job,text::en(Msg::ArchiveNoReceipt).into());}
+                job.source_deleted=out.archive_original_deleted||out.archive_original_replaced;
+                job.archive_delete_error=out.archive_warning;
+                if job.source_deleted{note(job,text::en(Msg::ArchiveSameNameDone).into());}
+                if let Some(warning)=job.archive_delete_error.clone(){note(job,warning);}
+                if job.settings.is_some_and(|s|s.target()==Target::Archive)&&job.archive_receipt.is_none()&&!job.source_deleted&&job.archive_delete_error.is_none(){note(job,text::en(Msg::ArchiveNoReceipt).into());}
                 job.output = Some(out.path);
                 job.bytes = Some(out.bytes);
                 job.elapsed = Some(out.elapsed);
@@ -1256,6 +1286,28 @@ mod tests {
             queue.clear_finished();
         }
         queue.shutdown();
+    }
+
+    #[test]
+    fn archive_output_directory_and_same_name(){
+        let root=std::env::temp_dir();
+        let source=root.join("library").join("a.b.mp4");
+        let global=root.join("global");
+        let paths=Paths{output:Some(global.clone()),tools:None};
+        let settings=Settings::archive(1920).unwrap();
+        assert_eq!(output_directory(&root,&source,settings,&paths).unwrap(),source.parent().unwrap());
+        let inherited=settings.with_archive_options(ArchiveDirectory::Global,false);
+        assert_eq!(output_directory(&root,&source,inherited,&paths).unwrap(),global);
+        assert_eq!(output_directory(&root,&source,inherited,&Paths::default()).unwrap(),root.join("output"));
+        let custom=settings.with_archive_options(ArchiveDirectory::Custom,true);
+        assert_eq!(output_directory(&root,&source,custom,&paths).unwrap(),global);
+        assert!(output_directory(&root,&source,custom,&Paths::default()).is_err());
+        assert_eq!(output_path(&global,&source,custom),global.join("a.b.mp4"));
+        assert_eq!(output_path(&global,&source.with_extension("mkv"),custom),global.join("a.b.MP4"));
+        assert!(output_path(&global,&source,settings).ends_with("a.b_ARCHIVE_AV1_1920.MP4"));
+        let ordinary=Settings::new(100,Codec::Av1,1920).unwrap().with_archive_options(ArchiveDirectory::Source,true);
+        assert_eq!(output_directory(&root,&source,ordinary,&paths).unwrap(),global);
+        assert!(output_path(&global,&source,ordinary).ends_with("a.b_100M_AV1_1920.MP4"));
     }
 
     #[test]

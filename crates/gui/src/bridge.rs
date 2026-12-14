@@ -5,7 +5,7 @@ use orca_core::{
     pipeline::CompressionPolicy,
     localized, message,
     text::{self, Language, Msg},
-    queue::{Job, Paths, Phase, Queue, Settings, Target},
+    queue::{ArchiveDirectory, Job, Paths, Phase, Queue, Settings, Target},
 };
 use std::{cell::RefCell, ffi::c_char, fs, io, path::{Path, PathBuf}, ptr, sync::Arc};
 
@@ -17,6 +17,30 @@ struct Gui {
     language: Language,
     paths: Paths,
     policy: CompressionPolicy,
+    archive:ArchiveOptions,
+}
+
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+struct ArchiveOptions {
+    directory:ArchiveDirectory,
+    custom:Option<PathBuf>,
+    same_name:bool,
+}
+impl ArchiveOptions {
+    fn parse(mode:i32,path:&str,same_name:i32)->Option<Self>{
+        let directory=match mode{0=>ArchiveDirectory::Global,1=>ArchiveDirectory::Source,2=>ArchiveDirectory::Custom,_=>return None};
+        if !(0..=1).contains(&same_name){return None;}
+        let custom=parse_paths(path,"").ok()?.output;
+        if directory==ArchiveDirectory::Custom&&custom.is_none(){return None;}
+        Some(Self{directory,custom,same_name:same_name==1})
+    }
+    fn mode(&self)->i32{match self.directory{ArchiveDirectory::Global=>0,ArchiveDirectory::Source=>1,ArchiveDirectory::Custom=>2}}
+    fn apply(&self,settings:Settings,mut paths:Paths)->(Settings,Paths){
+        if settings.target()==Target::Archive{
+            if self.directory==ArchiveDirectory::Custom{paths.output=self.custom.clone();}
+            (settings.with_archive_options(self.directory,self.same_name),paths)
+        }else{(settings,paths)}
+    }
 }
 
 impl Gui {
@@ -86,6 +110,10 @@ pub extern "C" fn orca_ui_init(system_zh: i32) -> i32 {
         match config_dir().and_then(|root|config::policy(&root)) {
             Ok(policy)=>app.policy=policy,
             Err(e)=>app.notice=message!(ConfigRead,e),
+        }
+        match config_dir().and_then(|root|config::archive(&root)){
+            Ok(options)=>app.archive=options,
+            Err(e)=>{app.archive=ArchiveOptions::default();app.notice=message!(ConfigRead,e);}
         }
         i32::from(app.language == Language::Zh)
     })
@@ -200,7 +228,7 @@ fn parse_paths(output:&str,tools:&str) -> Result<Paths,()> {
 #[no_mangle]
 pub unsafe extern "C" fn orca_get_directory(kind:i32,out:*mut c_char,cap:usize) -> i32 {
     boundary(|app| {
-        let path=if kind==0 {&app.paths.output} else {&app.paths.tools};
+        let path=match kind{0=>&app.paths.output,1=>&app.paths.tools,2=>&app.archive.custom,_=>return 0};
         let s=path.as_deref().map(|p|p.to_string_lossy()).unwrap_or_default();
         i32::from(unsafe{write_text(out,cap,&s)})
     })
@@ -240,7 +268,13 @@ pub unsafe extern "C" fn orca_get_policy(out:*mut UiPolicy,defaults:i32)->i32 {
     })
 }
 #[no_mangle]
-pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*const c_char,tn:usize,value:*const UiPolicy) -> i32 {
+pub unsafe extern "C" fn orca_get_archive(mode:*mut i32,same_name:*mut i32)->i32{
+    if mode.is_null()||same_name.is_null()||!mode.is_aligned()||!same_name.is_aligned(){return -1;}
+    boundary(|app|{unsafe{mode.write(app.archive.mode());same_name.write(i32::from(app.archive.same_name));}1})
+}
+#[no_mangle]
+pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*const c_char,tn:usize,value:*const UiPolicy,
+    archive_mode:i32,archive_path:*const c_char,archive_len:usize,same_name:i32) -> i32 {
     if value.is_null() || !value.is_aligned(){return -1;}
     boundary(|app| {
         let out=if on==0 {""} else {match unsafe{utf8(output,on,131072)}{Ok(v)=>v,Err(_)=>return 0}};
@@ -248,8 +282,10 @@ pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*
         let Ok(paths)=parse_paths(out,tool) else{return 0;};
         if paths.tools.is_some() && paths.resolve_tools(Path::new("")).is_none(){return 0;}
         let Some(policy)=(unsafe{value.read()}).parse() else{return 2;};
-        match config_dir().and_then(|root|config::save_advanced(&root,&format!("{out}\n{tool}\n"),policy)){
-            Ok(())=>{app.paths=paths;app.policy=policy;app.notice.clear();1},
+        let custom=if archive_len==0{""}else{match unsafe{utf8(archive_path,archive_len,131072)}{Ok(v)=>v,Err(_)=>return 0}};
+        let Some(archive)=ArchiveOptions::parse(archive_mode,custom,same_name)else{return 0;};
+        match config_dir().and_then(|root|config::save_advanced_with_archive(&root,&format!("{out}\n{tool}\n"),policy,&archive)){
+            Ok(())=>{app.paths=paths;app.policy=policy;app.archive=archive;app.notice.clear();1},
             Err(e)=>{app.notice=message!(ConfigError,e);3}
         }
     })
@@ -378,6 +414,7 @@ pub unsafe extern "C" fn orca_start(
             let paths = app.paths.clone();
             let frame_limit=orca_core::budget::FrameLimit::from_index(fps).ok_or(text::en(Msg::InvalidFrameLimit))?;
             let settings=settings.with_frame_limit(frame_limit).with_policy(app.policy);
+            let (settings,paths)=app.archive.apply(settings,paths);
             app.queue()?.start_with_paths(settings,paths)?;
             Ok::<_, String>(())
         })();
@@ -572,9 +609,9 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         } else if job.phase == Phase::Waiting {
             status.push_str(&format!("  |  {}",text::literal(lang,Msg::SettingsStart)));
         }
-        if job.source_deleted{status.push_str(&format!("  |  {}",text::literal(lang,Msg::ArchiveDeleted)));}
-        else if let Some(error)=&job.archive_delete_error{status.push_str(&format!("  |  {}",text::localize(lang,error)));}
-        else if job.phase==Phase::Published&&job.settings.is_some_and(|s|s.target()==Target::Archive)&&!job.archive_delete_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ArchiveNoReceipt)));}
+        if job.source_deleted{status.push_str(&format!("  |  {}",text::literal(lang,if job.settings.is_some_and(|s|s.archive_same_name()){Msg::ArchiveSameNameDone}else{Msg::ArchiveDeleted})));}
+        if let Some(error)=&job.archive_delete_error{status.push_str(&format!("  |  {}",text::localize(lang,error)));}
+        else if !job.source_deleted&&job.phase==Phase::Published&&job.settings.is_some_and(|s|s.target()==Target::Archive)&&!job.archive_delete_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ArchiveNoReceipt)));}
         if job.retries > 0 { status.push_str(&format!("  |  {}",localized!(lang,RetryStatus,job.retries))); }
         if let Some(encoder) = job.encoder { status.push_str(&format!("  |  {encoder}")); }
         if job.phase==Phase::Encoding {if let Some(speed)=job.speed {status.push_str(&format!("  |  {}",localized!(lang,SpeedStatus,format!("{speed:.2}"))));}}
@@ -711,6 +748,20 @@ mod tests {
         assert_eq!(parse_paths(abs.to_str().unwrap(),"").unwrap().output,Some(abs));
     }
 
+    #[test]
+    fn archive_options_only_override_archive_jobs(){
+        let dir=std::env::temp_dir();
+        let global=dir.join("global");
+        let custom=dir.join("custom");
+        let options=ArchiveOptions::parse(2,custom.to_str().unwrap(),1).unwrap();
+        assert!(ArchiveOptions::parse(2,"",1).is_none());
+        assert!(ArchiveOptions::parse(1,"",2).is_none());
+        let paths=Paths{output:Some(global.clone()),tools:None};
+        let (a,p)=options.apply(Settings::archive(1920).unwrap(),paths.clone());
+        assert!(a.archive_same_name());assert_eq!(p.output,Some(custom));
+        let (a,p)=options.apply(Settings::new(100,Codec::Hevc,1920).unwrap(),paths);
+        assert!(!a.archive_same_name());assert_eq!(p.output,Some(global));
+    }
     #[test]
     fn archive_mode_is_valid_and_ignores_manual_target() {
         assert!(settings_valid("100","50",2,2,3));
