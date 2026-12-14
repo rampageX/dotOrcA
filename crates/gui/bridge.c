@@ -49,6 +49,7 @@ extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,
 #define DIR_CAP 131072
 #define ORCA_ADVANCED 0x1ff0
 #define ORCA_CLIPBOARD 0x1fe0
+#define ORCA_TASKBAR_TIMER 0x4f52
 #define DETAIL_CAP 131072
 typedef struct {
     cui_app *app;
@@ -97,6 +98,10 @@ typedef struct {
     bool taskbar_dirty;
     int32_t taskbar_last;
     ULONGLONG taskbar_retry_at;
+    ULONGLONG taskbar_refresh_at;
+    bool taskbar_timer;
+    bool taskbar_refreshing;
+    HRESULT taskbar_error;
     uint32_t last_row_click;
     ULONGLONG last_row_click_time;
     POINT last_row_click_pos;
@@ -490,7 +495,14 @@ static const IID orca_iid_taskbar3={0xea1afb91,0x9e28,0x4b86,{0x90,0xe9,0x9e,0x9
 static void taskbar_release(window_state *w){
     if(w->taskbar){ITaskbarList3_Release(w->taskbar);w->taskbar=NULL;}
 }
+static void taskbar_disarm(window_state *w){
+    if(w->taskbar_timer){KillTimer((HWND)cui_app_native_window(w->main_app),ORCA_TASKBAR_TIMER);w->taskbar_timer=false;}
+}
+static void taskbar_arm(window_state *w){
+    if(!w->taskbar_timer)w->taskbar_timer=SetTimer((HWND)cui_app_native_window(w->main_app),ORCA_TASKBAR_TIMER,200,NULL)!=0;
+}
 static void taskbar_close(window_state *w){
+    taskbar_disarm(w);
     if(w->taskbar){
         HWND hwnd=(HWND)cui_app_native_window(w->main_app);
         ITaskbarList3_SetProgressState(w->taskbar,hwnd,TBPF_NOPROGRESS);
@@ -503,8 +515,10 @@ static void taskbar_update(window_state *w,int32_t value){
     // Idle never initializes COM. Ignore optional shell failures, throttling
     // reconnection; TaskbarButtonCreated also refreshes after Explorer restart.
     if(value<0&&!w->taskbar&&w->taskbar_last<0)return;
-    if(!w->taskbar_dirty&&value==w->taskbar_last)return;
     ULONGLONG now=GetTickCount64();
+    // Reassert periodically even when progress is unchanged: Explorer can
+    // recreate the button without any change to the encoding percentage.
+    if(!w->taskbar_dirty&&value==w->taskbar_last&&(value<0||now<w->taskbar_refresh_at))return;
     if(now<w->taskbar_retry_at)return;
     HRESULT hr=S_OK;
     if(!w->taskbar_com_ready){
@@ -520,21 +534,40 @@ static void taskbar_update(window_state *w,int32_t value){
         HWND hwnd=(HWND)cui_app_native_window(w->main_app);
         if(value<0)hr=ITaskbarList3_SetProgressState(w->taskbar,hwnd,TBPF_NOPROGRESS);
         else{
-            if(w->taskbar_last<0||w->taskbar_dirty)hr=ITaskbarList3_SetProgressState(w->taskbar,hwnd,TBPF_NORMAL);
-            if(SUCCEEDED(hr))hr=ITaskbarList3_SetProgressValue(w->taskbar,hwnd,(ULONGLONG)value,10000);
+            // SetProgressValue starts the ordinary green determinate state;
+            // do not gate it on a separate SetProgressState call.
+            hr=ITaskbarList3_SetProgressValue(w->taskbar,hwnd,(ULONGLONG)value,10000);
         }
     }
     if(FAILED(hr)){
+        w->taskbar_error=hr;
         taskbar_release(w);w->taskbar_dirty=true;w->taskbar_retry_at=now+1000;
     }else{
+        w->taskbar_error=S_OK;
         w->taskbar_last=value;w->taskbar_dirty=false;w->taskbar_retry_at=0;
+        w->taskbar_refresh_at=now+1000;
     }
+}
+static void taskbar_tick(window_state *w){
+    // COM may dispatch nested messages: do not recursively enter the bridge.
+    if(w->taskbar_refreshing)return;
+    w->taskbar_refreshing=true;
+    int32_t value=orca_taskbar_progress();
+    taskbar_update(w,value);
+    if(value>=0)taskbar_arm(w);
+    else if(w->taskbar_last<0)taskbar_disarm(w);
+    w->taskbar_refreshing=false;
 }
 
 static LRESULT CALLBACK main_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     window_state *w=(window_state*)GetPropW(hwnd,L"dotOrcA.window");
+    if(w&&msg==WM_TIMER&&wp==ORCA_TASKBAR_TIMER){
+        taskbar_tick(w);return 0;
+    }
     if(w&&w->taskbar_created_msg&&msg==w->taskbar_created_msg){
         w->taskbar_dirty=true;w->taskbar_retry_at=0;
+        // Retry on the next timer tick after the new taskbar button is ready.
+        taskbar_arm(w);
         cui_request_redraw(cui_app_ui(w->main_app));
     }
     if(w && msg==WM_COPYDATA) {
@@ -708,7 +741,13 @@ static void frame(cui_ctx *ui, void *user) {
     uint32_t count = 0;
     char status[768] = {0};
     int busy = orca_frame(status, sizeof(status), &count);
-    if(window->old_proc&&busy>=0)taskbar_update(window,orca_taskbar_progress());
+    // The timer is authoritative, including minimized windows. The main
+    // frame supplies a fallback when SetTimer is unavailable.
+    if(window->old_proc&&busy>=0&&!window->taskbar_timer)taskbar_tick(window);
+    if(FAILED(window->taskbar_error)){
+        size_t used=strlen(status);
+        if(used<sizeof(status))snprintf(status+used,sizeof(status)-used," | Taskbar HRESULT 0x%08lX",(unsigned long)window->taskbar_error);
+    }
     int delete_count=orca_archive_delete_count();
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 20, .gap = 12,
                .bg = CUI_COLOR_BACKGROUND) {
@@ -766,8 +805,13 @@ static void frame(cui_ctx *ui, void *user) {
         cui_row(ui, .width = CUI_FILL, .gap = 8) {
             if (cui_button(ui, orca_label(L_START), .variant = CUI_BUTTON_PRIMARY, .disabled = !count||delete_count<0)) {
                 const char *value = window->target_mode == 0 ? window->mib : window->percent;
-                window->callback_error = orca_start(value, strlen(value), window->target_mode,
-                    window->codec, edges[window->resolution], window->fps) < 0;
+                int32_t started=orca_start(value, strlen(value), window->target_mode,
+                    window->codec, edges[window->resolution], window->fps);
+                window->callback_error = started < 0;
+                if(started==1&&window->old_proc){
+                    // Do not wait for a UI frame after the first file skips.
+                    taskbar_tick(window);
+                }
                 cui_request_redraw(ui);
             }
             if (cui_button(ui, orca_label(L_CANCEL_ALL), .disabled = !count)) action(ui, window, CANCEL, 0);
@@ -817,7 +861,7 @@ static void frame(cui_ctx *ui, void *user) {
         }
     }
     if(window->advanced_app||window->advanced_pending)cui_request_wakeup(ui,0.02f);
-    else if (busy > 0 || window->detail || (window->taskbar_dirty&&window->taskbar_last>=0)) cui_request_wakeup(ui, 0.1f);
+    else if (busy > 0 || window->detail || (!window->taskbar_timer&&window->taskbar_dirty&&window->taskbar_last>=0)) cui_request_wakeup(ui, 0.1f);
 }
 
 static cui_app_desc description(void) {
@@ -1030,6 +1074,13 @@ int orca_cui_self_test(void) {
     if(!open_advanced(&window)||window.archive_mode!=committed_mode||window.archive_same_name!=committed_same)goto done;
     tick_advanced(&window);
     close_advanced(&window);
+    result = 25;
+    // Native timer dispatch while only unstarted tasks exist must disarm
+    // without showing a phantom bar or changing queue state.
+    taskbar_arm(&window);
+    if(!window.taskbar_timer)goto done;
+    SendMessageW(shell_hwnd,WM_TIMER,ORCA_TASKBAR_TIMER,0);
+    if(window.taskbar_timer||window.taskbar_last>=0||orca_taskbar_progress()!=-1)goto done;
     result = 0;
 done:
     if (window.old_proc) {

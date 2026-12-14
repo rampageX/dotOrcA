@@ -522,8 +522,12 @@ fn taskbar_progress(rows:impl IntoIterator<Item=(Phase,bool,Option<u8>)>)->i32 {
 }
 #[no_mangle]
 pub extern "C" fn orca_taskbar_progress()->i32{
-    // Same immutable snapshot as the visible task rows; no extra queue lock.
-    boundary(|app|taskbar_progress(app.snapshot.iter().map(|j|(j.phase,j.settings.is_some(),j.progress_percent))))
+    // Native timer must not depend on the CUI render snapshot or visibility.
+    // Copy the same Arc<Job> views under the existing short queue lock.
+    boundary(|app|{
+        let jobs=app.queue.as_ref().map_or_else(Vec::new,Queue::snapshot);
+        taskbar_progress(jobs.iter().map(|j|(j.phase,j.settings.is_some(),j.progress_percent)))
+    })
 }
 
 fn readable_size(bytes: u64) -> String {
@@ -726,6 +730,13 @@ mod tests {
         assert_eq!(taskbar_progress([]),-1);
         assert_eq!(taskbar_progress([(Waiting,false,None),(Cancelled,false,None)]),-1);
         assert_eq!(taskbar_progress([(Ready,true,None),(Waiting,false,None)]),0);
+        // First item skips immediately; the next must still drive the bar.
+        assert_eq!(taskbar_progress([(Skipped,true,None),(Ready,true,None)]),5000);
+        assert_eq!(taskbar_progress([(Skipped,true,None),(Encoding,true,Some(40))]),7000);
+        assert_eq!(taskbar_progress([(Encoding,true,Some(40)),(Skipped,true,None)]),7000);
+        assert_eq!(taskbar_progress([(Skipped,true,None),(Validating,true,None)]),5000);
+        assert_eq!(taskbar_progress([(Skipped,true,None),(Published,true,None)]),-1);
+        assert_eq!(taskbar_progress([(Skipped,true,None),(Skipped,true,None)]),-1);
         assert_eq!(taskbar_progress([(Encoding,true,Some(50)),(Encoding,true,Some(20)),(Ready,true,None),(Published,true,Some(100))]),4250);
         assert_eq!(taskbar_progress([(Published,true,None),(Failed,true,None),(Skipped,true,None),(Cancelled,true,None)]),-1);
         assert_eq!(taskbar_progress([(Retrying,true,None),(Validating,true,Some(100))]),5000);
