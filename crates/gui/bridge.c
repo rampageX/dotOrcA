@@ -1,6 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
 #include <windows.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <cui/cui.h>
 #include <cui/cui_app.h>
 #include <stdint.h>
@@ -28,6 +30,7 @@ extern int32_t orca_start(const char *size, size_t size_len, int32_t mode, int32
 extern int32_t orca_action(uint32_t action, uint32_t id);
 extern int32_t orca_archive_delete_count(void);
 extern int32_t orca_frame(char *out, size_t capacity, uint32_t *count);
+extern int32_t orca_taskbar_progress(void);
 extern int32_t orca_row(uint32_t index, orca_job_row *out, size_t capacity);
 extern int32_t orca_detail(uint32_t id, uint32_t section, char *out, size_t capacity);
 extern int32_t orca_ui_init(int32_t system_zh);
@@ -87,6 +90,13 @@ typedef struct {
     char output_dir[DIR_CAP],tools_dir[DIR_CAP],archive_dir[DIR_CAP];
     int32_t archive_mode,archive_same_name;
     WNDPROC old_proc;
+    ITaskbarList3 *taskbar;
+    UINT taskbar_created_msg;
+    bool taskbar_com_owned;
+    bool taskbar_com_ready;
+    bool taskbar_dirty;
+    int32_t taskbar_last;
+    ULONGLONG taskbar_retry_at;
     uint32_t last_row_click;
     ULONGLONG last_row_click_time;
     POINT last_row_click_pos;
@@ -473,8 +483,60 @@ static int clipboard_read(HWND hwnd) {
     return result;
 }
 
+/* Native Windows 7+ taskbar integration. No extra runtime or worker.
+   Local GUID constants avoid a new import library dependency. */
+static const CLSID orca_clsid_taskbar={0x56fdf344,0xfd6d,0x11d0,{0x95,0x8a,0x00,0x60,0x97,0xc9,0xa0,0x90}};
+static const IID orca_iid_taskbar3={0xea1afb91,0x9e28,0x4b86,{0x90,0xe9,0x9e,0x9f,0x8a,0x5e,0xea,0x84}};
+static void taskbar_release(window_state *w){
+    if(w->taskbar){ITaskbarList3_Release(w->taskbar);w->taskbar=NULL;}
+}
+static void taskbar_close(window_state *w){
+    if(w->taskbar){
+        HWND hwnd=(HWND)cui_app_native_window(w->main_app);
+        ITaskbarList3_SetProgressState(w->taskbar,hwnd,TBPF_NOPROGRESS);
+    }
+    taskbar_release(w);
+    if(w->taskbar_com_owned)CoUninitialize();
+    w->taskbar_com_owned=false;w->taskbar_com_ready=false;
+}
+static void taskbar_update(window_state *w,int32_t value){
+    // Idle never initializes COM. Ignore optional shell failures, throttling
+    // reconnection; TaskbarButtonCreated also refreshes after Explorer restart.
+    if(value<0&&!w->taskbar&&w->taskbar_last<0)return;
+    if(!w->taskbar_dirty&&value==w->taskbar_last)return;
+    ULONGLONG now=GetTickCount64();
+    if(now<w->taskbar_retry_at)return;
+    HRESULT hr=S_OK;
+    if(!w->taskbar_com_ready){
+        hr=CoInitializeEx(NULL,COINIT_APARTMENTTHREADED);
+        if(SUCCEEDED(hr)){w->taskbar_com_owned=true;w->taskbar_com_ready=true;}
+        else if(hr==RPC_E_CHANGED_MODE){w->taskbar_com_ready=true;hr=S_OK;}
+    }
+    if(SUCCEEDED(hr)&&!w->taskbar){
+        hr=CoCreateInstance(&orca_clsid_taskbar,NULL,CLSCTX_INPROC_SERVER,&orca_iid_taskbar3,(void**)&w->taskbar);
+        if(SUCCEEDED(hr))hr=ITaskbarList3_HrInit(w->taskbar);
+    }
+    if(SUCCEEDED(hr)&&w->taskbar){
+        HWND hwnd=(HWND)cui_app_native_window(w->main_app);
+        if(value<0)hr=ITaskbarList3_SetProgressState(w->taskbar,hwnd,TBPF_NOPROGRESS);
+        else{
+            if(w->taskbar_last<0||w->taskbar_dirty)hr=ITaskbarList3_SetProgressState(w->taskbar,hwnd,TBPF_NORMAL);
+            if(SUCCEEDED(hr))hr=ITaskbarList3_SetProgressValue(w->taskbar,hwnd,(ULONGLONG)value,10000);
+        }
+    }
+    if(FAILED(hr)){
+        taskbar_release(w);w->taskbar_dirty=true;w->taskbar_retry_at=now+1000;
+    }else{
+        w->taskbar_last=value;w->taskbar_dirty=false;w->taskbar_retry_at=0;
+    }
+}
+
 static LRESULT CALLBACK main_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     window_state *w=(window_state*)GetPropW(hwnd,L"dotOrcA.window");
+    if(w&&w->taskbar_created_msg&&msg==w->taskbar_created_msg){
+        w->taskbar_dirty=true;w->taskbar_retry_at=0;
+        cui_request_redraw(cui_app_ui(w->main_app));
+    }
     if(w && msg==WM_COPYDATA) {
         if (!shell_receive((const COPYDATASTRUCT *)lp)) return 0;
         if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
@@ -500,6 +562,8 @@ static LRESULT CALLBACK main_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
 }
 static void install_advanced(window_state *w) {
     HWND hwnd=(HWND)cui_app_native_window(w->main_app);
+    w->taskbar_created_msg=RegisterWindowMessageW(L"TaskbarButtonCreated");
+    w->taskbar_last=-1;w->taskbar_dirty=true;
     SetPropW(hwnd,L"dotOrcA.window",w);
     w->old_proc=(WNDPROC)SetWindowLongPtrW(hwnd,GWLP_WNDPROC,(LONG_PTR)main_proc);
     HMENU menu=GetSystemMenu(hwnd,FALSE);
@@ -644,6 +708,7 @@ static void frame(cui_ctx *ui, void *user) {
     uint32_t count = 0;
     char status[768] = {0};
     int busy = orca_frame(status, sizeof(status), &count);
+    if(window->old_proc&&busy>=0)taskbar_update(window,orca_taskbar_progress());
     int delete_count=orca_archive_delete_count();
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 20, .gap = 12,
                .bg = CUI_COLOR_BACKGROUND) {
@@ -752,7 +817,7 @@ static void frame(cui_ctx *ui, void *user) {
         }
     }
     if(window->advanced_app||window->advanced_pending)cui_request_wakeup(ui,0.02f);
-    else if (busy > 0 || window->detail) cui_request_wakeup(ui, 0.1f);
+    else if (busy > 0 || window->detail || (window->taskbar_dirty&&window->taskbar_last>=0)) cui_request_wakeup(ui, 0.1f);
 }
 
 static cui_app_desc description(void) {
@@ -815,6 +880,7 @@ int orca_cui_run(void) {
     memcpy(v.mib,window.mib,sizeof(v.mib));memcpy(v.percent,window.percent,sizeof(v.percent));
     v.mode=window.target_mode;v.codec=window.codec;v.resolution=window.resolution;v.fps=window.fps;
     orca_save_settings(&v);
+    taskbar_close(&window);
     HWND hwnd=(HWND)cui_app_native_window(window.main_app);
     if(window.old_proc)SetWindowLongPtrW(hwnd,GWLP_WNDPROC,(LONG_PTR)window.old_proc);
     RemovePropW(hwnd,L"dotOrcA.window");
@@ -974,6 +1040,7 @@ done:
     }
     close_advanced(&window);
     close_detail(&window);
+    taskbar_close(&window);
     cui_app_destroy(app);
     return result;
 }
