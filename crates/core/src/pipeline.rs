@@ -234,7 +234,8 @@ fn retry_bitrate(plan: &Plan<'_>, current: u64, measured: u64) -> Option<u64> {
         .filter(|&r| r >= 1_000 && r < current)
 }
 
-const NVDEC_EXTRA_HW_FRAMES:&str="16";
+const NVDEC_EXTRA_HW_FRAMES:&str="8";
+const NVDEC_THREADS:&str="1";
 fn nvenc_quality(caps:Option<NvencCaps>)->Vec<&'static str>{
     let caps=caps.unwrap_or_default();
     let mut args=vec!["-preset","p5","-tune","hq","-rc","vbr","-multipass","qres","-spatial-aq","1"];
@@ -305,8 +306,22 @@ fn cuda_video_filter(plan: &Plan<'_>, interlaced: bool) -> String {
         frame_select(plan),plan.width, plan.height)
 }
 
-fn nvenc_video_filter(plan:&Plan<'_>,interlaced:bool,nvdec_supported:Option<bool>)->String {
-    let filters=cuda_video_filter(plan,interlaced);
+// Use the same time base as the encoder so one correction tick cannot
+// disappear during the next rescale. The guard edits timestamp metadata
+// only: normal increasing PTS, VFR gaps and GPU frame storage are preserved.
+// Missing timestamps remain missing; strict FFmpeg errors are not suppressed.
+fn encoder_time_base(plan:&Plan<'_>,clock:timeline::Clock)->(u64,u64){
+    if variable_frame_limit(plan){
+        let r=plan.drop_rate.expect("active frame limit");
+        (r.denominator,r.numerator)
+    }else{(1,clock.den)}
+}
+fn monotonic_pts_filter(num:u64,den:u64)->String{
+    format!("settb=expr={num}/{den},setpts='if(isnan(PTS),PTS,if(isnan(PREV_OUTPTS),PTS,max(PTS,PREV_OUTPTS+1)))'")
+}
+fn nvenc_video_filter(plan:&Plan<'_>,clock:timeline::Clock,interlaced:bool,nvdec_supported:Option<bool>)->String {
+    let (num,den)=encoder_time_base(plan,clock);
+    let filters=format!("{},{}",cuda_video_filter(plan,interlaced),monotonic_pts_filter(num,den));
     if nvdec_supported==Some(false) {format!("hwupload_cuda=device=0,{filters}")}else{filters}
 }
 
@@ -333,16 +348,14 @@ fn encode_command(
     path: &Path,
 ) -> Request {
     let (pix,filter) = if route == Route::Nvenc {
-        ("cuda",nvenc_video_filter(plan,interlaced,nvdec_supported))
+        ("cuda",nvenc_video_filter(plan,clock,interlaced,nvdec_supported))
     } else {
         let pix=cpu_output_format(plan,route);
         (pix,video_filter(plan,interlaced,pix))
     };
     let timescale = clock.den.to_string();
-    let enc_time_base = if variable_frame_limit(plan) {
-        let r=plan.drop_rate.expect("active frame limit");
-        format!("{}:{}",r.denominator,r.numerator)
-    }else{format!("1:{timescale}")};
+    let (num,den)=encoder_time_base(plan,clock);
+    let enc_time_base=format!("{num}:{den}");
     let video_rate = rate.to_string();
     let movie_timescale = clock.movie_timescale().to_string();
     let mut cmd = Request::new(request.ffmpeg)
@@ -362,7 +375,7 @@ fn encode_command(
         if nvdec_supported==Some(false) {
             cmd=cmd.args(["-hwaccel","none"]);
         }else{
-            cmd=cmd.args(["-hwaccel","cuda","-hwaccel_device","0","-hwaccel_output_format","cuda","-extra_hw_frames",NVDEC_EXTRA_HW_FRAMES]);
+            cmd=cmd.args(["-hwaccel","cuda","-hwaccel_device","0","-hwaccel_output_format","cuda","-threads:v",NVDEC_THREADS,"-extra_hw_frames",NVDEC_EXTRA_HW_FRAMES]);
         }
     } else if route != Route::Software {
         cmd=cmd.args(["-hwaccel","auto"]);
@@ -694,7 +707,7 @@ fn encode_inner(
     }
     observe(Event::NvencOptions{caps:nvenc_caps,enabled:route==Route::Nvenc});
     let nvdec_supported=if route==Route::Nvenc {detector.nvdec_support(&hardware,plan.source)}else{None};
-    let filter=if route==Route::Nvenc {nvenc_video_filter(&plan,interlaced,nvdec_supported)}
+    let filter=if route==Route::Nvenc {nvenc_video_filter(&plan,clock,interlaced,nvdec_supported)}
         else {video_filter(&plan,interlaced,cpu_output_format(&plan,route))};
     observe(Event::VideoPipeline{route,cuda:route==Route::Nvenc,nvdec_supported,filter:&filter});
     let stage = Stage::create(&directory).map_err(|e| io_error(e, cancel))?;

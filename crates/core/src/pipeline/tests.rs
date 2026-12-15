@@ -61,6 +61,15 @@ fn production_special_path_vfr_audio_and_hdr() {
     let ffmpeg = tool("DOTORCA_TEST_FFMPEG");
     let ffprobe = tool("DOTORCA_TEST_FFPROBE");
     let cancel = AtomicBool::new(false);
+    // Actual FFmpeg filter regression: duplicate and backward PTS are
+    // corrected by one tick; increasing PTS and VFR gaps stay untouched.
+    let filter=format!("settb=expr=1/90000,setpts='if(eq(N,0),100,if(eq(N,1),3103,if(eq(N,2),3103,if(eq(N,3),3055,7000+N*3003))))',{},showinfo",monotonic_pts_filter(1,90000));
+    let pts_test=Request::new(&ffmpeg).args(["-hide_banner","-loglevel","info","-xerror","-f","lavfi","-i","testsrc2=size=64x64:rate=30:duration=0.2","-vf",&filter,"-fps_mode","passthrough","-enc_time_base","1:90000","-f","null","-"]);
+    let pts_out=process::run(&pts_test,&cancel).unwrap();
+    let stderr=String::from_utf8_lossy(&pts_out.stderr.bytes);
+    assert!(pts_out.status.success(),"{stderr}");
+    let actual:Vec<i64>=stderr.lines().filter_map(|line|line.split_once(" pts:").and_then(|(_,tail)|tail.split_whitespace().next()?.parse().ok())).collect();
+    assert_eq!(actual,vec![100,3103,3104,3105,19012,22015],"{stderr}");
     let mut detector = Detector::default();
     let source = root.0.join("小K 的鹅腿坟场 & (黑洞) ^ % !.avi");
     let destination = root.0.join("-输出 🎬 & ( ) ^ % !.mp4");
@@ -488,7 +497,8 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 let arg=|key:&str|cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned()).unwrap();
                 assert_eq!(arg("-hwaccel"),"cuda");
                 assert_eq!(arg("-hwaccel_output_format"),"cuda");
-                assert_eq!(arg("-extra_hw_frames"),"16");
+                assert_eq!(arg("-extra_hw_frames"),"8");
+                assert_eq!(arg("-threads:v"),"1");
                 assert!(cmd.args.iter().position(|x|x=="-extra_hw_frames")<cmd.args.iter().position(|x|x=="-i"));
                 assert_eq!(arg("-pix_fmt"),"+cuda");
                 assert_eq!(arg("-maxrate:v"),percent_rate(plan.video_bps,120).to_string());
@@ -514,7 +524,7 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 assert!(limited_vf.find(cadence).unwrap()<limited_vf.find("scale_cuda=").unwrap());
                 assert!(!limited_vf.contains("hwdownload")&&!limited_vf.contains("hwupload"));
                 if interlaced{assert!(limited_vf.starts_with("bwdif_cuda="));}
-                assert_eq!(vf,cuda_video_filter(&plan,interlaced));
+                assert_eq!(vf,format!("{},{}",cuda_video_filter(&plan,interlaced),monotonic_pts_filter(1,clock.den)));
                 assert!(vf.contains("scale_cuda=1280:720:interp_algo=lanczos"));
                 assert_eq!(vf.starts_with("bwdif_cuda=mode=send_field:"),interlaced);
                 assert!(vf.contains(if plan.output_depth()==Some(10){":format=p010le:"}else{":format=nv12:"}));
@@ -528,11 +538,13 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                         assert_eq!(arg("-hwaccel").as_deref(),Some("none"));
                         assert!(arg("-hwaccel_output_format").is_none());
                         assert!(arg("-extra_hw_frames").is_none());
+                        assert!(arg("-threads:v").is_none());
                         assert_eq!(arg("-vf").unwrap(),format!("hwupload_cuda=device=0,{vf}"));
                     } else {
                         assert_eq!(arg("-hwaccel").as_deref(),Some("cuda"));
                         assert_eq!(arg("-hwaccel_device").as_deref(),Some("0"));
-                        assert_eq!(arg("-extra_hw_frames").as_deref(),Some("16"));
+                        assert_eq!(arg("-extra_hw_frames").as_deref(),Some("8"));
+                        assert_eq!(arg("-threads:v").as_deref(),Some("1"));
                         assert_eq!(arg("-vf").unwrap(),vf);
                     }
                 }
@@ -561,6 +573,7 @@ fn archive_av1_keeps_b_frames_timestamps_and_strict_errors(){
         assert!(cmd.args.iter().any(|a|a=="-copyts"));
         assert!(cmd.args.iter().any(|a|a=="-xerror"));
         assert!(!arg("-vf").unwrap().contains("fps="));
+        assert!(arg("-vf").unwrap().ends_with(&monotonic_pts_filter(1,90000)));
     }
 }
 #[test]
