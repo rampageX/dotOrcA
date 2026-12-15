@@ -61,7 +61,7 @@ const MESSAGES: &[(&str, &str)] = &[
     ("Enter a whole number for the target.", "请输入整数目标容量。"),
     ("Invalid output codec.", "输出编码格式无效。"),
     ("Invalid capacity mode.", "容量模式无效。"),
-    ("{}/{} finished   |   {} slots   |   {} saved   |   {} skipped   |   {} failed   |   {} cancelled", "{}/{} 已结束   |   {} 并行   |   {} 已保存   |   {} 已跳过   |   {} 失败   |   {} 已取消"),
+    ("{}/{} finished   |   {} slots   |   {} saved   |   {} warnings   |   {} skipped   |   {} failed   |   {} cancelled", "{}/{} 已结束   |   {} 并行   |   {} 已保存   |   {} 警告   |   {} 已跳过   |   {} 失败   |   {} 已取消"),
     ("Stopping and clearing all tasks…", "正在停止并清空全部任务…"),
     ("reading…", "读取中…"),
     ("[Diagnostic shortened in UI; see task log.]", "[界面日志已截短，请查看任务日志。]"),
@@ -264,6 +264,14 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"In archive mode, after successful encoding the original is deleted automatically and the output keeps the original name (MP4 extension).", c"存档模式下，成功转码后，自动删除源文件，并且把成功的文件改名为原文件名（MP4 扩展名）。"),
     (c"Skip all recoverable errors", c"跳过所有可忽略的错误"),
     (c"Outputs with errors use _WARN and retain originals; fatal errors still fail.", c"有错误的成品追加 _WARN 并保留原文件；不可恢复错误仍失败。"),
+    (c"%u/%u finished", c"%u/%u 已结束"),
+    (c"%u slots", c"%u 并行"),
+    (c"%u saved", c"%u 已保存"),
+    (c"%u warnings", c"%u 警告"),
+    (c"%u skipped", c"%u 已跳过"),
+    (c"%u failed", c"%u 失败"),
+    (c"%u cancelled", c"%u 已取消"),
+    (c"No matching tasks. Click the total to show all.", c"没有匹配任务，点击总数恢复全部。"),
 ];
 pub fn label(lang: Language, id: u32) -> &'static CStr { let pair = LABELS.get(id as usize).copied().unwrap_or((c"", c"")); if lang == Language::Zh { pair.1 } else { pair.0 } }
 pub fn literal(lang: Language, key: Msg) -> &'static str { let p = MESSAGES[key as usize]; if lang == Language::Zh { p.1 } else { p.0 } }

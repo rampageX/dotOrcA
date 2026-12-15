@@ -13,6 +13,8 @@ use std::{cell::RefCell, ffi::c_char, fs, io, path::{Path, PathBuf}, ptr, sync::
 struct Gui {
     queue: Option<Queue>,
     snapshot: Vec<Arc<Job>>,
+    frame_slots:u32,
+    frame_notice:String,
     notice: String,
     language: Language,
     paths: Paths,
@@ -457,6 +459,44 @@ pub extern "C" fn orca_archive_delete_count()->i32{
     }))
 }
 
+// Category IDs are shared with the native status strip. Zero is the
+// unfiltered view (and the category of nonterminal tasks).
+fn result_category(phase:Phase,warn:bool)->u32{
+    match phase{
+        Phase::Published=>if warn{2}else{1},
+        Phase::Skipped=>3,
+        Phase::Failed=>4,
+        Phase::Cancelled=>5,
+        _=>0,
+    }
+}
+fn result_counts(rows:impl IntoIterator<Item=(Phase,bool)>)->[u32;6]{
+    let mut counts=[0;6];
+    for (phase,warn) in rows{counts[result_category(phase,warn) as usize]+=1;}
+    counts
+}
+#[repr(C)]
+pub struct QueueSummary{
+    total:u32,finished:u32,slots:u32,saved:u32,warnings:u32,skipped:u32,failed:u32,cancelled:u32,
+}
+fn queue_summary(app:&Gui)->QueueSummary{
+    let c=result_counts(app.snapshot.iter().map(|j|(j.phase,j.recovered_errors)));
+    QueueSummary{total:c.iter().sum(),finished:c[1..].iter().sum(),slots:app.frame_slots,saved:c[1],warnings:c[2],skipped:c[3],failed:c[4],cancelled:c[5]}
+}
+#[no_mangle]
+pub unsafe extern "C" fn orca_summary(out:*mut QueueSummary,capacity:usize,notice:*mut c_char,notice_capacity:usize)->i32{
+    if out.is_null()||!out.is_aligned()||capacity!=std::mem::size_of::<QueueSummary>()||notice.is_null()||notice_capacity==0{return -1;}
+    boundary(|app|{
+        unsafe{out.write(queue_summary(app));write_text(notice,notice_capacity,&app.frame_notice);}
+        1
+    })
+}
+#[no_mangle]
+pub extern "C" fn orca_row_matches(index:u32,filter:u32)->i32{
+    if filter>5{return -1;}
+    boundary(|app|app.snapshot.get(index as usize).map_or(-1,|j|i32::from(filter==0||result_category(j.phase,j.recovered_errors)==filter)))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn orca_frame(out: *mut c_char, capacity: usize, count: *mut u32) -> i32 {
     if count.is_null() || !count.is_aligned() || out.is_null() || capacity == 0 {
@@ -466,42 +506,32 @@ pub unsafe extern "C" fn orca_frame(out: *mut c_char, capacity: usize, count: *m
         let (snapshot, clearing, slots) = app.queue.as_ref().map_or_else(
             || (Vec::new(), false, 1), Queue::snapshot_status);
         app.snapshot = snapshot;
-        let total = app.snapshot.len();
-        let finished = app.snapshot.iter().filter(|j| j.phase.finished()).count();
-        let published = app
-            .snapshot
-            .iter()
-            .filter(|j| j.phase == Phase::Published)
-            .count();
-        let skipped = app.snapshot.iter().filter(|j| j.phase == Phase::Skipped).count();
-        let failed = app
-            .snapshot
-            .iter()
-            .filter(|j| j.phase == Phase::Failed)
-            .count();
+        app.frame_slots=slots as u32;
+        let summary=queue_summary(app);
          let (_,deleting,archive_notice)=app.queue.as_ref().map_or((0,false,None),Queue::archive_delete_status);
         let active = clearing || deleting || app
             .snapshot
             .iter()
             .any(|j| j.source_size_pending || j.source_meta_pending || (!j.phase.finished() && j.phase != Phase::Waiting));
         let lang = app.language;
-        let mut text = localized!(lang, QueueSummary,finished,total,slots,published,skipped,failed,finished-published-skipped-failed);
+        let mut notice = String::new();
+        let mut append=|s:&str|{if !notice.is_empty(){notice.push_str("   |   ");}notice.push_str(s);};
         if clearing {
-            text.push_str("   |   ");
-            text.push_str(text::literal(lang, Msg::Clearing));
+            append(text::literal(lang, Msg::Clearing));
         }
         if !app.notice.is_empty() {
-            text.push_str("   |   ");
-            text.push_str(&text::localize(lang, &app.notice));
+            append(&text::localize(lang, &app.notice));
         }
-        if let Some(notice)=archive_notice{text.push_str("   |   ");text.push_str(&text::localize(lang,&notice));}
+        if let Some(n)=archive_notice{append(&text::localize(lang,&n));}
         if let Some(error)=app.queue.as_ref().and_then(Queue::log_error) {
-            text.push_str("   |   ");
-            text.push_str(&text::localize(lang,&error));
+            append(&text::localize(lang,&error));
         }
+        app.frame_notice=notice;
+        let mut status=localized!(lang,QueueSummary,summary.finished,summary.total,summary.slots,summary.saved,summary.warnings,summary.skipped,summary.failed,summary.cancelled);
+        if !app.frame_notice.is_empty(){status.push_str("   |   ");status.push_str(&app.frame_notice);}
         unsafe {
-            *count = total as u32;
-            write_text(out, capacity, &text);
+            *count = summary.total;
+            write_text(out, capacity, &status);
         }
         i32::from(active)
     })
@@ -732,6 +762,42 @@ pub unsafe extern "C" fn orca_detail(id: u32, section: u32, out: *mut c_char, ca
 mod tests {
     use super::*;
 
+    #[test]
+    fn summary_categories_are_exclusive_and_filter_does_not_mutate_snapshot(){
+        use Phase::*;
+        let cases=[(Waiting,false),(Encoding,false),(Published,false),(Published,true),(Skipped,false),(Failed,false),(Cancelled,false)];
+        assert_eq!(result_counts(cases),[2,1,1,1,1,1]);
+        assert_eq!(result_category(Failed,true),4);
+        assert_eq!(result_category(Encoding,true),0);
+        let mut count=0;let mut status=[0;768];
+        for i in 0..cases.len(){
+            let path=std::env::temp_dir().join(format!("summary-filter-{i}.mp4"));
+            let name=path.to_str().unwrap();
+            unsafe{assert_eq!(orca_add_path(name.as_ptr().cast(),name.len()),1);}
+        }
+        unsafe{assert!(orca_frame(status.as_mut_ptr(),status.len(),&mut count)>=0);}
+        assert_eq!(count,cases.len() as u32);
+        APP.with_borrow_mut(|app|{
+            for (j,(phase,warn)) in app.snapshot.iter_mut().zip(cases){
+                let j=Arc::make_mut(j);j.phase=phase;j.recovered_errors=warn;
+            }
+        });
+        let mut summary=std::mem::MaybeUninit::<QueueSummary>::uninit();
+        unsafe{
+            assert_eq!(orca_summary(summary.as_mut_ptr(),std::mem::size_of::<QueueSummary>(),status.as_mut_ptr(),status.len()),1);
+            let q=summary.assume_init();
+            assert_eq!([q.total,q.finished,q.saved,q.warnings,q.skipped,q.failed,q.cancelled],[7,5,1,1,1,1,1]);
+        }
+        for f in 0..=5{
+            for (i,(phase,warn)) in cases.iter().copied().enumerate(){
+                assert_eq!(orca_row_matches(i as u32,f),i32::from(f==0||result_category(phase,warn)==f));
+            }
+        }
+        assert_eq!(orca_row_matches(0,6),-1);
+        assert_eq!(orca_row_matches(99,0),-1);
+        APP.with_borrow(|app|assert_eq!(app.snapshot.len(),7));
+        shutdown();
+    }
     #[test]
     fn taskbar_aggregates_started_jobs_and_clears_on_completion(){
         use Phase::*;
