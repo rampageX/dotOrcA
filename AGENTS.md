@@ -41,4 +41,4 @@
 
 - 存档额外轨道白名单仅增加 codec_type=data 且 codec_tag_string 精确为 `rtp ` 的 ISO BMFF RTP hint 轨；既有明确映射不输出数据轨，重新编码不保留旧 RTP 分包提示。其他数据、未知轨道、封面和多视频保护不变。任务详情/会话日志记录忽略的 RTP 轨号/类型/tag，额外轨道跳过在主列表指出首个阻断轨，详情列出阻断原因；不改变成品验证、删除及普通容量模式。
 
-- 存档 AV1 DTS 兼容候选：仅存档 AV1 NVENC 强制 bf=0、取消 B 帧参考，保留驱动支持的 Lookahead/AQ、原始 PTS/VFR、严格 -xerror 及单次编码；可能影响压缩效率，须以实际失败素材验证，不能宣称上游根因已证实。NVDEC 输入统一 extra_hw_frames=16（仅实际 CUDA 解码路线），不自动切 CPU。失败主列表状态行根据 Phase::Failed 标红，不改进度条配色。
+- 存档 AV1 保留驱动支持的 B 帧/BRef、Lookahead/AQ；用户拒绝以关闭 B 帧作为修复。DTS 根因待定位，严格 -xerror、原始 PTS/VFR、单次编码及删除保护保持。NVDEC 输入 extra_hw_frames=16（仅 CUDA 解码路线），失败状态行依据 Phase::Failed 标红。

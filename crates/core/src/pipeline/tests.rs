@@ -542,13 +542,10 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
 }
 
 #[test]
-fn archive_av1_dts_compatibility_keeps_timestamps_and_strict_errors(){
+fn archive_av1_keeps_b_frames_timestamps_and_strict_errors(){
     let info=media::parse("input.mp4".into(),br#"{"format":{"duration":"30","size":"100000000"},"streams":[{"codec_type":"video","width":1920,"height":1080,"pix_fmt":"yuv420p","avg_frame_rate":"30000/1001","r_frame_rate":"30000/1001","time_base":"1/90000"}]}"#).unwrap();
     let mut plan=budget::archive_plan(&info,1920,budget::FrameLimit::Original).unwrap();
     let caps=Some(NvencCaps{max_b_frames:4,middle_ref:true,lookahead:true,temporal_aq:true,ten_bit:true});
-    let effective=effective_nvenc_caps(&plan,caps).unwrap();
-    assert_eq!(effective.max_b_frames,0);
-    assert!(!effective.middle_ref&&effective.lookahead&&effective.temporal_aq&&effective.ten_bit);
     let source=Path::new("input.mp4");let destination=Path::new("output.mp4");
     let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec:Codec::Av1,max_long_edge:1920,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(30)};
     let clock=timeline::Clock::from_stream(plan.source).unwrap();
@@ -556,8 +553,8 @@ fn archive_av1_dts_compatibility_keeps_timestamps_and_strict_errors(){
         plan.archive=archive;
         let cmd=encode_command(&request,&info,&plan,clock,false,Route::Nvenc,caps,Some(true),plan.video_bps,destination);
         let arg=|key:&str|cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned());
-        assert_eq!(arg("-bf").as_deref(),Some(if archive{"0"}else{"3"}));
-        assert_eq!(arg("-b_ref_mode").as_deref(),if archive{None}else{Some("middle")});
+        assert_eq!(arg("-bf").as_deref(),Some("3"));
+        assert_eq!(arg("-b_ref_mode").as_deref(),Some("middle"));
         assert_eq!(arg("-rc-lookahead").as_deref(),Some("16"));
         assert_eq!(arg("-temporal-aq").as_deref(),Some("1"));
         assert_eq!(arg("-fps_mode:v").as_deref(),Some("passthrough"));
