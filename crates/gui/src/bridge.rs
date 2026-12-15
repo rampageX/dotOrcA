@@ -20,6 +20,9 @@ struct Gui {
     paths: Paths,
     policy: CompressionPolicy,
     archive:ArchiveOptions,
+    retain_review:bool,
+    review_initialized:bool,
+    review_read_failed:bool,
 }
 
 #[derive(Clone,Debug,Default,PartialEq,Eq)]
@@ -64,9 +67,23 @@ thread_local! {
 #[cfg(any(windows, test))]
 pub fn shutdown() {
     let queue = APP.with_borrow_mut(|app| app.queue.take());
-    if let Some(queue) = queue {
-        queue.shutdown();
+    if let Some(queue) = queue { queue.shutdown(); }
+}
+#[cfg(windows)]
+pub fn shutdown_persist()->io::Result<()>{
+    let (queue,initialized,enabled,read_failed)=APP.with_borrow_mut(|app|
+        (app.queue.take(),app.review_initialized,app.retain_review,app.review_read_failed));
+    let jobs=queue.map_or_else(Vec::new,Queue::shutdown_snapshot);
+    // A secondary SendTo process never initializes the GUI and must not write.
+    if !initialized{return Ok(());}
+    if read_failed{
+        if enabled&&jobs.iter().any(|j|j.phase==Phase::Failed||(j.phase==Phase::Published&&j.recovered_errors)){
+            return Err(io::Error::other("Existing retained-task snapshot could not be read; preserved without overwrite"));
+        }
+        return Ok(());
     }
+    let root=config_dir()?;
+    if enabled{config::save_review(&root,&orca_core::queue::review_snapshot(&jobs)?)}else{config::clear_review(&root)}
 }
 
 fn boundary(action: impl FnOnce(&mut Gui) -> i32) -> i32 {
@@ -116,6 +133,21 @@ pub extern "C" fn orca_ui_init(system_zh: i32) -> i32 {
         match config_dir().and_then(|root|config::archive(&root)){
             Ok(options)=>app.archive=options,
             Err(e)=>{app.archive=ArchiveOptions::default();app.notice=message!(ConfigRead,e);}
+        }
+        app.review_initialized=true;
+        match config_dir().and_then(|root|config::retain_review(&root)){
+            Ok(enabled)=>app.retain_review=enabled,
+            Err(e)=>{app.review_read_failed=true;app.notice=message!(ConfigRead,e);}
+        }
+        if app.retain_review&&!app.review_read_failed{
+            let result=(||->io::Result<()>{
+                let root=config_dir()?;
+                if let Some(raw)=config::read_review(&root)?{
+                    app.queue().map_err(io::Error::other)?.restore_review(&raw)?;
+                }
+                Ok(())
+            })();
+            if let Err(e)=result{app.review_read_failed=true;app.notice=message!(ConfigRead,e);}
         }
         i32::from(app.language == Language::Zh)
     })
@@ -275,8 +307,10 @@ pub unsafe extern "C" fn orca_get_archive(mode:*mut i32,same_name:*mut i32)->i32
     boundary(|app|{unsafe{mode.write(app.archive.mode());same_name.write(i32::from(app.archive.same_name));}1})
 }
 #[no_mangle]
+pub extern "C" fn orca_get_retain_review()->i32{boundary(|app|i32::from(app.retain_review))}
+#[no_mangle]
 pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*const c_char,tn:usize,value:*const UiPolicy,
-    archive_mode:i32,archive_path:*const c_char,archive_len:usize,same_name:i32) -> i32 {
+    archive_mode:i32,archive_path:*const c_char,archive_len:usize,same_name:i32,retain_review:i32) -> i32 {
     if value.is_null() || !value.is_aligned(){return -1;}
     boundary(|app| {
         let out=if on==0 {""} else {match unsafe{utf8(output,on,131072)}{Ok(v)=>v,Err(_)=>return 0}};
@@ -286,8 +320,17 @@ pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*
         let Some(policy)=(unsafe{value.read()}).parse() else{return 2;};
         let custom=if archive_len==0{""}else{match unsafe{utf8(archive_path,archive_len,131072)}{Ok(v)=>v,Err(_)=>return 0}};
         let Some(archive)=ArchiveOptions::parse(archive_mode,custom,same_name)else{return 0;};
-        match config_dir().and_then(|root|config::save_advanced_with_archive(&root,&format!("{out}\n{tool}\n"),policy,&archive)){
-            Ok(())=>{app.paths=paths;app.policy=policy;app.archive=archive;app.notice.clear();1},
+        if !(0..=1).contains(&retain_review){return 2;}
+        let enabled=retain_review==1;
+        match config_dir().and_then(|root|config::save_advanced_options(&root,&format!("{out}\n{tool}\n"),policy,&archive,enabled)){
+            Ok(())=>{
+                app.paths=paths;app.policy=policy;app.archive=archive;app.retain_review=enabled;app.notice.clear();
+                if !enabled{
+                    app.review_read_failed=false;
+                    if let Err(e)=config_dir().and_then(|root|config::clear_review(&root)){app.notice=message!(ConfigError,e);}
+                }
+                1
+            },
             Err(e)=>{app.notice=message!(ConfigError,e);3}
         }
     })
@@ -439,8 +482,17 @@ pub extern "C" fn orca_action(action: u32, id: u32) -> i32 {
         };
         match action {
             1 => queue.cancel(id),
-            2 => queue.clear_finished(),
-            3 => queue.clear_all(),
+            2|3 => {
+                if queue.archive_delete_status().1{return 0;}
+                if action==2{queue.clear_finished();}else{queue.clear_all();}
+                // Explicit clear also invalidates the previous session snapshot.
+                if app.review_initialized{
+                    match config_dir().and_then(|root|config::clear_review(&root)){
+                        Ok(())=>app.review_read_failed=false,
+                        Err(e)=>app.notice=message!(ConfigError,e),
+                    }
+                }
+            },
             5 => if let Err(error)=queue.delete_archived_sources(){app.notice=error.into();return 0;},
             4 => if let Err(error) = queue.reset(id) {
                 app.notice = error.into();
@@ -556,7 +608,7 @@ pub extern "C" fn orca_taskbar_progress()->i32{
     // Copy the same Arc<Job> views under the existing short queue lock.
     boundary(|app|{
         let jobs=app.queue.as_ref().map_or_else(Vec::new,Queue::snapshot);
-        taskbar_progress(jobs.iter().map(|j|(j.phase,j.settings.is_some(),j.progress_percent)))
+        taskbar_progress(jobs.iter().map(|j|(j.phase,j.settings.is_some()&&!j.restored,j.progress_percent)))
     })
 }
 

@@ -262,7 +262,7 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"Source directory", c"源文件目录"),
     (c"Custom", c"自定义"),
     (c"Output same name", c"输出同名文件"),
-    (c"In archive mode, after successful encoding the original is deleted automatically and the output keeps the original name (MP4 extension).", c"存档模式下，成功转码后，自动删除源文件，并且把成功的文件改名为原文件名（MP4 扩展名）。"),
+    (c"In archive mode, after successful encoding the original is deleted automatically and the output keeps the original basename and selected archive container extension.", c"存档模式下，成功转码后，自动删除源文件，并且把成功的文件改名为原文件主名（按存档封装确定扩展名）。"),
     (c"Skip all recoverable errors", c"跳过所有可忽略的错误"),
     (c"Outputs with errors use _WARN and retain originals; fatal errors still fail.", c"有错误的成品追加 _WARN 并保留原文件；不可恢复错误仍失败。"),
     (c"%u/%u finished", c"%u/%u 已结束"),
@@ -273,6 +273,9 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"%u failed", c"%u 失败"),
     (c"%u cancelled", c"%u 已取消"),
     (c"No matching tasks. Click the total to show all.", c"没有匹配任务，点击总数恢复全部。"),
+    (c"Retain failed and warning tasks on exit",c"退出时保留失败及警告任务"),
+    (c"Restore for review only on next launch; clearing tasks removes the saved records.",c"下次启动恢复供检查，不自动编码；主动清空任务会清除记录。"),
+    (c"Unable to save retained tasks. Check write access to retained-tasks.json beside the EXE.",c"无法保存保留任务，请检查 EXE 同级 retained-tasks.json 的写入权限。"),
 ];
 pub fn label(lang: Language, id: u32) -> &'static CStr { let pair = LABELS.get(id as usize).copied().unwrap_or((c"", c"")); if lang == Language::Zh { pair.1 } else { pair.0 } }
 pub fn literal(lang: Language, key: Msg) -> &'static str { let p = MESSAGES[key as usize]; if lang == Language::Zh { p.1 } else { p.0 } }

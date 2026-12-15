@@ -192,6 +192,8 @@ pub struct Job {
     pub recovery_diagnostic: Option<String>,
     pub retained_outputs: Vec<PathBuf>,
     pub recovered_errors: bool,
+    /// Historical review rows are terminal and are not current taskbar work.
+    pub restored: bool,
     pub retries: u32,
     pub source_info: Option<String>,
     pub target_info: Option<String>,
@@ -234,6 +236,7 @@ impl Job {
             recovery_diagnostic:None,
             retained_outputs:Vec::new(),
             recovered_errors:false,
+            restored:false,
             retries: 0,
             source_info: None,
             target_info: None,
@@ -516,7 +519,10 @@ impl Queue {
 
     /// Called after the window closes. Running subprocesses are cancelled and
     /// reaped and any publication already committed is allowed to finish.
-    pub fn shutdown(self) {
+    pub fn shutdown(self) { let _=self.shutdown_snapshot(); }
+
+    /// Snapshot after workers finish cancellation/publication, not before.
+    pub fn shutdown_snapshot(self) -> Vec<Arc<Job>> {
         {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.closing = true;
@@ -531,8 +537,32 @@ impl Queue {
         // Drain the bounded session log queue after all encoders have exited.
         self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).log_sender.take();
         if let Some(logger)=self.logger { let _=logger.join(); }
+        let state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        if state.clearing{Vec::new()}else{state.entries.iter().map(|e|Arc::clone(&e.view)).collect()}
+    }
+
+    /// Restored entries are review-only terminal rows, with fresh identities.
+    /// No filesystem probe or encoder runs and no deletion receipt is restored.
+    pub fn restore_review(&self,raw:&[u8])->io::Result<usize>{
+        let jobs=review::decode(raw)?;
+        let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        if state.closing||state.clearing||state.entries.len()+jobs.len()>CAPACITY{
+            return Err(io::Error::other("Cannot restore review queue"));
+        }
+        let count=jobs.len();
+        state.next.checked_add(count as u32).ok_or_else(||io::Error::other("Review ID exhaustion"))?;
+        for mut job in jobs{
+            state.next+=1;
+            job.id=state.next;
+            state.entries.push(Entry{view:Arc::new(job),cancel:Arc::new(AtomicBool::new(false))});
+        }
+        Ok(count)
     }
 }
+
+/// Versioned JSON review snapshot; never serializes source-deletion credentials.
+pub fn review_snapshot(jobs:&[Arc<Job>])->io::Result<String>{review::encode(jobs)}
+mod review;
 
 fn read_source_metadata(shared: &Shared, root: Option<&Path>) {
     loop {

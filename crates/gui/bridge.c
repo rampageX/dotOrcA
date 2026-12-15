@@ -48,7 +48,8 @@ extern int32_t orca_get_directory(int32_t kind,char *out,size_t cap);
 typedef struct { char retry[12],budget[12],peak[12],vbv[12]; int32_t bpp,recover; } orca_policy;
 extern int32_t orca_get_policy(orca_policy *out,int32_t defaults);
 extern int32_t orca_get_archive(int32_t *mode,int32_t *same_name);
-extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy,int32_t archive_mode,const char *archive_path,size_t archive_len,int32_t same_name);
+extern int32_t orca_get_retain_review(void);
+extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy,int32_t archive_mode,const char *archive_path,size_t archive_len,int32_t same_name,int32_t retain_review);
 #define DIR_CAP 131072
 #define ORCA_ADVANCED 0x1ff0
 #define ORCA_CLIPBOARD 0x1fe0
@@ -92,7 +93,7 @@ typedef struct {
     int advanced_error;
     orca_policy policy;
     char output_dir[DIR_CAP],tools_dir[DIR_CAP],archive_dir[DIR_CAP];
-    int32_t archive_mode,archive_same_name;
+    int32_t archive_mode,archive_same_name,retain_review;
     WNDPROC old_proc;
     ITaskbarList3 *taskbar;
     UINT taskbar_created_msg;
@@ -441,6 +442,7 @@ static int open_advanced(window_state *w) {
     orca_get_policy(&w->policy,0);
     orca_get_directory(2,w->archive_dir,sizeof(w->archive_dir));
     orca_get_archive(&w->archive_mode,&w->archive_same_name);
+    w->retain_review=orca_get_retain_review()==1;
     w->advanced_error=0;
     orca_placement saved;
     cui_window_placement placement={0};
@@ -701,6 +703,10 @@ static void tick_advanced(window_state *window) {
             if(cui_checkbox(ui,orca_label(L_RECOVER),&recover))window->policy.recover=recover?1:0;
             cui_secondary(ui,orca_label(L_RECOVER_HELP));
             cui_separator(ui);
+            bool retain_review=window->retain_review!=0;
+            if(cui_checkbox(ui,orca_label(L_RETAIN_REVIEW),&retain_review))window->retain_review=retain_review?1:0;
+            cui_secondary(ui,orca_label(L_RETAIN_REVIEW_HELP));
+            cui_separator(ui);
             cui_text(ui,orca_label(L_ARCHIVE_GROUP),.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
             const char *archive_dirs[]={orca_label(L_ARCHIVE_GLOBAL),orca_label(L_ARCHIVE_SOURCE),orca_label(L_ARCHIVE_CUSTOM)};
             cui_select(ui,"archive-directory-mode",archive_dirs,3,&window->archive_mode,.label=orca_label(L_ARCHIVE_DIRECTORY),.width=CUI_FILL);
@@ -722,13 +728,13 @@ static void tick_advanced(window_state *window) {
                 if(cui_button(ui,orca_label(L_DEFAULTS))) {
                     orca_get_policy(&window->policy,1);
                     window->output_dir[0]=0;window->tools_dir[0]=0;window->archive_dir[0]=0;
-                    window->archive_mode=1;window->archive_same_name=0;
+                    window->archive_mode=1;window->archive_same_name=0;window->retain_review=1;
                     window->advanced_error=0;
                     cui_request_redraw(ui);
                 }
                 if(cui_button(ui,orca_label(L_CANCEL)))cui_app_quit(window->advanced_app);
                 if(cui_button(ui,orca_label(L_SAVE),.variant=CUI_BUTTON_PRIMARY)) {
-                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy,window->archive_mode,window->archive_dir,strlen(window->archive_dir),window->archive_same_name);
+                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy,window->archive_mode,window->archive_dir,strlen(window->archive_dir),window->archive_same_name,window->retain_review);
                     if(result==1){cui_request_redraw(cui_app_ui(window->main_app));cui_app_quit(window->advanced_app);}
                     else window->advanced_error=result==2?2:result==3?3:1;
                 }
@@ -930,6 +936,11 @@ static cui_app_desc description(void) {
 }
 
 void orca_shell_shutdown(void) { shell_stop(); }
+void orca_review_save_error(void){
+    wchar_t message[512]={0};
+    MultiByteToWideChar(CP_UTF8,0,orca_label(L_RETAIN_REVIEW_ERROR),-1,message,512);
+    MessageBoxW(NULL,message,L"dotOrcA",MB_OK|MB_ICONERROR);
+}
 
 int orca_cui_run(void) {
     int launch = shell_start(1);
