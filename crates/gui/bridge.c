@@ -363,7 +363,8 @@ static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect
             button_hit=button_hit || rect_has(cui_last_rect(ui),mouse);
         }
         if(job.video[0]) cui_text(ui,job.video,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
-        cui_secondary(ui, job.status);
+        if(job.flags&16u){cui_text(ui,job.status,.color=CUI_COLOR_DANGER);}
+        else{cui_secondary(ui,job.status);}
         if (job.percent >= 0) {
             /* Keep the original green for strict GPU video processing.
                Warning = CPU/GPU mixture, danger = CPU video route. */

@@ -583,7 +583,7 @@ fn target_text(job: &Job, lang: Language) -> Option<String> {
 #[repr(C)]
 pub struct Row {
     id: u32,
-    // Bit 0: can cancel; bit 1: terminal row (can reset); bit 2: cancelled.
+    // Bit 0: can cancel; bit 1: terminal; bit 2: cancelled; bit 3: source deleted; bit 4: failed.
     flags: u32,
     percent: i32,
     video_acceleration: u32,
@@ -603,7 +603,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         };
         let mut row = Row {
             id: job.id,
-            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3),
+            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3) | (u32::from(job.phase==Phase::Failed)<<4),
             percent: job.progress_percent.map_or(-1, i32::from),
             video_acceleration: job.video_acceleration as u32,
             name: [0; 1024],
@@ -832,6 +832,27 @@ mod tests {
         shutdown();
     }
 
+    #[test]
+    fn failed_row_has_explicit_color_flag(){
+        let path=std::env::temp_dir().join("failed-color-test.mp4");
+        let path_str=path.to_str().unwrap();
+        let mut buf=[0;512];let mut count=0;
+        unsafe{
+            assert_eq!(orca_add_path(path_str.as_ptr().cast(),path_str.len()),1);
+            assert!(orca_frame(buf.as_mut_ptr(),buf.len(),&mut count)>=0);
+            let mut row=std::mem::MaybeUninit::<Row>::uninit();
+            for phase in [Phase::Failed,Phase::Skipped,Phase::Cancelled,Phase::Published]{
+                APP.with_borrow_mut(|app|{
+                    let job=std::sync::Arc::make_mut(&mut app.snapshot[0]);
+                    job.phase=phase;
+                    job.failure=(phase==Phase::Failed).then(||"test failure".into());
+                });
+                assert_eq!(orca_row(0,row.as_mut_ptr(),std::mem::size_of::<Row>()),1);
+                assert_eq!((row.assume_init_read().flags&16)!=0,phase==Phase::Failed);
+            }
+        }
+        shutdown();
+    }
     #[test]
     fn detail_sections_show_media_duration_separately_from_encode_time(){
         let path=std::env::temp_dir().join("duration-test.mp4");

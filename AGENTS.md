@@ -40,3 +40,5 @@
 - 任务栏接口 CLSID/IID 使用 Windows SDK 的 CLSID_TaskbarList/IID_ITaskbarList3（uuid.lib，无新增运行时），禁止手填 GUID；CI 原生自检必须实际 CoCreateInstance 并释放接口，不以定时器/聚合通过代替接口可用性。TaskbarButtonCreated 后重建 COM 对象，显式 TBPF_NORMAL 与 SetProgressValue；最小化定时器保留。
 
 - 存档额外轨道白名单仅增加 codec_type=data 且 codec_tag_string 精确为 `rtp ` 的 ISO BMFF RTP hint 轨；既有明确映射不输出数据轨，重新编码不保留旧 RTP 分包提示。其他数据、未知轨道、封面和多视频保护不变。任务详情/会话日志记录忽略的 RTP 轨号/类型/tag，额外轨道跳过在主列表指出首个阻断轨，详情列出阻断原因；不改变成品验证、删除及普通容量模式。
+
+- 存档 AV1 DTS 兼容候选：仅存档 AV1 NVENC 强制 bf=0、取消 B 帧参考，保留驱动支持的 Lookahead/AQ、原始 PTS/VFR、严格 -xerror 及单次编码；可能影响压缩效率，须以实际失败素材验证，不能宣称上游根因已证实。NVDEC 输入统一 extra_hw_frames=16（仅实际 CUDA 解码路线），不自动切 CPU。失败主列表状态行根据 Phase::Failed 标红，不改进度条配色。

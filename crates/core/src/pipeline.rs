@@ -234,6 +234,19 @@ fn retry_bitrate(plan: &Plan<'_>, current: u64, measured: u64) -> Option<u64> {
         .filter(|&r| r >= 1_000 && r < current)
 }
 
+// Archive AV1 compatibility trial: avoid the encoder's B-frame DTS
+// reconstruction path without modifying input PTS or suppressing mux errors.
+// This is a narrowly scoped workaround, not a proven upstream root cause.
+fn effective_nvenc_caps(plan:&Plan<'_>,caps:Option<NvencCaps>)->Option<NvencCaps>{
+    caps.map(|mut c|{
+        if plan.archive&&plan.codec==Codec::Av1{
+            c.max_b_frames=0;
+            c.middle_ref=false;
+        }
+        c
+    })
+}
+const NVDEC_EXTRA_HW_FRAMES:&str="16";
 fn nvenc_quality(caps:Option<NvencCaps>)->Vec<&'static str>{
     let caps=caps.unwrap_or_default();
     let mut args=vec!["-preset","p5","-tune","hq","-rc","vbr","-multipass","qres","-spatial-aq","1"];
@@ -361,7 +374,7 @@ fn encode_command(
         if nvdec_supported==Some(false) {
             cmd=cmd.args(["-hwaccel","none"]);
         }else{
-            cmd=cmd.args(["-hwaccel","cuda","-hwaccel_device","0","-hwaccel_output_format","cuda"]);
+            cmd=cmd.args(["-hwaccel","cuda","-hwaccel_device","0","-hwaccel_output_format","cuda","-extra_hw_frames",NVDEC_EXTRA_HW_FRAMES]);
         }
     } else if route != Route::Software {
         cmd=cmd.args(["-hwaccel","auto"]);
@@ -400,7 +413,7 @@ fn encode_command(
         ]);
     }
     match route {
-        Route::Nvenc => cmd = cmd.args(nvenc_quality(nvenc_caps)),
+        Route::Nvenc => cmd = cmd.args(nvenc_quality(effective_nvenc_caps(plan,nvenc_caps))),
         Route::Amf => cmd = cmd.args(["-rc", "vbr_peak"]),
         Route::Software => {
             cmd = match plan.codec {
@@ -691,7 +704,7 @@ fn encode_inner(
     if route==Route::Nvenc && plan.output_depth()==Some(10) && nvenc_caps.is_some_and(|caps|!caps.ten_bit){
         return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::NvencNo10Bit)));
     }
-    observe(Event::NvencOptions{caps:nvenc_caps,enabled:route==Route::Nvenc});
+    observe(Event::NvencOptions{caps:effective_nvenc_caps(&plan,nvenc_caps),enabled:route==Route::Nvenc});
     let nvdec_supported=if route==Route::Nvenc {detector.nvdec_support(&hardware,plan.source)}else{None};
     let filter=if route==Route::Nvenc {nvenc_video_filter(&plan,interlaced,nvdec_supported)}
         else {video_filter(&plan,interlaced,cpu_output_format(&plan,route))};
