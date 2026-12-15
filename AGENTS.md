@@ -1,5 +1,9 @@
 # dotOrcA 工程规范
 
+**目标：食物焚烧炉——不挑食、高吞吐、低功耗、自动处理。**
+
+能烧的尽管烧，有毒的单独标记，烧不动的原样退回。绝不为了消灭垃圾，把粮仓也给烧了。
+
 ## 阶段纪律
 - 先读 docs/CHARTER.md、docs/ROADMAP.md、docs/ARCHITECTURE.md、docs/S00.md。当前阶段之外不实现功能；验收后更新任务卡，再进入下一阶段。
 - Rust + CUI v1.5.0，固定上游 commit f9597a30d3bba4f7ef3e0f918e31c28bdcd4d2a3。软件渲染，事件驱动；不引入 Go/Fyne、NWG、WinSafe、GPUI 或 FGS 代码。核心不依赖 CUI/CMake/C 编译器。
