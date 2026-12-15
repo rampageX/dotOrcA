@@ -554,6 +554,32 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
 }
 
 #[test]
+fn encoder_exit_and_diagnostic_classification_is_fail_closed(){
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+    let cancel=AtomicBool::new(false);
+    let outcome=|code:u32,diagnostic:&str,discarded:u64,stop:Stop|process::Outcome{
+        stop,
+        #[cfg(unix)]
+        status:std::process::ExitStatus::from_raw((code as i32)<<8),
+        #[cfg(windows)]
+        status:std::process::ExitStatus::from_raw(code),
+        stdout:process::Capture{bytes:vec![],discarded:0},
+        stderr:process::Capture{bytes:diagnostic.as_bytes().to_vec(),discarded},
+    };
+    assert!(finish_encoder(Ok(outcome(0,"",0,Stop::Exited)),"test",&cancel).unwrap().is_none());
+    let diag="[h264] Invalid NAL unit size (0 > 20905).";
+    assert_eq!(finish_encoder(Ok(outcome(0,diag,0,Stop::Exited)),"test",&cancel).unwrap().as_deref(),Some(diag));
+    assert!(finish_encoder(Ok(outcome(0,"",99,Stop::Exited)),"test",&cancel).unwrap().unwrap().contains("99 bytes omitted"));
+    assert!(matches!(finish_encoder(Ok(outcome(1,diag,0,Stop::Exited)),"test",&cancel),Err(Error::Process(_))));
+    assert!(matches!(finish_encoder(Ok(outcome(0,"No space left on device",0,Stop::Exited)),"test",&cancel),Err(Error::DiskFull)));
+    assert!(matches!(finish_encoder(Ok(outcome(0,"",0,Stop::TimedOut)),"test",&cancel),Err(Error::Process(_))));
+    cancel.store(true,Ordering::Release);
+    assert!(matches!(finish_encoder(Ok(outcome(0,"",0,Stop::Exited)),"test",&cancel),Err(Error::Cancelled)));
+}
+#[test]
 fn warning_destination_is_distinct_and_keeps_extension(){
     assert_eq!(warning_destination(Path::new("source.MP4")).unwrap(),PathBuf::from("source_WARN.MP4"));
     assert_eq!(warning_destination(Path::new("source_ARCHIVE_AV1_1920.MP4")).unwrap(),PathBuf::from("source_ARCHIVE_AV1_1920_WARN.MP4"));
@@ -580,6 +606,7 @@ fn archive_av1_keeps_b_frames_timestamps_and_strict_errors(){
         let tolerant=EncodeRequest{policy:CompressionPolicy::default(),..request};
         let cmd2=encode_command(&tolerant,&info,&plan,clock,false,Route::Nvenc,caps,Some(true),plan.video_bps,destination);
         assert!(!cmd2.args.iter().any(|a|a=="-xerror"));
+        assert!(cmd2.args.windows(2).any(|p|p[0]=="-loglevel"&&p[1]=="warning"));
         assert!(!arg("-vf").unwrap().contains("fps="));
         assert!(arg("-vf").unwrap().ends_with(&monotonic_pts_filter(1,90000)));
     }

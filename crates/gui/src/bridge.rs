@@ -850,9 +850,12 @@ mod tests {
                     let job=std::sync::Arc::make_mut(&mut app.snapshot[0]);
                     job.phase=phase;
                     job.failure=(phase==Phase::Failed).then(||"test failure".into());
+                    job.recovered_errors=phase==Phase::Published;
                 });
                 assert_eq!(orca_row(0,row.as_mut_ptr(),std::mem::size_of::<Row>()),1);
-                assert_eq!((row.assume_init_read().flags&16)!=0,phase==Phase::Failed);
+                let flags=row.assume_init_read().flags;
+                assert_eq!((flags&16)!=0,phase==Phase::Failed);
+                assert_eq!((flags&32)!=0,phase==Phase::Published);
             }
         }
         shutdown();

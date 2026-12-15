@@ -373,7 +373,7 @@ fn encode_command(
             "-nostdin",
             "-n",
             "-loglevel",
-            "error",
+            if request.policy.skip_recoverable_errors {"warning"} else {"error"},
             "-abort_on",
             "empty_output",
             "-copyts",
@@ -540,7 +540,8 @@ fn finish_encoder(
         return Err(Error::DiskFull);
     }
     if out.status.success() {
-        // At loglevel error, any diagnostic (even unknown or truncated)
+        // In tolerant mode, capture warning-level corrupt-frame diagnostics too.
+        // Any diagnostic (even unknown or truncated)
         // disqualifies the output from automatic source removal.
         if out.stderr.bytes.is_empty() && out.stderr.discarded==0{return Ok(None);}
         let mut diagnostic=stderr.into_owned();
