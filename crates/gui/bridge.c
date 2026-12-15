@@ -32,6 +32,9 @@ extern int32_t orca_archive_delete_count(void);
 extern int32_t orca_frame(char *out, size_t capacity, uint32_t *count);
 extern int32_t orca_taskbar_progress(void);
 extern int32_t orca_row(uint32_t index, orca_job_row *out, size_t capacity);
+typedef struct { uint32_t total,finished,slots,saved,warnings,skipped,failed,cancelled; } orca_queue_summary;
+extern int32_t orca_summary(orca_queue_summary *out,size_t capacity,char *notice,size_t notice_capacity);
+extern int32_t orca_row_matches(uint32_t index,uint32_t filter);
 extern int32_t orca_detail(uint32_t id, uint32_t section, char *out, size_t capacity);
 extern int32_t orca_ui_init(int32_t system_zh);
 extern int32_t orca_set_language(int32_t zh);
@@ -42,10 +45,11 @@ typedef struct { char mib[24],percent[24]; int32_t mode,codec,resolution,fps; } 
 extern int32_t orca_load_settings(orca_settings *out);
 extern int32_t orca_save_settings(const orca_settings *value);
 extern int32_t orca_get_directory(int32_t kind,char *out,size_t cap);
-typedef struct { char retry[12],budget[12],peak[12],vbv[12]; int32_t bpp; } orca_policy;
+typedef struct { char retry[12],budget[12],peak[12],vbv[12]; int32_t bpp,recover; } orca_policy;
 extern int32_t orca_get_policy(orca_policy *out,int32_t defaults);
 extern int32_t orca_get_archive(int32_t *mode,int32_t *same_name);
-extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy,int32_t archive_mode,const char *archive_path,size_t archive_len,int32_t same_name);
+extern int32_t orca_get_retain_review(void);
+extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy,int32_t archive_mode,const char *archive_path,size_t archive_len,int32_t same_name,int32_t retain_review);
 #define DIR_CAP 131072
 #define ORCA_ADVANCED 0x1ff0
 #define ORCA_CLIPBOARD 0x1fe0
@@ -61,7 +65,7 @@ typedef struct {
     char all[DETAIL_CAP * 2];
 } detail_state;
 
-enum { CANCEL = 1, CLEAR_FINISHED, CLEAR_ALL, RESET, ARCHIVE_DELETE };
+enum { CANCEL = 1, CLEAR_FINISHED, CLEAR_ALL, RESET, ARCHIVE_DELETE, REVIEW_REPLACE };
 static const uint32_t edges[] = { 3840, 2560, 1920, 1280 };
 
 typedef struct {
@@ -81,6 +85,9 @@ typedef struct {
     int icon_tried;
     bool confirm_clear_all;
     bool confirm_archive_delete;
+    bool confirm_review_replace;
+    uint32_t review_id;
+    char review_name[1024];
     bool clipboard_pending;
     bool advanced_pending;
     cui_app *advanced_app;
@@ -89,7 +96,7 @@ typedef struct {
     int advanced_error;
     orca_policy policy;
     char output_dir[DIR_CAP],tools_dir[DIR_CAP],archive_dir[DIR_CAP];
-    int32_t archive_mode,archive_same_name;
+    int32_t archive_mode,archive_same_name,retain_review;
     WNDPROC old_proc;
     ITaskbarList3 *taskbar;
     UINT taskbar_created_msg;
@@ -107,6 +114,7 @@ typedef struct {
     ULONGLONG last_row_click_time;
     POINT last_row_click_pos;
     bool row_click_seen;
+    uint32_t result_filter; /* 0 all; 1 saved; 2 warning; 3 skipped; 4 failed; 5 cancelled */
 } window_state;
 
 #include "shell_input.h"
@@ -332,6 +340,19 @@ static void row_click(cui_ctx *ui, window_state *w, uint32_t id) {
         w->last_row_click=id;w->last_row_click_time=now;w->last_row_click_pos=p;
     }
 }
+static void result_filter_button(cui_ctx *ui,window_state *w,uint32_t filter,const char *label,cui_color color){
+    cui_push_id_int(ui,(int)filter);
+    if(cui_button(ui,label,.variant=CUI_BUTTON_GHOST,.size=CUI_SIZE_SM,
+            .selected=w->result_filter==filter,.color=color)){
+        if(w->result_filter!=filter){
+            w->result_filter=filter;
+            w->last_row_click=0;
+            cui_scroll_to(ui,"queue",0);
+            cui_request_redraw(ui);
+        }
+    }
+    cui_pop_id(ui);
+}
 static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect viewport) {
     orca_job_row job;
     if (orca_row(index, &job, sizeof(job)) != 1) {
@@ -352,6 +373,15 @@ static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect
                 cui_request_redraw(ui);
             }
             button_hit=rect_has(cui_last_rect(ui),mouse);
+            if(job.flags&64u){
+                if(cui_button(ui,orca_label(L_REVIEW_REPLACE),.disabled=orca_archive_delete_count()<0)){
+                    window->review_id=job.id;
+                    snprintf(window->review_name,sizeof(window->review_name),"%s",job.name);
+                    window->confirm_review_replace=true;
+                    cui_request_redraw(ui);
+                }
+                button_hit=button_hit||rect_has(cui_last_rect(ui),mouse);
+            }
             if (job.flags & 2u) {
                 if (cui_button(ui, orca_label(L_RESET), .disabled=(job.flags&8u)!=0)) {
                     if (window->detail && window->detail->id == job.id) close_detail(window);
@@ -363,7 +393,9 @@ static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect
             button_hit=button_hit || rect_has(cui_last_rect(ui),mouse);
         }
         if(job.video[0]) cui_text(ui,job.video,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
-        cui_secondary(ui, job.status);
+        if(job.flags&16u){cui_text(ui,job.status,.color=CUI_COLOR_DANGER);}
+        else if(job.flags&32u){cui_text(ui,job.status,.color=CUI_COLOR_WARNING);}
+        else{cui_secondary(ui,job.status);}
         if (job.percent >= 0) {
             /* Keep the original green for strict GPU video processing.
                Warning = CPU/GPU mixture, danger = CPU video route. */
@@ -422,6 +454,7 @@ static int open_advanced(window_state *w) {
     orca_get_policy(&w->policy,0);
     orca_get_directory(2,w->archive_dir,sizeof(w->archive_dir));
     orca_get_archive(&w->archive_mode,&w->archive_same_name);
+    w->retain_review=orca_get_retain_review()==1;
     w->advanced_error=0;
     orca_placement saved;
     cui_window_placement placement={0};
@@ -678,6 +711,13 @@ static void tick_advanced(window_state *window) {
             bool allow_bpp=window->policy.bpp!=0;
             if(cui_checkbox(ui,orca_label(L_BPP),&allow_bpp))window->policy.bpp=allow_bpp?1:0;
             cui_secondary(ui,orca_label(L_BPP_HELP));
+            bool recover=window->policy.recover!=0;
+            if(cui_checkbox(ui,orca_label(L_RECOVER),&recover))window->policy.recover=recover?1:0;
+            cui_secondary(ui,orca_label(L_RECOVER_HELP));
+            cui_separator(ui);
+            bool retain_review=window->retain_review!=0;
+            if(cui_checkbox(ui,orca_label(L_RETAIN_REVIEW),&retain_review))window->retain_review=retain_review?1:0;
+            cui_secondary(ui,orca_label(L_RETAIN_REVIEW_HELP));
             cui_separator(ui);
             cui_text(ui,orca_label(L_ARCHIVE_GROUP),.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
             const char *archive_dirs[]={orca_label(L_ARCHIVE_GLOBAL),orca_label(L_ARCHIVE_SOURCE),orca_label(L_ARCHIVE_CUSTOM)};
@@ -700,13 +740,13 @@ static void tick_advanced(window_state *window) {
                 if(cui_button(ui,orca_label(L_DEFAULTS))) {
                     orca_get_policy(&window->policy,1);
                     window->output_dir[0]=0;window->tools_dir[0]=0;window->archive_dir[0]=0;
-                    window->archive_mode=1;window->archive_same_name=0;
+                    window->archive_mode=1;window->archive_same_name=0;window->retain_review=1;
                     window->advanced_error=0;
                     cui_request_redraw(ui);
                 }
                 if(cui_button(ui,orca_label(L_CANCEL)))cui_app_quit(window->advanced_app);
                 if(cui_button(ui,orca_label(L_SAVE),.variant=CUI_BUTTON_PRIMARY)) {
-                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy,window->archive_mode,window->archive_dir,strlen(window->archive_dir),window->archive_same_name);
+                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy,window->archive_mode,window->archive_dir,strlen(window->archive_dir),window->archive_same_name,window->retain_review);
                     if(result==1){cui_request_redraw(cui_app_ui(window->main_app));cui_app_quit(window->advanced_app);}
                     else window->advanced_error=result==2?2:result==3?3:1;
                 }
@@ -746,12 +786,16 @@ static void frame(cui_ctx *ui, void *user) {
     uint32_t count = 0;
     char status[768] = {0};
     int busy = orca_frame(status, sizeof(status), &count);
+    orca_queue_summary summary={0};
+    char notice[768]={0};
+    if(busy>=0&&orca_summary(&summary,sizeof(summary),notice,sizeof(notice))!=1)busy=-1;
+    if(!count)window->result_filter=0;
     // The timer is authoritative, including minimized windows. The main
     // frame supplies a fallback when SetTimer is unavailable.
     if(window->old_proc&&busy>=0&&!window->taskbar_timer)taskbar_tick(window);
     if(FAILED(window->taskbar_error)){
-        size_t used=strlen(status);
-        if(used<sizeof(status))snprintf(status+used,sizeof(status)-used," | Taskbar HRESULT 0x%08lX",(unsigned long)window->taskbar_error);
+        size_t used=strlen(notice);
+        if(used<sizeof(notice))snprintf(notice+used,sizeof(notice)-used," | Taskbar HRESULT 0x%08lX",(unsigned long)window->taskbar_error);
     }
     int delete_count=orca_archive_delete_count();
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 20, .gap = 12,
@@ -803,10 +847,36 @@ static void frame(cui_ctx *ui, void *user) {
         cui_rect viewport=cui_get_rect(ui,cui_make_id(ui,"queue"));
         window->row_click_seen=false;
         cui_scroll(ui, .id = "queue", .width = CUI_FILL, .height = CUI_FILL, .gap = 8) {
-            for (uint32_t i = 0; i < count; ++i) draw_job(ui, window, i,viewport);
+            uint32_t visible=0;
+            for (uint32_t i = 0; i < count; ++i){
+                int match=orca_row_matches(i,window->result_filter);
+                if(match<0){window->callback_error=1;continue;}
+                if(match){draw_job(ui,window,i,viewport);++visible;}
+            }
+            if(window->result_filter&&!visible)cui_secondary(ui,orca_label(L_FILTER_EMPTY));
         }
         if(cui_mouse_clicked(ui,CUI_MOUSE_LEFT) && !window->row_click_seen) window->last_row_click=0;
-        cui_text(ui, busy < 0 || window->callback_error ? orca_label(L_QUEUE_ERROR) : status, .width = CUI_FILL);
+        if(busy<0||window->callback_error)cui_text(ui,orca_label(L_QUEUE_ERROR),.width=CUI_FILL,.color=CUI_COLOR_DANGER);
+        else{
+            char label[96];
+            cui_row(ui,.width=CUI_FILL,.gap=2){
+                snprintf(label,sizeof(label),orca_label(L_FILTER_ALL),summary.finished,summary.total);
+                result_filter_button(ui,window,0,label,CUI_COLOR_FOREGROUND);
+                snprintf(label,sizeof(label),orca_label(L_FILTER_SLOTS),summary.slots);
+                cui_text(ui,label,.color=CUI_COLOR_TEXT_SECONDARY);
+                snprintf(label,sizeof(label),orca_label(L_FILTER_SAVED),summary.saved);
+                result_filter_button(ui,window,1,label,CUI_COLOR_SUCCESS);
+                snprintf(label,sizeof(label),orca_label(L_FILTER_WARNING),summary.warnings);
+                result_filter_button(ui,window,2,label,CUI_COLOR_WARNING);
+                snprintf(label,sizeof(label),orca_label(L_FILTER_SKIPPED),summary.skipped);
+                result_filter_button(ui,window,3,label,CUI_COLOR_INFO);
+                snprintf(label,sizeof(label),orca_label(L_FILTER_FAILED),summary.failed);
+                result_filter_button(ui,window,4,label,CUI_COLOR_DANGER);
+                snprintf(label,sizeof(label),orca_label(L_FILTER_CANCELLED),summary.cancelled);
+                result_filter_button(ui,window,5,label,CUI_COLOR_TEXT_MUTED);
+            }
+            if(notice[0])cui_text(ui,notice,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
+        }
         cui_row(ui, .width = CUI_FILL, .gap = 8) {
             if (cui_button(ui, orca_label(L_START), .variant = CUI_BUTTON_PRIMARY, .disabled = !count||delete_count<0)) {
                 const char *value = window->target_mode == 0 ? window->mib : window->percent;
@@ -830,6 +900,18 @@ static void frame(cui_ctx *ui, void *user) {
             if(window->target_mode==2||delete_count!=0){
                 if(cui_button(ui,orca_label(L_ARCHIVE_DELETE),.disabled=delete_count<=0)){
                     window->confirm_archive_delete=true;cui_request_redraw(ui);
+                }
+            }
+        }
+    }
+    if(window->confirm_review_replace){
+        cui_dialog(ui,orca_label(L_REVIEW_REPLACE),&window->confirm_review_replace,.width=560,.description=orca_label(L_REVIEW_CONFIRM)){
+            cui_text(ui,window->review_name,.width=CUI_FILL);
+            cui_text(ui,orca_label(L_REVIEW_WARNING),.width=CUI_FILL);
+            cui_dialog_footer(ui){
+                if(cui_button(ui,orca_label(L_KEEP))){window->confirm_review_replace=false;cui_request_redraw(ui);}
+                if(cui_button(ui,orca_label(L_REVIEW_REPLACE),.variant=CUI_BUTTON_PRIMARY)){
+                    window->confirm_review_replace=false;action(ui,window,REVIEW_REPLACE,window->review_id);
                 }
             }
         }
@@ -878,6 +960,11 @@ static cui_app_desc description(void) {
 }
 
 void orca_shell_shutdown(void) { shell_stop(); }
+void orca_review_save_error(void){
+    wchar_t message[512]={0};
+    MultiByteToWideChar(CP_UTF8,0,orca_label(L_RETAIN_REVIEW_ERROR),-1,message,512);
+    MessageBoxW(NULL,message,L"dotOrcA",MB_OK|MB_ICONERROR);
+}
 
 int orca_cui_run(void) {
     int launch = shell_start(1);
@@ -1000,6 +1087,13 @@ int orca_cui_self_test(void) {
     result = 13;
     if (orca_action(CANCEL, b.id) != 1 || orca_frame(status, sizeof(status), &count) < 0 ||
         !strstr(status, "1 cancelled") || orca_row(1,&b,sizeof(b)) != 1 || !(b.flags & 4u)) goto done;
+    orca_queue_summary test_summary={0};char test_notice[768]={0};
+    if(orca_summary(&test_summary,sizeof(test_summary),test_notice,sizeof(test_notice))!=1||test_summary.total!=2||test_summary.cancelled!=1||test_summary.finished!=1||orca_row_matches(0,5)!=0||orca_row_matches(1,5)!=1||orca_row_matches(0,0)!=1)goto done;
+    window.result_filter=5;
+    if(!cui_app_frame(app))goto done;
+    frame(ui,&window);
+    if(window.result_filter!=5)goto done;
+    window.result_filter=0;
     if (orca_action(CLEAR_FINISHED, 0) != 1 || orca_frame(status, sizeof(status), &count) < 0 ||
         count != 1) goto done;
     result = 16;

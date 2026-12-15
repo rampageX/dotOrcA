@@ -8,15 +8,98 @@ pub(crate) fn video(info:&MediaInfo)->Option<&Stream>{
 fn integer(v:&serde_json::Value)->Option<u64>{
     v.as_u64().or_else(||v.as_str()?.parse().ok()).filter(|&n|n>0)
 }
+// Only known AV1-compatible archive containers. QuickTime MOV with AV1
+// is deliberately routed to Matroska, rather than assuming player support.
+pub(crate) fn extension(path:&Path,format:Option<&str>)->&'static str{
+    let mp4=path.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case("mp4"));
+    if mp4 && format.is_none_or(|f|f.split(',').any(|x|x=="mp4")){"MP4"}else{"MKV"}
+}
 fn subtitle(s:&Stream)->bool{
     s.index.is_some()&&matches!(s.codec.as_deref(),Some("subrip"|"ass"|"ssa"|"mov_text"|"webvtt"|"text"))
 }
-pub(crate) fn skip_reason(info:&MediaInfo)->Result<Option<&'static str>,budget::Error>{
+// ISO BMFF RTP hint tracks describe packetization of existing media,
+// not independent audiovisual content. Only the exact data/fourcc pair
+// is exempt; similar names, other data, and attached pictures are not.
+pub(crate) fn is_rtp_hint(s:&Stream)->bool{
+    s.kind.as_deref()==Some("data")&&s.raw["codec_tag_string"].as_str()==Some("rtp ")
+}
+pub(crate) fn cover(s:&Stream)->bool{
+    s.kind.as_deref()==Some("video")&&s.attached_picture&&s.index.is_some()&&matches!(s.codec.as_deref(),Some("png"|"mjpeg"))
+}
+fn mp4_cover(info:&MediaInfo,s:&Stream)->bool{
+    cover(s)&&extension(&info.path,info.format.as_deref())=="MP4"&&info.streams.iter().filter(|s|s.attached_picture).count()==1
+}
+pub(crate) fn chapter_track(info:&MediaInfo)->Option<u64>{
+    if !info.format.as_deref().is_some_and(|s|s.split(',').any(|x|x=="mp4"))||chapters(info)==0{return None;}
+    let mut candidates=info.streams.iter().filter(|s|s.kind.as_deref()==Some("data")&&s.codec.as_deref()==Some("bin_data")&&s.raw["codec_tag_string"].as_str()==Some("text"));
+    let s=candidates.next()?;if candidates.next().is_some(){return None;}
+    if integer(&s.raw["nb_frames"])?!=chapters(info) as u64{return None;}
+    let raw=s.raw["id"].as_str()?;
+    let id=if let Some(hex)=raw.strip_prefix("0x"){u32::from_str_radix(hex,16).ok()?}else{raw.parse::<u32>().ok()?};
+    if id==0||!chapter_refs::exact(&info.path,id){return None;}
+    s.index
+}
+mod chapter_refs{
+    use std::{fs::File,io::{self,Read,Seek,SeekFrom},path::Path};
+    fn invalid()->io::Error{io::Error::other("Invalid MP4 box")}
+    fn scan(f:&mut File,mut at:u64,end:u64,depth:usize,budget:&mut usize,ids:&mut Vec<u32>)->io::Result<()>{
+        while at<end{
+            if *budget==0||end-at<8{return Err(invalid());}*budget-=1;
+            f.seek(SeekFrom::Start(at))?;let mut header=[0u8;8];f.read_exact(&mut header)?;
+            let size=u64::from(u32::from_be_bytes(header[..4].try_into().unwrap()));
+            let kind=&header[4..];let mut offset=8;
+            let size=match size{0=>end-at,1=>{if end-at<16{return Err(invalid());}let mut b=[0;8];f.read_exact(&mut b)?;offset=16;u64::from_be_bytes(b)},n=>n};
+            if size<offset||size>end-at{return Err(invalid());}
+            let next=at+size;
+            if (depth==0&&kind==b"moov")||(depth==1&&kind==b"trak")||(depth==2&&kind==b"tref"){
+                scan(f,at+offset,next,depth+1,budget,ids)?;
+            }else if depth==3&&kind==b"chap"{
+                let payload=size-offset;
+                if payload==0||payload%4!=0||payload>256{return Err(invalid());}
+                for _ in 0..payload/4{let mut b=[0;4];f.read_exact(&mut b)?;ids.push(u32::from_be_bytes(b));if ids.len()>256{return Err(invalid());}}
+            }
+            at=next;
+        }
+        Ok(())
+    }
+    pub(super) fn exact(path:&Path,id:u32)->bool{
+        let Ok(mut f)=File::open(path)else{return false;};let Ok(m)=f.metadata()else{return false;};
+        let mut ids=Vec::new();let mut budget=4096;
+        scan(&mut f,0,m.len(),0,&mut budget,&mut ids).is_ok()&&!ids.is_empty()&&ids.iter().all(|&n|n==id)
+    }
+    #[cfg(test)]
+    #[test] fn only_tref_chap_is_evidence(){
+        fn atom(kind:&[u8;4],payload:&[u8])->Vec<u8>{let mut b=((payload.len()+8) as u32).to_be_bytes().to_vec();b.extend(kind);b.extend(payload);b}
+        let p=std::env::temp_dir().join(format!("orca-chap-{}.mp4",std::process::id()));
+        let b=atom(b"moov",&atom(b"trak",&atom(b"tref",&atom(b"chap",&3u32.to_be_bytes()))));
+        std::fs::write(&p,b).unwrap();assert!(exact(&p,3));assert!(!exact(&p,4));
+        std::fs::write(&p,atom(b"mdat",&atom(b"chap",&3u32.to_be_bytes()))).unwrap();assert!(!exact(&p,3));
+        std::fs::remove_file(p).unwrap();
+    }
+}
+pub(crate) fn unsupported_tracks(info:&MediaInfo)->impl Iterator<Item=&Stream>{
+    let main=video(info);let chapter=chapter_track(info);
+    info.streams.iter().filter(move |s|!match s.kind.as_deref(){
+        Some("video")=>main.is_some_and(|v|std::ptr::eq(*s,v))||mp4_cover(info,s),
+        Some("audio")=>true,
+        Some("subtitle")=>subtitle(s),
+        Some("data")=>is_rtp_hint(s)||chapter.is_some()&&s.index==chapter,
+        _=>false,
+    })
+}
+pub(crate) fn track_description(s:&Stream)->String{
+    let clean=|v:&str|v.chars().filter(|c|!c.is_control()).take(48).collect::<String>();
+    let index=s.index.map_or_else(||"?".into(),|n|n.to_string());
+    let kind=clean(s.kind.as_deref().unwrap_or("unknown"));
+    let codec=clean(s.codec.as_deref().unwrap_or("unknown"));
+    let tag=clean(s.raw["codec_tag_string"].as_str().unwrap_or("unknown"));
+    let attached=if s.attached_picture{"; attached_pic=1"}else{""};
+    format!("#{index} {kind}/{codec} [tag={tag:?}{attached}]")
+}
+pub(crate) fn skip_reason(info:&MediaInfo,max_long_edge:u32,frame_limit:budget::FrameLimit)->Result<Option<&'static str>,budget::Error>{
     let v=video(info).ok_or(budget::Error::UnsupportedStreams)?;
     if v.codec.as_deref()==Some("av1"){return Ok(Some(text::en(Msg::ArchiveAlreadyAv1)));}
-    let rate=v.avg_rate.ok_or(budget::Error::UnknownGeometry)?;
-    let threshold=budget::archive_bitrate(v.width.ok_or(budget::Error::UnknownGeometry)?,
-        v.height.ok_or(budget::Error::UnknownGeometry)?,rate)?;
+    let threshold=budget::archive_target_bitrate(v,max_long_edge,frame_limit)?;
     // Unknown stream rate: file average is an upper bound, not an exact video rate.
     let avg=integer(&v.raw["bit_rate"]).or_else(||{
         let bytes=info.size_bytes?;
@@ -24,34 +107,63 @@ pub(crate) fn skip_reason(info:&MediaInfo)->Result<Option<&'static str>,budget::
         u64::try_from((u128::from(bytes)*8_000_000).div_ceil(u128::from(duration))).ok()
     }).ok_or(budget::Error::UnknownDuration)?;
     if avg<=threshold{return Ok(Some(text::en(Msg::ArchiveLowRate)));}
-    let supported=info.streams.iter().all(|s|match s.kind.as_deref(){
-        Some("video")=>std::ptr::eq(s,v),
-        Some("audio")=>true,
-        Some("subtitle")=>subtitle(s),
-        _=>false,
-    });
-    if !supported{return Ok(Some(text::en(Msg::ArchiveExtraStreams)));}
+    if unsupported_tracks(info).next().is_some(){return Ok(Some(text::en(Msg::ArchiveExtraStreams)));}
     Ok(None)
 }
 fn close_duration(a:u64,b:u64)->bool{a.abs_diff(b)<=(a/100).clamp(250_000,1_000_000)}
+// Matroska generally exposes per-stream durations as DURATION tags.
+fn stream_duration(s:&Stream)->Option<u64>{
+    s.duration_us.or_else(||{
+        let tag=s.raw["tags"].as_object()?.iter().find(|(k,_)|k.eq_ignore_ascii_case("duration"))?.1.as_str()?;
+        let mut parts=tag.split(':');
+        let hours=parts.next()?.parse::<u64>().ok()?;
+        let minutes=parts.next()?.parse::<u64>().ok()?;
+        let seconds=parts.next()?.parse::<f64>().ok()?;
+        if parts.next().is_some()||minutes>=60||!seconds.is_finite()||!(0.0..60.0).contains(&seconds){return None;}
+        hours.checked_mul(3600)?.checked_add(minutes*60)?.checked_mul(1_000_000)?.checked_add((seconds*1_000_000.0).round() as u64)
+    })
+}
 fn chapters(info:&MediaInfo)->usize{info.raw["chapters"].as_array().map_or(0,Vec::len)}
+pub(crate) fn output_issue(input:&MediaInfo,output:&MediaInfo,plan:&Plan<'_>)->Option<String>{
+    let Some(v)=video(output) else{return Some("Missing video stream".into());};
+    let codec=match plan.codec{budget::Codec::Av1=>"av1",budget::Codec::Hevc=>"hevc",budget::Codec::H264=>"h264"};
+    let count=|m:&MediaInfo,k:&str|m.streams.iter().filter(|s|s.kind.as_deref()==Some(k)).count();
+    let videos=output.streams.iter().filter(|s|s.kind.as_deref()==Some("video")&&!s.attached_picture).count();
+    if videos!=1||v.codec.as_deref()!=Some(codec)||v.width!=Some(plan.width)||v.height!=Some(plan.height)||v.bit_depth!=plan.output_depth(){
+        return Some(format!("Video mismatch: codec={:?}, size={:?}x{:?}, depth={:?}, tracks={}; expected {codec}, {}x{}, {:?}, 1 track",v.codec,v.width,v.height,v.bit_depth,videos,plan.width,plan.height,plan.output_depth()));
+    }
+    let Some(duration)=output.duration_us else{return Some("Missing output container duration".into());};
+    if !close_duration(plan.duration_us,duration){return Some(format!("Container duration mismatch: expected {} us, actual {} us",plan.duration_us,duration));}
+    if let Some((x,y))=stream_duration(plan.source).zip(stream_duration(v)){if !close_duration(x,y){return Some(format!("Video duration mismatch: expected {x} us, actual {y} us"));}}
+    let audio=|m:&MediaInfo|m.streams.iter().filter(|s|s.kind.as_deref()==Some("audio")).map(|s|(s.channels,stream_duration(s))).collect::<Vec<_>>();
+    let a=audio(input);let b=audio(output);
+    if a.len()!=b.len(){return Some(format!("Audio track count: expected {}, actual {}",a.len(),b.len()));}
+    for (i,(a,b)) in a.iter().zip(&b).enumerate(){
+        if a.0!=b.0||a.1.zip(b.1).is_some_and(|(x,y)|!close_duration(x,y)){return Some(format!("Audio #{i} mismatch: expected {a:?}, actual {b:?} (channels, duration_us)"));}
+    }
+    let subs=input.streams.iter().filter(|s|s.kind.as_deref()==Some("subtitle")&&subtitle(s)).count();
+    if subs!=count(output,"subtitle"){return Some(format!("Subtitle track count: expected {subs}, actual {}",count(output,"subtitle")));}
+    if plan.archive{
+        let covers=|m:&MediaInfo|m.streams.iter().filter(|s|s.attached_picture).map(|s|(s.codec.clone(),s.width,s.height)).collect::<Vec<_>>();
+        if covers(input)!=covers(output){return Some("Attached cover mismatch (count, codec or dimensions)".into());}
+        if chapters(input)!=chapters(output){return Some(format!("Chapter count: expected {}, actual {}",chapters(input),chapters(output)));}
+        if let Some(a)=input.raw["chapters"].as_array(){
+            if let Some(b)=output.raw["chapters"].as_array(){
+                for (i,(x,y)) in a.iter().zip(b).enumerate(){
+                    let same_time=|key:&str|x[key].as_str().and_then(|s|s.parse::<f64>().ok()).zip(y[key].as_str().and_then(|s|s.parse::<f64>().ok())).is_some_and(|(a,b)|(a-b).abs()<=0.1);
+                    if x["tags"]["title"]!=y["tags"]["title"]||!same_time("start_time")||!same_time("end_time"){return Some(format!("Chapter #{} mismatch: expected {}..{} title={}, actual {}..{} title={}",i+1,x["start_time"],x["end_time"],x["tags"]["title"],y["start_time"],y["end_time"],y["tags"]["title"]));}
+                }
+            }
+        }
+    }
+    None
+}
 pub(crate) fn valid_output(input:&MediaInfo,output:&MediaInfo,plan:&Plan<'_>)->bool{
-    let Some(v)=video(output) else{return false;};
-    if v.codec.as_deref()!=Some("av1")||v.width!=Some(plan.width)||v.height!=Some(plan.height)
-        ||v.bit_depth!=plan.output_depth()||output.streams.iter().filter(|s|s.kind.as_deref()==Some("video")&&!s.attached_picture).count()!=1{return false;}
-    let Some(duration)=output.duration_us else{return false;};
-    if !close_duration(plan.duration_us,duration){return false;}
-    if let Some((a,b))=plan.source.duration_us.zip(v.duration_us){if !close_duration(a,b){return false;}}
-    let a:Vec<_>=input.streams.iter().filter(|s|s.kind.as_deref()==Some("audio")).collect();
-    let b:Vec<_>=output.streams.iter().filter(|s|s.kind.as_deref()==Some("audio")).collect();
-    a.len()==b.len()&&a.iter().zip(b).all(|(a,b)|a.channels==b.channels&&
-        a.duration_us.zip(b.duration_us).is_none_or(|(x,y)|close_duration(x,y)))&&
-        input.streams.iter().filter(|s|s.kind.as_deref()==Some("subtitle")).count()==
-        output.streams.iter().filter(|s|s.kind.as_deref()==Some("subtitle")).count()&&chapters(input)==chapters(output)
+    output_issue(input,output,plan).is_none()
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) struct Stamp{volume:u32,index:u64,length:u64,created:u64,modified:u64}
-#[derive(Clone,Copy,Debug)]
+pub(crate) struct Stamp{pub(crate) volume:u32,pub(crate) index:u64,pub(crate) length:u64,pub(crate) created:u64,pub(crate) modified:u64}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct Receipt{pub source:Stamp,pub output:Stamp}
 #[derive(Debug,Default)]
 pub(crate) struct CommitOutcome{pub original_deleted:bool,pub original_replaced:bool,pub warning:Option<String>}
@@ -195,6 +307,11 @@ mod native{
         }
     }
 
+    pub(super) fn remove_temp(path:&Path,stamp:Stamp)->io::Result<()>{
+        let file=open(path,0x10080,1)?;
+        if info(&file)?!=stamp{return Err(io::Error::other("Temporary file identity changed"));}
+        dispose(&file)?;drop(file);Ok(())
+    }
     pub(super) fn remove(source:&Path,output:&Path,receipt:Receipt)->io::Result<()>{
         // Hold both files against write, rename or deletion.
         let out=open(output,0x80,1)?;
@@ -207,6 +324,14 @@ mod native{
 pub(crate) fn stamp(path:&Path)->io::Result<Stamp>{
     #[cfg(windows)]{native::stamp(path)}
     #[cfg(not(windows))]{let _=path;Err(io::Error::new(io::ErrorKind::Unsupported,"Windows file identity required"))}
+}
+pub(crate) fn remove_temp_checked(path:&Path,stamp:Stamp)->io::Result<()>{
+    let name=path.file_stem().and_then(|s|s.to_str()).unwrap_or("");
+    let dir=path.parent().and_then(|p|p.file_name()).and_then(|s|s.to_str()).unwrap_or("");
+    let valid_dir=dir.strip_prefix(".dotorca-").and_then(|s|s.split_once('-')).is_some_and(|(a,b)|a.parse::<u32>().is_ok()&&b.parse::<u64>().is_ok());
+    if !valid_dir||!matches!(name,"encoded"|"repaired"){return Err(io::Error::other("Not a task staging file"));}
+    #[cfg(windows)]{native::remove_temp(path,stamp)}
+    #[cfg(not(windows))]{let _=stamp;Err(io::Error::other("Windows handle deletion required"))}
 }
 pub(crate) fn remove_checked(source:&Path,output:&Path,receipt:Receipt)->io::Result<()>{
     #[cfg(windows)]{native::remove(source,output,receipt)}
@@ -229,14 +354,74 @@ mod tests{
     }
     #[test]
     fn skip_already_av1_and_low_bpp(){
-        assert_eq!(skip_reason(&media("av1",9_000_000)).unwrap(),Some(text::en(Msg::ArchiveAlreadyAv1)));
-        assert_eq!(skip_reason(&media("h264",2_488_320)).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
-        assert_eq!(skip_reason(&media("h264",2_488_321)).unwrap(),None);
+        assert_eq!(skip_reason(&media("av1",9_000_000),1920,budget::FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveAlreadyAv1)));
+        assert_eq!(skip_reason(&media("h264",2_488_320),1920,budget::FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
+        assert_eq!(skip_reason(&media("h264",2_488_321),1920,budget::FrameLimit::Original).unwrap(),None);
         let mut m=media("h264",3_000_000);m.streams[0].raw["bit_rate"]=serde_json::Value::Null;
-        assert_eq!(skip_reason(&m).unwrap(),None);
-        m.size_bytes=Some(10_000_000);assert_eq!(skip_reason(&m).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
+        assert_eq!(skip_reason(&m,1920,budget::FrameLimit::Original).unwrap(),None);
+        m.size_bytes=Some(10_000_000);assert_eq!(skip_reason(&m,1920,budget::FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
         let mut m=media("h264",8_000_000);let mut other=m.streams[0].clone();other.index=Some(2);m.streams.push(other);
-        assert_eq!(skip_reason(&m).unwrap(),Some(text::en(Msg::ArchiveExtraStreams)));
+        assert_eq!(skip_reason(&m,1920,budget::FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveExtraStreams)));
+    }
+    #[test]
+    fn archive_admission_uses_actual_output_geometry_and_cadence(){
+        use budget::FrameLimit;
+        use crate::media::Rational;
+        let mut m=media("hevc",15_412_000);
+        m.size_bytes=Some(120_000_000);
+        m.streams[0].width=Some(3840);m.streams[0].height=Some(2160);
+        let rate=Rational{numerator:60000,denominator:1001};
+        m.streams[0].avg_rate=Some(rate);m.streams[0].nominal_rate=Some(rate);
+        assert_eq!(skip_reason(&m,3840,FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
+        assert_eq!(skip_reason(&m,1920,FrameLimit::Original).unwrap(),None);
+        let plan=budget::archive_plan(&m,1920,FrameLimit::Original).unwrap();
+        assert_eq!((plan.width,plan.height,plan.video_bps),(1920,1080,4_971_669));
+        assert_eq!(skip_reason(&m,3840,FrameLimit::Fps30).unwrap(),None);
+        let plan=budget::archive_plan(&m,1920,FrameLimit::Fps30).unwrap();
+        assert_eq!(plan.video_bps,2_485_835);
+        m.streams[0].raw["bit_rate"]=json!(3_000_000);
+        assert_eq!(skip_reason(&m,1920,FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
+        assert_eq!(skip_reason(&m,1920,FrameLimit::Fps30).unwrap(),None);
+        m.streams[0].raw["bit_rate"]=json!(2_485_835);
+        assert_eq!(skip_reason(&m,1920,FrameLimit::Fps30).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
+        m.streams[0].width=Some(1920);m.streams[0].height=Some(1080);
+        m.streams[0].avg_rate=Some(Rational{numerator:30000,denominator:1001});
+        m.streams[0].nominal_rate=m.streams[0].avg_rate;
+        m.streams[0].raw["field_order"]=json!("tt");
+        m.streams[0].raw["bit_rate"]=json!(3_000_000);
+        assert_eq!(skip_reason(&m,1920,FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveLowRate)));
+        assert_eq!(skip_reason(&m,1920,FrameLimit::Fps30).unwrap(),None);
+        assert_eq!(budget::archive_plan(&m,1920,FrameLimit::Fps30).unwrap().video_bps,2_485_835);
+        m.streams[0].codec=Some("av1".into());
+        assert_eq!(skip_reason(&m,1280,FrameLimit::Fps24).unwrap(),Some(text::en(Msg::ArchiveAlreadyAv1)));
+    }
+    #[test]
+    fn rtp_hint_and_verified_chapter_track_exceptions(){
+        let mut m=media("h264",5_991_303);
+        let mut hint=m.streams[1].clone();
+        hint.kind=Some("data".into());hint.codec=None;hint.index=Some(2);
+        hint.raw=json!({"codec_type":"data","codec_tag_string":"rtp ","tags":{"handler_name":"GPAC ISO Hint Handler"}});
+        m.streams.push(hint.clone());
+        hint.index=Some(3);m.streams.push(hint.clone());
+        assert_eq!(skip_reason(&m,1920,budget::FrameLimit::Original).unwrap(),None);
+        assert_eq!(m.streams.iter().filter(|s|is_rtp_hint(s)).count(),2);
+        assert_eq!(track_description(&hint),"#3 data/unknown [tag=\"rtp \"]");
+        let plan=budget::archive_plan(&m,1920,budget::FrameLimit::Original).unwrap();
+        assert_eq!(plan.audio_bps.len(),1);
+        let mut out=media("av1",2_488_320);out.streams[0].bit_depth=Some(10);
+        assert!(valid_output(&m,&out,&plan));
+        out.streams.pop();assert!(!valid_output(&m,&out,&plan));
+        for tag in ["tmcd","bin ","rtp","RTP ",""]{
+            let mut unknown=hint.clone();unknown.raw["codec_tag_string"]=json!(tag);
+            m.streams.push(unknown);
+            assert_eq!(skip_reason(&m,1920,budget::FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveExtraStreams)));
+            assert_eq!(unsupported_tracks(&m).count(),1);
+            m.streams.pop();
+        }
+        let mut cover=m.streams[0].clone();cover.index=Some(4);cover.codec=Some("mjpeg".into());cover.attached_picture=true;
+        m.streams.push(cover);
+        assert_eq!(skip_reason(&m,1920,budget::FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveExtraStreams)));
+        assert!(track_description(unsupported_tracks(&m).next().unwrap()).contains("attached_pic=1"));
     }
     #[test]
     fn rejects_incomplete_output(){

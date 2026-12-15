@@ -180,14 +180,21 @@ pub struct Job {
     pub phase: Phase,
     pub encoder: Option<&'static str>,
     pub progress_percent: Option<u8>,
+    pub repairing: bool,
     pub video_acceleration: VideoAcceleration,
     pub speed: Option<f64>,
+    pub eta_seconds: Option<u64>,
     pub output: Option<PathBuf>,
     pub bytes: Option<u64>,
     pub elapsed: Option<Duration>,
     pub selection: Option<Selection>,
     pub detail: Vec<String>,
     pub encoder_error: Option<String>,
+    pub recovery_diagnostic: Option<String>,
+    pub retained_outputs: Vec<PathBuf>,
+    pub recovered_errors: bool,
+    /// Historical review rows are terminal and are not current taskbar work.
+    pub restored: bool,
     pub retries: u32,
     pub source_info: Option<String>,
     pub target_info: Option<String>,
@@ -195,13 +202,24 @@ pub struct Job {
     pub failure: Option<String>,
     pub destination: Option<PathBuf>,
     pub skip_reason: Option<&'static str>,
+    pub archive_skip_detail: Option<String>,
     archive_receipt: Option<crate::archive::Receipt>,
+    review_receipt: Option<crate::archive::Receipt>,
+    retained_stamps: Vec<(PathBuf,crate::archive::Stamp)>,
+    manual_confirmed: bool,
     pub source_deleted:bool,
     pub archive_delete_error:Option<String>,
 }
 
 impl Job {
-    pub fn archive_delete_ready(&self)->bool{self.phase==Phase::Published&&!self.source_deleted&&self.archive_receipt.is_some()&&self.output.is_some()&&self.settings.is_some_and(|s|s.target()==Target::Archive)}
+    pub fn manual_confirmed(&self)->bool{self.manual_confirmed}
+    pub fn warning_replace_ready(&self)->bool{
+        self.phase==Phase::Published&&self.recovered_errors&&!self.source_deleted
+            &&self.settings.is_some_and(|s|s.target()==Target::Archive)
+            &&self.output.as_ref().and_then(|p|p.file_stem()).is_some_and(|s|s.to_string_lossy().ends_with("_WARN"))
+            &&self.bytes.zip(self.source_bytes).is_some_and(|(b,a)|b>0&&b<a)
+    }
+    pub fn archive_delete_ready(&self)->bool{self.phase==Phase::Published&&!self.recovered_errors&&!self.source_deleted&&self.archive_receipt.is_some()&&self.output.is_some()&&self.settings.is_some_and(|s|s.target()==Target::Archive)}
     fn waiting(id: u32, source: &Path) -> Self {
         Self {
             id,
@@ -217,14 +235,20 @@ impl Job {
             phase: Phase::Waiting,
             encoder: None,
             progress_percent: None,
+            repairing:false,
             video_acceleration: VideoAcceleration::Unknown,
             speed: None,
+            eta_seconds:None,
             output: None,
             bytes: None,
             elapsed: None,
             selection: None,
             detail: Vec::new(),
             encoder_error: None,
+            recovery_diagnostic:None,
+            retained_outputs:Vec::new(),
+            recovered_errors:false,
+            restored:false,
             retries: 0,
             source_info: None,
             target_info: None,
@@ -232,7 +256,11 @@ impl Job {
             failure: None,
             destination: None,
             skip_reason: None,
+            archive_skip_detail:None,
             archive_receipt:None,
+            review_receipt:None,
+            retained_stamps:Vec::new(),
+            manual_confirmed:false,
             source_deleted:false,
             archive_delete_error:None,
         }
@@ -255,6 +283,7 @@ struct State {
     log_sender: Option<mpsc::SyncSender<Arc<Job>>>,
     log_error: Option<String>,
     archive_pending:Option<Vec<Arc<Job>>>,
+    warning_pending:Option<(Arc<Job>,PathBuf)>,
     archive_deleting:bool,
     archive_notice:Option<String>,
 }
@@ -451,6 +480,17 @@ impl Queue {
         self.shared.ready.notify_all();
         Ok(())
     }
+    pub fn confirm_warning(&self,id:u32,ffprobe:PathBuf)->Result<(),&'static str>{
+        let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        if !archive_idle(&state){return Err(text::en(Msg::ArchiveQueueBusy));}
+        let job=state.entries.iter().find(|e|e.view.id==id&&e.view.warning_replace_ready())
+            .map(|e|Arc::clone(&e.view)).ok_or(text::en(Msg::ReviewUnavailable))?;
+        state.archive_deleting=true;
+        state.archive_notice=Some(text::en(Msg::ReviewReplacing).into());
+        state.warning_pending=Some((job,ffprobe));
+        self.shared.ready.notify_all();
+        Ok(())
+    }
     pub fn log_error(&self) -> Option<String> {
         self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).log_error.clone()
     }
@@ -506,7 +546,10 @@ impl Queue {
 
     /// Called after the window closes. Running subprocesses are cancelled and
     /// reaped and any publication already committed is allowed to finish.
-    pub fn shutdown(self) {
+    pub fn shutdown(self) { let _=self.shutdown_snapshot(); }
+
+    /// Snapshot after workers finish cancellation/publication, not before.
+    pub fn shutdown_snapshot(self) -> Vec<Arc<Job>> {
         {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.closing = true;
@@ -521,8 +564,33 @@ impl Queue {
         // Drain the bounded session log queue after all encoders have exited.
         self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).log_sender.take();
         if let Some(logger)=self.logger { let _=logger.join(); }
+        let state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        if state.clearing{Vec::new()}else{state.entries.iter().map(|e|Arc::clone(&e.view)).collect()}
+    }
+
+    /// Restored entries are review-only terminal rows, with fresh identities.
+    /// No filesystem probe or encoder runs and no deletion receipt is restored.
+    pub fn restore_review(&self,raw:&[u8])->io::Result<usize>{
+        let jobs=review::decode(raw)?;
+        let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        if state.closing||state.clearing||state.entries.len()+jobs.len()>CAPACITY{
+            return Err(io::Error::other("Cannot restore review queue"));
+        }
+        let count=jobs.len();
+        state.next.checked_add(count as u32).ok_or_else(||io::Error::other("Review ID exhaustion"))?;
+        for mut job in jobs{
+            state.next+=1;
+            job.id=state.next;
+            state.entries.push(Entry{view:Arc::new(job),cancel:Arc::new(AtomicBool::new(false))});
+        }
+        Ok(count)
     }
 }
+
+/// Versioned JSON review snapshot; never serializes source-deletion credentials.
+pub fn review_snapshot(jobs:&[Arc<Job>])->io::Result<String>{review::encode(jobs)}
+mod review;
+mod manual_review;
 
 fn read_source_metadata(shared: &Shared, root: Option<&Path>) {
     loop {
@@ -609,6 +677,7 @@ fn cancel_entry(entry: &mut Entry) {
         view.detail.push(text::en(Msg::CancelBefore).into());
     } else {
         view.phase = Phase::Cancelling;
+        view.eta_seconds=None;
     }
 }
 
@@ -667,6 +736,11 @@ fn work(shared: &Shared, mut run: impl FnMut(&Job, &AtomicBool, &Updates<'_>)) {
             loop {
                 if state.closing {
                     return;
+                }
+                if let Some((job,ffprobe))=state.warning_pending.take(){
+                    drop(state);manual_review::replace_warning(shared,job,&ffprobe);
+                    state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
+                    continue;
                 }
                 if let Some(batch)=state.archive_pending.take(){
                     drop(state);delete_archive_batch(shared,batch);
@@ -748,10 +822,32 @@ fn observe(job: &mut Job, event: Event<'_>) {
             job.source_video = text::video_summary(source);
             job.source_meta_pending = false;
             job.source_meta_error = None;
+            if let Some(settings)=job.settings.filter(|s|s.target()==Target::Archive){
+                match crate::archive::skip_reason(source,settings.max_long_edge(),settings.frame_limit()){
+                    Ok(None)=>{
+                        for stream in source.streams.iter().filter(|s|crate::archive::is_rtp_hint(s)){
+                            note(job,message!(ArchiveIgnoreHint,crate::archive::track_description(stream)));
+                        }
+                    }
+                    Ok(Some(reason)) if reason==text::en(Msg::ArchiveExtraStreams)=>{
+                        let mut blocked=crate::archive::unsupported_tracks(source);
+                        if let Some(first)=blocked.next(){
+                            let summary=crate::archive::track_description(first);
+                            job.archive_skip_detail=Some(summary.clone());
+                            note(job,message!(ArchiveBlockedTrack,summary));
+                        }
+                        for stream in blocked{
+                            note(job,message!(ArchiveBlockedTrack,crate::archive::track_description(stream)));
+                        }
+                    }
+                    _=>{}
+                }
+            }
         }
         Event::Plan(plan) => {
             if let Some(settings)=job.settings {
                 let p=settings.policy;
+                note(job,message!(RecoveryPolicy,text::en(if p.skip_recoverable_errors{Msg::Enabled}else{Msg::Disabled})));
                 if plan.archive{note(job,text::en(Msg::ArchivePlan).into());}
                 else{note(job,message!(CompressionPolicy,p.video_budget_percent,p.peak_percent,p.vbv_percent,p.retry_limit_minutes,text::en(if p.allow_bpp_downscale {Msg::Enabled} else {Msg::Disabled})));}
             }
@@ -806,10 +902,31 @@ fn observe(job: &mut Job, event: Event<'_>) {
             job.encoder = Some(route.encoder(job.settings.expect("started job").codec));
             job.progress_percent = Some(0);
             job.speed=None;
+            job.eta_seconds=None;
+        }
+        Event::Destination(path)=>job.destination=Some(path.to_path_buf()),
+        Event::Diagnostic(detail)=>note(job,detail.to_owned()),
+        Event::Retained(path)=>{
+            job.retained_outputs.push(path.to_path_buf());
+            if let Ok(stamp)=crate::archive::stamp(path){job.retained_stamps.push((path.to_path_buf(),stamp));}
+        },
+        Event::Repairing => {
+            job.phase=Phase::Validating;
+            job.repairing=true;
+            job.progress_percent=None;
+            job.eta_seconds=None;
+            note(job,text::en(Msg::RepairingOutput).into());
         }
         Event::Validating => {
+            job.repairing=false;
             job.phase = Phase::Validating;
             job.progress_percent = None;
+            job.eta_seconds=None;
+        }
+        Event::RecoverableDiagnostic(detail)=>{
+            // Retain the first diagnostic even across capacity retries.
+            if job.recovery_diagnostic.is_none(){job.recovery_diagnostic=Some(detail.to_owned());}
+            note(job,text::en(Msg::RecoveryDiagnostic).into());
         }
         Event::RouteFailed { route, detail } => {
             job.encoder_error = Some(detail.to_owned());
@@ -824,6 +941,7 @@ fn observe(job: &mut Job, event: Event<'_>) {
         } => {
             job.phase = Phase::Retrying;
             job.progress_percent = None;
+            job.eta_seconds=None;
             if next_video_bps.is_some() {
                 job.retries += 1;
             }
@@ -847,12 +965,13 @@ fn output_directory(root:&Path,source:&Path,settings:Settings,paths:&Paths)->Res
     Ok(paths.output.clone().unwrap_or_else(||root.join("output")))
 }
 fn output_path(dir: &Path, source: &Path, settings: Settings) -> PathBuf {
+    let ext=if settings.target()==Target::Archive{crate::archive::extension(source,None)}else{"MP4"};
     if settings.archive_same_name(){
-        if source.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case("mp4")){
+        if source.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case(ext)){
             return dir.join(source.file_name().expect("checked on admission"));
         }
         let mut name=source.file_stem().expect("checked on admission").to_os_string();
-        name.push(".MP4");
+        name.push(format!(".{ext}"));
         return dir.join(name);
     }
     let mut name = source.file_stem().expect("checked on admission").to_os_string();
@@ -863,7 +982,7 @@ fn output_path(dir: &Path, source: &Path, settings: Settings) -> PathBuf {
     };
     let codec = settings.codec().label();
     let fps=settings.frame_limit().fps().map_or_else(String::new,|n|format!("_{n}fps"));
-    name.push(format!("_{target}_{codec}_{}{fps}.MP4", settings.max_long_edge()));
+    name.push(format!("_{target}_{codec}_{}{fps}.{ext}", settings.max_long_edge()));
     dir.join(name)
 }
 
@@ -915,12 +1034,11 @@ fn encode(
         update.modify(|job| job.destination = Some(destination.clone()));
         // Skip existing targets before launching any media or encoder process.
         // The pipeline also protects against a destination created concurrently.
-        match fs::symlink_metadata(&destination) {
-            Ok(_) if settings.archive_same_name()&&crate::archive::same_path(&job.source,&destination)=>{},
+        if !archive {match fs::symlink_metadata(&destination) {
             Ok(_) => return Err(pipeline::Error::DestinationExists),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(pipeline::Error::Io(e)),
-        }
+        }}
         let (ffmpeg,ffprobe) = job.paths.resolve_tools(root).ok_or_else(|| {
             let dir = job.paths.tools.clone().unwrap_or_else(||root.join("tools"));
             pipeline::Error::Io(io::Error::new(io::ErrorKind::NotFound,
@@ -939,8 +1057,8 @@ fn encode(
                 timeout: Duration::from_secs(86_400),
         };
         let observer = |event: Event<'_>| { update.modify(|job| observe(job, event)); };
-        let report = |percent,speed| { update.modify(|job| {
-            if job.phase == Phase::Encoding { job.progress_percent = Some(percent);job.speed=Some(speed); }
+        let report = |percent,speed,eta| { update.modify(|job| {
+            if job.phase == Phase::Encoding { job.progress_percent = Some(percent);job.speed=Some(speed);job.eta_seconds=eta; }
         }); };
         let publication=if archive {pipeline::encode_archive_with_progress(&request,detector,cancel,observer,Some(&report),settings.archive_same_name())}
             else {pipeline::encode_with_progress(&request,detector,cancel,observer,Some(&report))}?;
@@ -955,7 +1073,9 @@ fn encode(
     if let Some(mut completed) = update.modify(|current| current.clone()) {
         let job = &mut completed;
         job.progress_percent = None;
+        job.repairing=false;
         job.speed=None;
+        job.eta_seconds=None;
         match result {
             Ok(None) => {
                 if cancel.load(Ordering::Acquire) {
@@ -969,12 +1089,15 @@ fn encode(
             }
             Ok(Some(out)) => {
                 job.phase = Phase::Published;
+                job.recovered_errors=out.recovered_errors;
+                if job.recovered_errors{note(job,text::en(Msg::RecoverySaved).into());}
                 job.archive_receipt=out.archive_receipt;
+                job.review_receipt=out.review_receipt;
                 job.source_deleted=out.archive_original_deleted||out.archive_original_replaced;
                 job.archive_delete_error=out.archive_warning;
                 if job.source_deleted{note(job,text::en(Msg::ArchiveSameNameDone).into());}
                 if let Some(warning)=job.archive_delete_error.clone(){note(job,warning);}
-                if job.settings.is_some_and(|s|s.target()==Target::Archive)&&job.archive_receipt.is_none()&&!job.source_deleted&&job.archive_delete_error.is_none(){note(job,text::en(Msg::ArchiveNoReceipt).into());}
+                if job.settings.is_some_and(|s|s.target()==Target::Archive)&&job.archive_receipt.is_none()&&!job.recovered_errors&&!job.source_deleted&&job.archive_delete_error.is_none(){note(job,text::en(Msg::ArchiveNoReceipt).into());}
                 job.output = Some(out.path);
                 job.bytes = Some(out.bytes);
                 job.elapsed = Some(out.elapsed);
@@ -986,7 +1109,11 @@ fn encode(
                 if job.phase==Phase::Skipped{job.skip_reason=Some(reason);note(job,text::en(Msg::SourceRetained).into());}
             }
             Err(pipeline::Error::DestinationExists) => {
-                if cancel.load(Ordering::Acquire) {
+                if !job.retained_outputs.is_empty(){
+                    job.phase=Phase::Failed;
+                    job.failure=Some(text::en(Msg::Exists).into());
+                    note(job,text::en(Msg::ExistsRetained).into());
+                }else if cancel.load(Ordering::Acquire) {
                     job.phase = Phase::Cancelled;
                     note(job, text::en(Msg::CancelDuring).into());
                 } else {
@@ -1003,7 +1130,9 @@ fn encode(
                 job.phase = Phase::Failed;
                 let detail = match error {
                     pipeline::Error::Process(detail) => {
-                        job.encoder_error = Some(detail);
+                        if let Some(previous)=job.encoder_error.as_mut(){
+                            if *previous!=detail{previous.push_str("\n");previous.push_str(&detail);}
+                        }else{job.encoder_error=Some(detail);}
                         text::en(Msg::ProcessFailed).into()
                     }
                     pipeline::Error::HardwareRouteUnavailable => text::en(Msg::HardwareUnavailable).into(),
@@ -1112,6 +1241,30 @@ mod tests {
         sync::{mpsc, Mutex},
         time::Instant,
     };
+
+    #[test]
+    fn archive_track_diagnostics_follow_admission_policy(){
+        let raw=serde_json::json!({"format":{"duration":"60","size":"60000000"},"streams":[
+            {"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"avg_frame_rate":"30/1","bit_rate":"5991303","pix_fmt":"yuv420p"},
+            {"index":1,"codec_type":"audio","codec_name":"aac","channels":2},
+            {"index":2,"codec_type":"data","codec_tag_string":"rtp "},
+            {"index":3,"codec_type":"data","codec_tag_string":"rtp "}
+        ]});
+        let source=crate::media::parse("test.mp4".into(),raw.to_string().as_bytes()).unwrap();
+        let mut job=Job::waiting(1,Path::new("test.mp4"));
+        job.settings=Some(Settings::archive(1920).unwrap());
+        observe(&mut job,Event::Source(&source));
+        assert_eq!(job.detail.iter().filter(|s|s.starts_with("Archive: ignoring RTP hint track")).count(),2);
+        assert!(job.archive_skip_detail.is_none());
+        let mut raw=raw;raw["streams"][3]["codec_tag_string"]=serde_json::json!("tmcd");
+        let source=crate::media::parse("test.mp4".into(),raw.to_string().as_bytes()).unwrap();
+        let mut job=Job::waiting(2,Path::new("test.mp4"));
+        job.settings=Some(Settings::archive(1920).unwrap());
+        observe(&mut job,Event::Source(&source));
+        assert_eq!(job.archive_skip_detail.as_deref(),Some("#3 data/unknown [tag=\"tmcd\"]"));
+        assert_eq!(job.detail.len(),1);
+        assert!(job.detail[0].starts_with("Archive: unsupported track"));
+    }
 
     #[test]
     fn video_acceleration_follows_per_job_route_and_reset() {
@@ -1268,6 +1421,7 @@ mod tests {
                 job.retries = 2;
                 job.failure = Some("old failure".into());
                 job.skip_reason = Some("old skip");
+                job.archive_skip_detail=Some("old track".into());
                 job.encoder_error = Some("old stderr".into());
                 job.detail.push("old detail".into());
             });
@@ -1277,7 +1431,7 @@ mod tests {
             assert_ne!(job.id,id);
             assert_eq!(job.source,source);
             assert_eq!(job.phase,Phase::Waiting);
-            assert!(job.skip_reason.is_none() && job.settings.is_none() && job.target_bytes.is_none());
+            assert!(job.skip_reason.is_none() && job.archive_skip_detail.is_none() && job.settings.is_none() && job.target_bytes.is_none());
             assert!(job.progress_percent.is_none() && job.output.is_none() && job.bytes.is_none());
             assert!(job.failure.is_none() && job.encoder_error.is_none() && job.detail.is_empty());
             assert_eq!(job.retries,0);
@@ -1303,8 +1457,10 @@ mod tests {
         assert_eq!(output_directory(&root,&source,custom,&paths).unwrap(),global);
         assert!(output_directory(&root,&source,custom,&Paths::default()).is_err());
         assert_eq!(output_path(&global,&source,custom),global.join("a.b.mp4"));
-        assert_eq!(output_path(&global,&source.with_extension("mkv"),custom),global.join("a.b.MP4"));
+        assert_eq!(output_path(&global,&source.with_extension("mkv"),custom),global.join("a.b.mkv"));
         assert!(output_path(&global,&source,settings).ends_with("a.b_ARCHIVE_AV1_1920.MP4"));
+        assert!(output_path(&global,&source.with_extension("avi"),settings).ends_with("a.b_ARCHIVE_AV1_1920.MKV"));
+        assert!(output_path(&global,&source.with_extension("mov"),custom).ends_with("a.b.MKV"));
         let ordinary=Settings::new(100,Codec::Av1,1920).unwrap().with_archive_options(ArchiveDirectory::Source,true);
         assert_eq!(output_directory(&root,&source,ordinary,&paths).unwrap(),global);
         assert!(output_path(&global,&source,ordinary).ends_with("a.b_100M_AV1_1920.MP4"));

@@ -61,6 +61,15 @@ fn production_special_path_vfr_audio_and_hdr() {
     let ffmpeg = tool("DOTORCA_TEST_FFMPEG");
     let ffprobe = tool("DOTORCA_TEST_FFPROBE");
     let cancel = AtomicBool::new(false);
+    // Actual FFmpeg filter regression: duplicate and backward PTS are
+    // corrected by one tick; increasing PTS and VFR gaps stay untouched.
+    let filter=format!("settb=expr=1/90000,setpts='if(eq(N,0),100,if(eq(N,1),3103,if(eq(N,2),3103,if(eq(N,3),3055,7000+N*3003))))',{},showinfo",monotonic_pts_filter(1,90000));
+    let pts_test=Request::new(&ffmpeg).args(["-hide_banner","-loglevel","info","-xerror","-f","lavfi","-i","testsrc2=size=64x64:rate=30:duration=0.2","-vf",&filter,"-fps_mode","passthrough","-enc_time_base","1:90000","-f","null","-"]);
+    let pts_out=process::run(&pts_test,&cancel).unwrap();
+    let stderr=String::from_utf8_lossy(&pts_out.stderr.bytes);
+    assert!(pts_out.status.success(),"{stderr}");
+    let actual:Vec<i64>=stderr.lines().filter_map(|line|line.split_once(" pts:").and_then(|(_,tail)|tail.split_whitespace().next()?.parse().ok())).collect();
+    assert_eq!(actual,vec![100,3103,3104,3105,19012,22015],"{stderr}");
     let mut detector = Detector::default();
     let source = root.0.join("小K 的鹅腿坟场 & (黑洞) ^ % !.avi");
     let destination = root.0.join("-输出 🎬 & ( ) ^ % !.mp4");
@@ -295,6 +304,116 @@ fn production_special_path_vfr_audio_and_hdr() {
         .args([interlaced.as_os_str()]);
     let fixture = process::run(&fixture, &cancel).unwrap();
     assert!(fixture.status.success(), "{:?}", fixture.stderr);
+    // Exercise the actual archive mux command and lossless remux with a
+    // real subtitle-bearing fixture; CI software route only.
+    {
+        let info=media::probe(&ffprobe,&interlaced,&cancel).unwrap();
+        let plan=budget::archive_plan(&info,256,budget::FrameLimit::Original).unwrap();
+        let mut clock=timeline::Clock::from_stream(plan.source).unwrap();
+        clock.den=clock.den.saturating_mul(2);
+        let mkv=root.0.join("archive fixture.mkv");
+        let fixed=root.0.join("archive remux.mkv");
+        let req=EncodeRequest{source:&interlaced,destination:&mkv,ffmpeg:&ffmpeg,ffprobe:&ffprobe,
+            limit_bytes:plan.limit_bytes,codec:Codec::Av1,max_long_edge:256,frame_limit:budget::FrameLimit::Original,
+            policy:CompressionPolicy::strict(),timeout:Duration::from_secs(60)};
+        let command=encode_command(&req,&info,&plan,clock,true,Route::Software,None,None,plan.video_bps,&mkv);
+        assert!(command.args.windows(2).any(|p|p[0]=="-f"&&p[1]=="matroska"));
+        assert!(!command.args.iter().any(|a|a=="-movflags"||a=="-video_track_timescale"));
+        run_encoder(&command,"archive fixture",&cancel).unwrap();
+        let result=media::probe(&ffprobe,&mkv,&cancel).unwrap();
+        assert_eq!(result.streams[1].codec.as_deref(),Some("subrip"));
+        assert!(crate::archive::valid_output(&info,&result,&plan),"{:?}",crate::archive::output_issue(&info,&result,&plan));
+        remux(&req,&mkv,&fixed,&cancel,false).unwrap();
+        let result=media::probe(&ffprobe,&fixed,&cancel).unwrap();
+        assert!(crate::archive::valid_output(&info,&result,&plan),"{:?}",crate::archive::output_issue(&info,&result,&plan));
+        fs::remove_file(mkv).unwrap();fs::remove_file(fixed).unwrap();
+    }
+    // Real MP4 cover and chapter reference fixture. Exercise the same
+    // production mapping and validation, not a separate test-only mux path.
+    {
+        let extra=test_root();
+        let base=extra.0.join("base.mp4");let png=extra.0.join("cover.png");
+        let chapters=extra.0.join("chapters.txt");let input=extra.0.join("fixture.mp4");
+        let output=extra.0.join("fixture_WARN.mp4");let fixed=extra.0.join("remux.mp4");
+        run_fixture(&ffmpeg,&["-v","error","-f","lavfi","-i","testsrc2=size=160x96:rate=24:duration=2","-c:v","libx264","-crf","0"],&base);
+        run_fixture(&ffmpeg,&["-v","error","-f","lavfi","-i","color=red:size=32x32","-frames:v","1","-threads","1"],&png);
+        fs::write(&chapters,";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2000\ntitle=Two\n").unwrap();
+        let make=Request::new(&ffmpeg).args(["-v","error","-i"]).args([base.as_os_str()]).args(["-i"]).args([png.as_os_str()]).args(["-i"]).args([chapters.as_os_str()])
+            .args(["-map","0:v","-map","1:v","-map_chapters","2","-c","copy","-disposition:v:1","attached_pic"]).args([input.as_os_str()]);
+        run_encoder(&make,"extra-track fixture",&cancel).unwrap();
+        let info=media::probe(&ffprobe,&input,&cancel).unwrap();
+        assert!(crate::archive::chapter_track(&info).is_some(),"{:?}",info.raw);
+        assert!(crate::archive::unsupported_tracks(&info).next().is_none());
+        let plan=budget::archive_plan(&info,1920,budget::FrameLimit::Original).unwrap();
+        let clock=timeline::Clock::from_stream(plan.source).unwrap();
+        let req=EncodeRequest{source:&input,destination:&output,ffmpeg:&ffmpeg,ffprobe:&ffprobe,limit_bytes:plan.limit_bytes,
+            codec:Codec::Av1,max_long_edge:1920,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(60)};
+        let cmd=encode_command(&req,&info,&plan,clock,false,Route::Software,None,None,plan.video_bps,&output);
+        assert!(cmd.args.windows(2).any(|p|p[0]=="-movie_timescale"&&p[1]=="1000"));
+        assert!(cmd.args.windows(2).any(|p|p[0]=="-c:v:1"&&p[1]=="copy"));
+        run_encoder(&cmd,"archive cover fixture",&cancel).unwrap();
+        let out=media::probe(&ffprobe,&output,&cancel).unwrap();
+        assert!(crate::archive::valid_output(&info,&out,&plan),"{:?}",crate::archive::output_issue(&info,&out,&plan));
+        assert!(out.streams.iter().any(crate::archive::cover));
+        remux(&req,&output,&fixed,&cancel,true).unwrap();
+        let repaired=media::probe(&ffprobe,&fixed,&cancel).unwrap();
+        assert!(crate::archive::valid_output(&info,&repaired,&plan),"{:?}",crate::archive::output_issue(&info,&repaired,&plan));
+        #[cfg(windows)]
+        {
+            // Old persisted rows lack a historical receipt. Confirm only
+            // after comparing both recorded media summaries and exact sizes.
+            let stage=extra.0.join(".dotorca-123-4");fs::create_dir(&stage).unwrap();
+            let partial=stage.join("encoded.mp4");fs::write(&partial,b"old partial").unwrap();
+            let stamp=crate::archive::stamp(&partial).unwrap();
+            assert!(out.size_bytes.unwrap()<info.size_bytes.unwrap());
+            let raw=serde_json::json!({"version":1,"tasks":[{
+                "source":input,"failed":false,"source_bytes":info.size_bytes,
+                "settings":{"target":{"archive":true},"codec":"AV1","edge":1920,"fps":0,"retry":10,"budget":95,"peak":120,"vbv":200,"bpp":true,"recover":true,"same_name":true},
+                "output":output,"bytes":out.size_bytes,"destination":input,"detail":[],"recovered_errors":true,
+                "retained_outputs":[partial],"retained_identities":[[partial,[stamp.volume,stamp.index,stamp.length,stamp.created,stamp.modified]]],
+                "source_info":crate::text::media_summary(&info),"output_info":crate::text::media_summary(&out)
+            }]});
+            let queue=crate::queue::Queue::portable(extra.0.clone()).unwrap();
+            assert_eq!(queue.restore_review(raw.to_string().as_bytes()).unwrap(),1);
+            let job=queue.snapshot().pop().unwrap();
+            assert!(job.warning_replace_ready()&&!job.archive_delete_ready());
+            queue.confirm_warning(job.id,ffprobe.clone()).unwrap();
+            let deadline=Instant::now()+Duration::from_secs(30);
+            while queue.archive_delete_status().1{
+                assert!(Instant::now()<deadline,"Manual review replacement timed out");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let job=queue.snapshot().pop().unwrap();
+            assert!(job.manual_confirmed()&&job.source_deleted&&!job.recovered_errors,"{job:?}");
+            assert!(!output.exists()&&!partial.exists()&&!stage.exists());
+            assert_eq!(fs::metadata(&input).unwrap().len(),out.size_bytes.unwrap());
+            queue.shutdown();
+        }
+    }
+    // Real long chapter regression: sparse media avoids hours of frames.
+    // A 1100-second chapter exceeds INT_MAX at a 10 MHz movie timescale.
+    // Rebuild chapters from the original, never from corrupted output.
+    {
+        let dir=test_root();
+        let base=dir.0.join("base.mp4");let meta=dir.0.join("chapter.txt");let original=dir.0.join("original.mp4");
+        let broken=dir.0.join("chapterless.mp4");let repaired=dir.0.join("repaired.mp4");
+        run_fixture(&ffmpeg,&["-v","error","-f","lavfi","-i","testsrc2=size=64x64:rate=1:duration=2","-c:v","libx264","-crf","0"],&base);
+        fs::write(&meta,";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1100000\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1100000\nEND=2200000\ntitle=Two\n").unwrap();
+        let make=Request::new(&ffmpeg).args(["-v","error","-i"]).args([base.as_os_str()]).args(["-i"]).args([meta.as_os_str()])
+            .args(["-map","0:v","-map_chapters","1","-c","copy","-movie_timescale","1000"]).args([original.as_os_str()]);
+        run_encoder(&make,"long chapters fixture",&cancel).unwrap();
+        let make=Request::new(&ffmpeg).args(["-v","error","-i"]).args([original.as_os_str()])
+            .args(["-map","0:v","-map_chapters","-1","-c","copy"]).args([broken.as_os_str()]);
+        run_encoder(&make,"chapterless fixture",&cancel).unwrap();
+        let info=media::probe(&ffprobe,&original,&cancel).unwrap();
+        let req=EncodeRequest{source:&original,destination:&repaired,ffmpeg:&ffmpeg,ffprobe:&ffprobe,limit_bytes:100_000_000,
+            codec:Codec::Av1,max_long_edge:1920,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(60)};
+        remux(&req,&broken,&repaired,&cancel,true).unwrap();
+        let out=media::probe(&ffprobe,&repaired,&cancel).unwrap();
+        let signature=|m:&MediaInfo|m.raw["chapters"].as_array().unwrap().iter().map(|c|(c["start_time"].clone(),c["end_time"].clone(),c["tags"]["title"].clone())).collect::<Vec<_>>();
+        assert_eq!(signature(&info),signature(&out));
+        assert_eq!(out.raw["chapters"][1]["end_time"].as_str(),Some("2200.000000"));
+    }
     // This hardware-decoder format regression targets the Windows application.
     // The Ubuntu runner's FFmpeg build corrupts its heap in the synthetic
     // interlaced semiplanar swscale graph (runs 45936169358, 45937254105).
@@ -488,6 +607,9 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 let arg=|key:&str|cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned()).unwrap();
                 assert_eq!(arg("-hwaccel"),"cuda");
                 assert_eq!(arg("-hwaccel_output_format"),"cuda");
+                assert_eq!(arg("-extra_hw_frames"),"8");
+                assert_eq!(arg("-threads:v"),"1");
+                assert!(cmd.args.iter().position(|x|x=="-extra_hw_frames")<cmd.args.iter().position(|x|x=="-i"));
                 assert_eq!(arg("-pix_fmt"),"+cuda");
                 assert_eq!(arg("-maxrate:v"),percent_rate(plan.video_bps,120).to_string());
                 assert_eq!(arg("-bufsize:v"),percent_rate(plan.video_bps,200).to_string());
@@ -512,7 +634,7 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 assert!(limited_vf.find(cadence).unwrap()<limited_vf.find("scale_cuda=").unwrap());
                 assert!(!limited_vf.contains("hwdownload")&&!limited_vf.contains("hwupload"));
                 if interlaced{assert!(limited_vf.starts_with("bwdif_cuda="));}
-                assert_eq!(vf,cuda_video_filter(&plan,interlaced));
+                assert_eq!(vf,format!("{},{}",cuda_video_filter(&plan,interlaced),monotonic_pts_filter(1,clock.den)));
                 assert!(vf.contains("scale_cuda=1280:720:interp_algo=lanczos"));
                 assert_eq!(vf.starts_with("bwdif_cuda=mode=send_field:"),interlaced);
                 assert!(vf.contains(if plan.output_depth()==Some(10){":format=p010le:"}else{":format=nv12:"}));
@@ -525,10 +647,14 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                     if support==Some(false) {
                         assert_eq!(arg("-hwaccel").as_deref(),Some("none"));
                         assert!(arg("-hwaccel_output_format").is_none());
+                        assert!(arg("-extra_hw_frames").is_none());
+                        assert!(arg("-threads:v").is_none());
                         assert_eq!(arg("-vf").unwrap(),format!("hwupload_cuda=device=0,{vf}"));
                     } else {
                         assert_eq!(arg("-hwaccel").as_deref(),Some("cuda"));
                         assert_eq!(arg("-hwaccel_device").as_deref(),Some("0"));
+                        assert_eq!(arg("-extra_hw_frames").as_deref(),Some("8"));
+                        assert_eq!(arg("-threads:v").as_deref(),Some("1"));
                         assert_eq!(arg("-vf").unwrap(),vf);
                     }
                 }
@@ -537,6 +663,79 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
     }
 }
 
+#[test]
+fn eta_uses_measured_media_time_and_does_not_guess_during_warmup(){
+    assert_eq!(pass_eta(7_200_000_000,1_800_000_000,Duration::from_secs(180)),Some(540));
+    assert_eq!(pass_eta(60_000_000,20_000_000,Duration::from_secs(3)),Some(6));
+    assert_eq!(pass_eta(60_000_000,59_900_000,Duration::from_secs(10)),Some(1));
+    assert_eq!(pass_eta(60_000_000,20_000_000,Duration::from_secs(2)),None);
+    assert_eq!(pass_eta(60_000_000,0,Duration::from_secs(10)),None);
+    assert_eq!(pass_eta(60_000_000,60_000_000,Duration::from_secs(10)),None);
+    assert_eq!(pass_eta(60_000_000,61_000_000,Duration::from_secs(10)),None);
+    assert_eq!(pass_eta(0,1,Duration::from_secs(10)),None);
+    let mut samples=std::cell::RefCell::new(Vec::new());
+    read_progress(&b"out_time_us=N/A\nout_time_us=-1\nout_time_us=10000\nout_time_us=20000\nout_time_us=10000\nout_time_us=1000000\n"[..],100_000_000,&|p,_,eta|samples.borrow_mut().push((p,eta)));
+    assert_eq!(*samples.get_mut(),vec![(0,None),(0,None),(1,None)]);
+}
+#[test]
+fn encoder_exit_and_diagnostic_classification_is_fail_closed(){
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+    let cancel=AtomicBool::new(false);
+    let outcome=|code:u32,diagnostic:&str,discarded:u64,stop:Stop|process::Outcome{
+        stop,
+        #[cfg(unix)]
+        status:std::process::ExitStatus::from_raw((code as i32)<<8),
+        #[cfg(windows)]
+        status:std::process::ExitStatus::from_raw(code),
+        stdout:process::Capture{bytes:vec![],discarded:0},
+        stderr:process::Capture{bytes:diagnostic.as_bytes().to_vec(),discarded},
+    };
+    assert!(finish_encoder(Ok(outcome(0,"",0,Stop::Exited)),"test",&cancel).unwrap().is_none());
+    let diag="[h264] Invalid NAL unit size (0 > 20905).";
+    assert_eq!(finish_encoder(Ok(outcome(0,diag,0,Stop::Exited)),"test",&cancel).unwrap().as_deref(),Some(diag));
+    assert!(finish_encoder(Ok(outcome(0,"",99,Stop::Exited)),"test",&cancel).unwrap().unwrap().contains("99 bytes omitted"));
+    assert!(matches!(finish_encoder(Ok(outcome(1,diag,0,Stop::Exited)),"test",&cancel),Err(Error::Process(_))));
+    assert!(matches!(finish_encoder(Ok(outcome(1,diag,99,Stop::Exited)),"test",&cancel),Err(Error::Process(s)) if s.contains("99 bytes omitted")&&s.contains("test:")));
+    assert!(matches!(finish_encoder(Ok(outcome(0,"No space left on device",0,Stop::Exited)),"test",&cancel),Err(Error::DiskFull)));
+    assert!(matches!(finish_encoder(Ok(outcome(0,"",0,Stop::TimedOut)),"test",&cancel),Err(Error::Process(_))));
+    cancel.store(true,Ordering::Release);
+    assert!(matches!(finish_encoder(Ok(outcome(0,"",0,Stop::Exited)),"test",&cancel),Err(Error::Cancelled)));
+}
+#[test]
+fn warning_destination_is_distinct_and_keeps_extension(){
+    assert_eq!(warning_destination(Path::new("source.MP4")).unwrap(),PathBuf::from("source_WARN.MP4"));
+    assert_eq!(warning_destination(Path::new("source_ARCHIVE_AV1_1920.MP4")).unwrap(),PathBuf::from("source_ARCHIVE_AV1_1920_WARN.MP4"));
+}
+#[test]
+fn archive_av1_keeps_b_frames_timestamps_and_strict_errors(){
+    let info=media::parse("input.mp4".into(),br#"{"format":{"duration":"30","size":"100000000"},"streams":[{"codec_type":"video","width":1920,"height":1080,"pix_fmt":"yuv420p","avg_frame_rate":"30000/1001","r_frame_rate":"30000/1001","time_base":"1/90000"}]}"#).unwrap();
+    let mut plan=budget::archive_plan(&info,1920,budget::FrameLimit::Original).unwrap();
+    let caps=Some(NvencCaps{max_b_frames:4,middle_ref:true,lookahead:true,temporal_aq:true,ten_bit:true});
+    let source=Path::new("input.mp4");let destination=Path::new("output.mp4");
+    let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec:Codec::Av1,max_long_edge:1920,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(30)};
+    let clock=timeline::Clock::from_stream(plan.source).unwrap();
+    for archive in [true,false]{
+        plan.archive=archive;
+        let cmd=encode_command(&request,&info,&plan,clock,false,Route::Nvenc,caps,Some(true),plan.video_bps,destination);
+        let arg=|key:&str|cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned());
+        assert_eq!(arg("-bf").as_deref(),Some("3"));
+        assert_eq!(arg("-b_ref_mode").as_deref(),Some("middle"));
+        assert_eq!(arg("-rc-lookahead").as_deref(),Some("16"));
+        assert_eq!(arg("-temporal-aq").as_deref(),Some("1"));
+        assert_eq!(arg("-fps_mode:v").as_deref(),Some("passthrough"));
+        assert!(cmd.args.iter().any(|a|a=="-copyts"));
+        assert!(cmd.args.iter().any(|a|a=="-xerror"));
+        let tolerant=EncodeRequest{policy:CompressionPolicy::default(),..request};
+        let cmd2=encode_command(&tolerant,&info,&plan,clock,false,Route::Nvenc,caps,Some(true),plan.video_bps,destination);
+        assert!(!cmd2.args.iter().any(|a|a=="-xerror"));
+        assert!(cmd2.args.windows(2).any(|p|p[0]=="-loglevel"&&p[1]=="warning"));
+        assert!(!arg("-vf").unwrap().contains("fps="));
+        assert!(arg("-vf").unwrap().ends_with(&monotonic_pts_filter(1,90000)));
+    }
+}
 #[test]
 fn duration_retry_exception_is_strictly_above_limit_and_first_pass_only() {
     let limit=1_000_000;
@@ -550,4 +749,14 @@ fn duration_retry_exception_is_strictly_above_limit_and_first_pass_only() {
     assert!(!accept_oversize(u64::MAX,0,0,limit+1,limit));
     assert!(!accept_oversize(longer,120,0,limit+1,limit));
     assert!(accept_oversize(u64::MAX,u32::MAX,0,limit+1,limit));
+}
+
+#[test]
+fn archive_container_and_stage_retention(){
+    assert_eq!(crate::archive::extension(Path::new("a.mkv"),Some("matroska,webm")),"MKV");
+    assert_eq!(crate::archive::extension(Path::new("a.MP4"),Some("mov,mp4,m4a,3gp,3g2,mj2")),"MP4");
+    assert_eq!(crate::archive::extension(Path::new("a.mp4"),Some("matroska,webm")),"MKV");
+    let root=test_root();let mut stage=Stage::create(&root.0).unwrap();
+    let candidate=stage.0.join("encoded.mkv");fs::write(&candidate,b"candidate").unwrap();stage.1=true;drop(stage);
+    assert_eq!(fs::read(candidate).unwrap(),b"candidate");
 }

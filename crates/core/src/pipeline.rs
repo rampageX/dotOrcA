@@ -31,11 +31,12 @@ pub struct CompressionPolicy {
     pub peak_percent: u32,
     pub vbv_percent: u32,
     pub allow_bpp_downscale: bool,
+    pub skip_recoverable_errors: bool,
 }
 impl Default for CompressionPolicy {
     fn default()->Self {
         Self { retry_limit_minutes:DEFAULT_RETRY_LIMIT_MINUTES, video_budget_percent:95,
-            peak_percent:120, vbv_percent:200, allow_bpp_downscale:true }
+            peak_percent:120, vbv_percent:200, allow_bpp_downscale:true, skip_recoverable_errors:true }
     }
 }
 impl CompressionPolicy {
@@ -44,7 +45,7 @@ impl CompressionPolicy {
         (100..=400).contains(&self.peak_percent) &&
         (100..=1000).contains(&self.vbv_percent)
     }
-    pub fn strict()->Self { Self {retry_limit_minutes:0,..Self::default()} }
+    pub fn strict()->Self { Self {retry_limit_minutes:0,skip_recoverable_errors:false,..Self::default()} }
 }
 fn percent_rate(rate:u64,percent:u32)->u64 {
     (u128::from(rate)*u128::from(percent)/100).min(u128::from(u64::MAX)).max(1) as u64
@@ -101,6 +102,11 @@ pub enum Event<'a> {
         video_bps: u64,
     },
     Validating,
+    Repairing,
+    RecoverableDiagnostic(&'a str),
+    Diagnostic(&'a str),
+    Destination(&'a Path),
+    Retained(&'a Path),
     RouteFailed {
         route: Route,
         detail: &'a str,
@@ -124,8 +130,16 @@ pub struct Published {
     pub(crate) archive_original_deleted:bool,
     pub(crate) archive_original_replaced:bool,
     pub(crate) archive_warning:Option<String>,
+    pub(crate) recovered_errors:bool,
+    pub(crate) review_receipt:Option<crate::archive::Receipt>,
 }
 
+fn warning_destination(path:&Path)->Result<PathBuf,Error>{
+    let mut name=path.file_stem().ok_or(Error::InvalidDestination)?.to_os_string();
+    name.push("_WARN.");
+    name.push(path.extension().ok_or(Error::InvalidDestination)?);
+    Ok(path.with_file_name(name))
+}
 fn check_cancel(cancel: &AtomicBool) -> Result<(), Error> {
     if cancel.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
@@ -156,7 +170,7 @@ fn check_destination(path: &Path) -> Result<(), Error> {
 
 /// A private staging directory beside the destination keeps FFmpeg's -n and
 /// the final publication on the same filesystem, including with competing jobs.
-struct Stage(PathBuf);
+struct Stage(PathBuf, bool);
 
 impl Stage {
     fn create(parent: &Path) -> io::Result<Self> {
@@ -171,7 +185,7 @@ impl Stage {
                 builder.mode(0o700);
             }
             match builder.create(&path) {
-                Ok(()) => return Ok(Self(path)),
+                Ok(()) => return Ok(Self(path,false)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
@@ -185,7 +199,7 @@ impl Stage {
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if !self.1 {let _ = fs::remove_dir_all(&self.0);}
     }
 }
 
@@ -234,6 +248,8 @@ fn retry_bitrate(plan: &Plan<'_>, current: u64, measured: u64) -> Option<u64> {
         .filter(|&r| r >= 1_000 && r < current)
 }
 
+const NVDEC_EXTRA_HW_FRAMES:&str="8";
+const NVDEC_THREADS:&str="1";
 fn nvenc_quality(caps:Option<NvencCaps>)->Vec<&'static str>{
     let caps=caps.unwrap_or_default();
     let mut args=vec!["-preset","p5","-tune","hq","-rc","vbr","-multipass","qres","-spatial-aq","1"];
@@ -304,8 +320,22 @@ fn cuda_video_filter(plan: &Plan<'_>, interlaced: bool) -> String {
         frame_select(plan),plan.width, plan.height)
 }
 
-fn nvenc_video_filter(plan:&Plan<'_>,interlaced:bool,nvdec_supported:Option<bool>)->String {
-    let filters=cuda_video_filter(plan,interlaced);
+// Use the same time base as the encoder so one correction tick cannot
+// disappear during the next rescale. The guard edits timestamp metadata
+// only: normal increasing PTS, VFR gaps and GPU frame storage are preserved.
+// Missing timestamps remain missing; strict FFmpeg errors are not suppressed.
+fn encoder_time_base(plan:&Plan<'_>,clock:timeline::Clock)->(u64,u64){
+    if variable_frame_limit(plan){
+        let r=plan.drop_rate.expect("active frame limit");
+        (r.denominator,r.numerator)
+    }else{(1,clock.den)}
+}
+fn monotonic_pts_filter(num:u64,den:u64)->String{
+    format!("settb=expr={num}/{den},setpts='if(isnan(PTS),PTS,if(isnan(PREV_OUTPTS),PTS,max(PTS,PREV_OUTPTS+1)))'")
+}
+fn nvenc_video_filter(plan:&Plan<'_>,clock:timeline::Clock,interlaced:bool,nvdec_supported:Option<bool>)->String {
+    let (num,den)=encoder_time_base(plan,clock);
+    let filters=format!("{},{}",cuda_video_filter(plan,interlaced),monotonic_pts_filter(num,den));
     if nvdec_supported==Some(false) {format!("hwupload_cuda=device=0,{filters}")}else{filters}
 }
 
@@ -332,36 +362,37 @@ fn encode_command(
     path: &Path,
 ) -> Request {
     let (pix,filter) = if route == Route::Nvenc {
-        ("cuda",nvenc_video_filter(plan,interlaced,nvdec_supported))
+        ("cuda",nvenc_video_filter(plan,clock,interlaced,nvdec_supported))
     } else {
         let pix=cpu_output_format(plan,route);
         (pix,video_filter(plan,interlaced,pix))
     };
     let timescale = clock.den.to_string();
-    let enc_time_base = if variable_frame_limit(plan) {
-        let r=plan.drop_rate.expect("active frame limit");
-        format!("{}:{}",r.denominator,r.numerator)
-    }else{format!("1:{timescale}")};
+    let (num,den)=encoder_time_base(plan,clock);
+    let enc_time_base=format!("{num}:{den}");
     let video_rate = rate.to_string();
-    let movie_timescale = clock.movie_timescale().to_string();
+    // QT chapter packets inherit movie_timescale on affected FFmpeg builds.
+    // Long chapters overflow signed 32-bit packet durations at MHz clocks.
+    // Keep video/encoder clocks intact; only the movie/chapters use 1 ms.
+    let movie_timescale = if plan.archive&&source.raw["chapters"].as_array().is_some_and(|a|!a.is_empty()){1000}else{clock.movie_timescale()}.to_string();
     let mut cmd = Request::new(request.ffmpeg)
         .args([
             "-hide_banner",
             "-nostdin",
             "-n",
             "-loglevel",
-            "error",
-            "-xerror",
+            if request.policy.skip_recoverable_errors {"warning"} else {"error"},
             "-abort_on",
             "empty_output",
             "-copyts",
             "-noautorotate",
         ]);
+    if !request.policy.skip_recoverable_errors {cmd=cmd.args(["-xerror"]);}
     if route == Route::Nvenc {
         if nvdec_supported==Some(false) {
             cmd=cmd.args(["-hwaccel","none"]);
         }else{
-            cmd=cmd.args(["-hwaccel","cuda","-hwaccel_device","0","-hwaccel_output_format","cuda"]);
+            cmd=cmd.args(["-hwaccel","cuda","-hwaccel_device","0","-hwaccel_output_format","cuda","-threads:v",NVDEC_THREADS,"-extra_hw_frames",NVDEC_EXTRA_HW_FRAMES]);
         }
     } else if route != Route::Software {
         cmd=cmd.args(["-hwaccel","auto"]);
@@ -464,32 +495,57 @@ fn encode_command(
             }
         }
     }
-    cmd = cmd.args(["-c:s", "mov_text"]);
-    if budget::short_video(plan.duration_us) {cmd=cmd.args(["-movflags","+faststart"]);}
-    if plan.codec==Codec::Hevc {cmd=cmd.args(["-tag:v","hvc1"]);}
+    let mkv=path.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case("mkv"));
+    if plan.archive&&!mkv{
+        if let Some(cover)=source.streams.iter().find(|s|crate::archive::cover(s)){
+            // All video encoder, filter and bitstream options must target
+            // the movie only, never the copied single-packet cover.
+            let mut output=false;
+            for arg in &mut cmd.args{
+                if arg=="-map"{output=true;}
+                if !output{continue;}
+                if let Some(x)=arg.to_str(){
+                    let scoped=match x{
+                        "-vf"=>Some("-filter:v:0".to_owned()),"-pix_fmt"=>Some("-pix_fmt:v:0".to_owned()),
+                        "-c:v"|"-fps_mode:v"|"-enc_time_base:v"|"-b:v"|"-maxrate:v"|"-bufsize:v"|"-profile:v"|"-bsf:v"=>Some(format!("{x}:0")),
+                        "-preset"|"-tune"|"-rc"|"-multipass"|"-spatial-aq"|"-bf"|"-b_ref_mode"|"-rc-lookahead"|"-temporal-aq"|"-color_range"|"-colorspace"|"-color_trc"|"-color_primaries"|"-chroma_sample_location"=>Some(format!("{x}:v:0")),
+                        _=>None,
+                    };
+                    if let Some(x)=scoped{*arg=x.into();}
+                }
+            }
+            cmd=cmd.args(["-map",&format!("0:{}",cover.index.expect("cover index")),"-c:v:1","copy","-disposition:v:1","attached_pic"]);
+        }
+    }
+    if mkv {
+        cmd=cmd.args(["-c:s","copy"]);
+        let mut index=0;
+        for s in &source.streams{
+            if s.kind.as_deref()==Some("subtitle")&&s.index.is_some()&&matches!(s.codec.as_deref(),Some("subrip"|"ass"|"ssa"|"mov_text"|"webvtt"|"text")){
+                if matches!(s.codec.as_deref(),Some("mov_text"|"text")){cmd=cmd.args([format!("-c:s:{index}"),"srt".into()]);}
+                index+=1;
+            }
+        }
+    }else{
+        cmd=cmd.args(["-c:s","mov_text"]);
+        if budget::short_video(plan.duration_us){cmd=cmd.args(["-movflags","+faststart"]);}
+        if plan.codec==Codec::Hevc{cmd=cmd.args(["-tag:v","hvc1"]);}
+    }
     cmd = cmd
         .args([
             "-map_metadata",
             if plan.archive {"0"}else{"-1"},
             "-map_chapters",
             if plan.archive {"0"}else{"-1"},
-            "-avoid_negative_ts",
-            "disabled",
-            "-video_track_timescale",
-            &timescale,
-            "-movie_timescale",
-            &movie_timescale,
-            "-use_editlist",
-            "1",
-            "-f",
-            "mp4",
-        ])
-        .args([path.as_os_str()]);
+            "-avoid_negative_ts","disabled",
+        ]);
+    if !mkv{cmd=cmd.args(["-video_track_timescale",&timescale,"-movie_timescale",&movie_timescale,"-use_editlist","1"]);}
+    cmd=cmd.args(["-f",if mkv{"matroska"}else{"mp4"}]).args([path.as_os_str()]);
     cmd.timeout = request.timeout;
     cmd
 }
 
-fn run_encoder(cmd: &Request, encoder: &str, cancel: &AtomicBool) -> Result<(), Error> {
+fn run_encoder(cmd: &Request, encoder: &str, cancel: &AtomicBool) -> Result<Option<String>, Error> {
     finish_encoder(process::run(cmd, cancel), encoder, cancel)
 }
 
@@ -497,7 +553,7 @@ fn finish_encoder(
     result: io::Result<process::Outcome>,
     encoder: &str,
     cancel: &AtomicBool,
-) -> Result<(), Error> {
+) -> Result<Option<String>, Error> {
     let out = result.map_err(|e| io_error(e, cancel))?;
     check_cancel(cancel)?;
     if out.stop == Stop::TimedOut {
@@ -505,7 +561,7 @@ fn finish_encoder(
             "{encoder}: encoding deadline exceeded"
         )));
     }
-    let stderr = String::from_utf8_lossy(&out.stderr.bytes);
+    let stderr = process::stderr_text(&out.stderr);
     if stderr
         .to_ascii_lowercase()
         .contains("no space left on device")
@@ -517,7 +573,11 @@ fn finish_encoder(
         return Err(Error::DiskFull);
     }
     if out.status.success() {
-        return Ok(());
+        // In tolerant mode, capture warning-level corrupt-frame diagnostics too.
+        // Any diagnostic (even unknown or truncated)
+        // disqualifies the output from automatic source removal.
+        if out.stderr.bytes.is_empty() && out.stderr.discarded==0{return Ok(None);}
+        return Ok(Some(stderr));
     }
     let detail = format!("{encoder}: {}: {}", out.status, stderr);
     Err(Error::Process(detail))
@@ -525,27 +585,39 @@ fn finish_encoder(
 
 /// FFmpeg progress records are line oriented. Keep a fixed-size line buffer
 /// and discard long fields while continuing to drain the pipe.
-fn read_progress(mut input: impl Read, total: u64, report: &dyn Fn(u8,f64)) {
+// Estimate only the current pass, from measured media time and wall time.
+// The first three seconds are warm-up; no prediction of queued files,
+// future retries, or final mux/validation overhead.
+fn pass_eta(total:u64,processed:u64,elapsed:Duration)->Option<u64>{
+    if elapsed<Duration::from_secs(3)||processed==0||processed>=total{return None;}
+    let remaining=u128::from(total-processed);
+    let micros=remaining.saturating_mul(elapsed.as_micros()).div_ceil(u128::from(processed));
+    u64::try_from(micros.div_ceil(1_000_000)).ok()
+}
+fn read_progress(mut input: impl Read, total: u64, report: &dyn Fn(u8,f64,Option<u64>)) -> (u64,u64) {
     let start=Instant::now();
     let mut chunk = [0; 4096];
     let mut line = [0; 64];
     let mut len = 0;
-    let mut last = 0;
+    let mut last_timestamp = 0;
+    let mut last_frame=0;
     while let Ok(n @ 1..) = input.read(&mut chunk) {
         for &byte in &chunk[..n] {
             if byte == b'\n' {
-                if total != 0 && len <= line.len() {
+                if len <= line.len() {
+                    if let Some(frame)=std::str::from_utf8(&line[..len]).ok().and_then(|s|s.strip_prefix("frame=")).and_then(|s|s.trim().parse::<u64>().ok()){last_frame=last_frame.max(frame);}
                     let timestamp = std::str::from_utf8(&line[..len])
                         .ok()
                         .and_then(|s| s.strip_prefix("out_time_us="))
                         .and_then(|s| s.trim().parse::<u64>().ok());
                     if let Some(timestamp) = timestamp {
                         let percent =
-                            (100 * u128::from(timestamp) / u128::from(total)).min(99) as u8;
-                        if percent > last {
-                            last = percent;
-                            let speed=timestamp as f64/1_000_000.0/start.elapsed().as_secs_f64().max(0.001);
-                            report(percent,speed);
+                            (100 * u128::from(timestamp) / u128::from(total.max(1))).min(99) as u8;
+                        if timestamp > last_timestamp {
+                            last_timestamp = timestamp;
+                            let elapsed=start.elapsed();
+                            let speed=timestamp as f64/1_000_000.0/elapsed.as_secs_f64().max(0.001);
+                            report(percent,speed,pass_eta(total,timestamp,elapsed));
                         }
                     }
                 }
@@ -558,6 +630,31 @@ fn read_progress(mut input: impl Read, total: u64, report: &dyn Fn(u8,f64)) {
             }
         }
     }
+    (last_frame,last_timestamp)
+}
+
+// Query only the MP4 muxer's advertised options, not the hardware or media.
+// Older FFmpeg builds keep the existing regular MP4 path.
+fn hybrid_supported(ffmpeg:&Path,cancel:&AtomicBool)->bool{
+    let cmd=Request::new(ffmpeg).args(["-hide_banner","-h","muxer=mp4"]);
+    process::run(&cmd,cancel).is_ok_and(|o|o.status.success()&&
+        (String::from_utf8_lossy(&o.stdout.bytes).contains("hybrid_fragmented")||String::from_utf8_lossy(&o.stderr.bytes).contains("hybrid_fragmented")))
+}
+fn validate_output(request:&EncodeRequest<'_>,source:&MediaInfo,plan:&Plan<'_>,path:&Path,cancel:&AtomicBool)->Result<(),String>{
+    let info=media::probe(request.ffprobe,path,cancel).map_err(|e|format!("FFprobe: {e}"))?;
+    crate::archive::output_issue(source,&info,plan).map_or(Ok(()),Err)
+}
+fn remux(request:&EncodeRequest<'_>,input:&Path,output:&Path,cancel:&AtomicBool,original_chapters:bool)->Result<(),Error>{
+    let mut cmd=Request::new(request.ffmpeg).args(["-hide_banner","-nostdin","-n","-v","error","-xerror","-i"])
+        .args([input.as_os_str()]);
+    if original_chapters{cmd=cmd.args(["-i"]).args([request.source.as_os_str()]);}
+    cmd=cmd.args(["-map","0:v","-map","0:a?","-map","0:s?","-c","copy","-map_metadata","0","-map_chapters",if original_chapters{"1"}else{"0"}]);
+    if original_chapters&&output.extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("mp4")){
+        cmd=cmd.args(["-movie_timescale","1000"]);
+    }
+    cmd=cmd.args([output.as_os_str()]);
+    cmd.timeout=request.timeout;
+    finish_encoder(process::run(&cmd,cancel),"lossless remux",cancel).map(|_|())
 }
 
 fn remove(path: &Path, cancel: &AtomicBool) -> Result<(), Error> {
@@ -585,14 +682,14 @@ pub fn encode_with_progress(
     detector: &mut Detector,
     cancel: &AtomicBool,
     observe: impl FnMut(Event<'_>),
-    progress: Option<&(dyn Fn(u8,f64) + Sync)>,
+    progress: Option<&(dyn Fn(u8,f64,Option<u64>) + Sync)>,
 ) -> Result<Published, Error> {
     encode_inner(request, detector, cancel, observe, progress, false,false)
 }
 
 pub(crate) fn encode_archive_with_progress(
     request:&EncodeRequest<'_>,detector:&mut Detector,cancel:&AtomicBool,
-    observe:impl FnMut(Event<'_>),progress:Option<&(dyn Fn(u8,f64)+Sync)>,same_name:bool,
+    observe:impl FnMut(Event<'_>),progress:Option<&(dyn Fn(u8,f64,Option<u64>)+Sync)>,same_name:bool,
 )->Result<Published,Error>{
     encode_inner(request,detector,cancel,observe,progress,true,same_name)
 }
@@ -607,7 +704,7 @@ fn encode_inner(
     detector: &mut Detector,
     cancel: &AtomicBool,
     mut observe: impl FnMut(Event<'_>),
-    progress: Option<&(dyn Fn(u8,f64) + Sync)>,
+    progress: Option<&(dyn Fn(u8,f64,Option<u64>) + Sync)>,
     archive: bool,
     same_name:bool,
 ) -> Result<Published, Error> {
@@ -621,7 +718,7 @@ fn encode_inner(
         media::probe(request.ffprobe, &source_path, cancel).map_err(|e| io_error(e, cancel))?;
     observe(Event::Source(&source));
     let plan=if archive {
-        if let Some(reason)=crate::archive::skip_reason(&source).map_err(Error::Budget)?{return Err(Error::ArchiveSkipped(reason));}
+        if let Some(reason)=crate::archive::skip_reason(&source,request.max_long_edge,request.frame_limit).map_err(Error::Budget)?{return Err(Error::ArchiveSkipped(reason));}
         budget::archive_plan(&source,request.max_long_edge,request.frame_limit)
     } else {budget::plan_with_fps(&source,request.limit_bytes,request.codec,request.max_long_edge,
         request.policy.allow_bpp_downscale,request.frame_limit)}.map_err(Error::Budget)?;
@@ -637,7 +734,7 @@ fn encode_inner(
                 .destination
                 .extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                .is_some_and(|e| e.eq_ignore_ascii_case("mp4")||(archive&&e.eq_ignore_ascii_case("mkv")))
         })
         .ok_or(Error::InvalidDestination)?;
     let directory = request
@@ -646,7 +743,12 @@ fn encode_inner(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let directory = fs::canonicalize(directory).map_err(|e| io_error(e, cancel))?;
-    let destination = directory.join(name);
+    let mut destination = directory.join(name);
+    if archive{
+        let ext=crate::archive::extension(request.source,source.format.as_deref());
+        if !destination.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case(ext)){destination.set_extension(ext);}
+    }
+    observe(Event::Destination(&destination));
     let in_place=archive&&same_name&&crate::archive::same_path(&source_path,&destination);
     if !in_place{check_destination(&destination)?;}
     if same_name&&(source_stamp.is_none()||crate::archive::stamp(request.source).ok()!=source_stamp){return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::ArchiveNoReceipt)));}
@@ -693,12 +795,24 @@ fn encode_inner(
     }
     observe(Event::NvencOptions{caps:nvenc_caps,enabled:route==Route::Nvenc});
     let nvdec_supported=if route==Route::Nvenc {detector.nvdec_support(&hardware,plan.source)}else{None};
-    let filter=if route==Route::Nvenc {nvenc_video_filter(&plan,interlaced,nvdec_supported)}
+    let filter=if route==Route::Nvenc {nvenc_video_filter(&plan,clock,interlaced,nvdec_supported)}
         else {video_filter(&plan,interlaced,cpu_output_format(&plan,route))};
     observe(Event::VideoPipeline{route,cuda:route==Route::Nvenc,nvdec_supported,filter:&filter});
-    let stage = Stage::create(&directory).map_err(|e| io_error(e, cancel))?;
-    let output = stage.0.join("encoded.mp4");
+    let mut stage = Stage::create(&directory).map_err(|e| io_error(e, cancel))?;
+    let ext=destination.extension().and_then(|e|e.to_str()).ok_or(Error::InvalidDestination)?;
+    let staged=stage.0.join(format!("encoded.{}",ext.to_ascii_lowercase()));
+    let repaired=stage.0.join(format!("repaired.{}",ext.to_ascii_lowercase()));
+    let attached_cover=plan.archive&&source.streams.iter().any(crate::archive::cover);
+    // FFmpeg hybrid fragmentation can emit a phantom video track for
+    // attached_pic; ordinary MP4 preserves the cover without that risk.
+    let hybrid=ext.eq_ignore_ascii_case("mp4")&&!attached_cover&&!budget::short_video(plan.duration_us)&&hybrid_supported(request.ffmpeg,cancel);
+    if attached_cover{observe(Event::Diagnostic("MP4 muxer: ordinary MP4 for attached cover compatibility"));}
+    if hybrid{observe(Event::Diagnostic("MP4 muxer: hybrid_fragmented (recoverable fragments)"));}
+    let mut reached_end=false;
+    let outcome=(||{
+    let mut output=staged.clone();
     let mut rate = initial_bitrate(&plan, route, request.policy);
+    let mut recovered_errors=false;
     for reencodes in 0..=MAX_REENCODES {
         check_cancel(cancel)?;
         unchanged(&source.path, &source_meta, cancel)?;
@@ -711,40 +825,81 @@ fn encode_inner(
             request, &source, &plan, clock, interlaced, route, nvenc_caps, nvdec_supported, rate, &output,
         );
         let encoder = route.encoder(plan.codec);
-        let result = if let Some(report) = progress {
-            command
-                .args
-                .splice(0..0, ["-progress".into(), "pipe:1".into()]);
-            let result = process::run_with_stdout(&command, cancel, |reader| {
-                read_progress(reader, plan.duration_us, report);
-            });
-            finish_encoder(result.map(|(outcome, ())| outcome), encoder, cancel)
-        } else {
-            run_encoder(&command, encoder, cancel)
+        if hybrid{
+            let at=command.args.len()-1;
+            command.args.splice(at..at,["+hybrid_fragmented+frag_keyframe".into()]);
+            command.args.insert(at,"-movflags".into());
+        }
+        let attempt_start=Instant::now();
+        command.args.splice(0..0,["-progress".into(),"pipe:1".into()]);
+        let no_report=|_:u8,_:f64,_:Option<u64>|{};
+        let report=progress.unwrap_or(&no_report);
+        let result=process::run_with_stdout(&command,cancel,|reader|read_progress(reader,plan.duration_us,report));
+        let mut near_end=false;
+        let result=match result{
+            Ok((out,(frames,processed)))=>{
+                near_end=out.stop==Stop::Exited&&frames>0&&processed.abs_diff(plan.duration_us)<=1_000_000;
+                reached_end=frames>0&&processed.abs_diff(plan.duration_us)<=1_000_000;
+                let detail=format!("FFmpeg exit={} stop={:?}; frames={frames}, out_time_us={processed}, expected_us={}, elapsed={:.2}s",out.status,out.stop,plan.duration_us,attempt_start.elapsed().as_secs_f64());
+                observe(Event::Diagnostic(&detail));
+                finish_encoder(Ok(out),encoder,cancel)
+            }
+            Err(e)=>Err(io_error(e,cancel)),
         };
-        if let Err(Error::Process(detail)) = &result {
-            observe(Event::RouteFailed { route, detail });
+        match result{
+            Err(Error::Process(detail))=>{
+                observe(Event::RouteFailed{route,detail:&detail});
+                if !request.policy.skip_recoverable_errors||!near_end{return Err(Error::Process(detail));}
+                observe(Event::RecoverableDiagnostic(&detail));
+                recovered_errors=true;
+            }
+            Err(e)=>return Err(e),
+            Ok(Some(detail)) if request.policy.skip_recoverable_errors=>{
+                observe(Event::RecoverableDiagnostic(&detail));
+                recovered_errors=true;
+            }
+            Ok(Some(detail)) if archive=>return Err(Error::Process(detail)),
+            _=>{}
         }
-        result?;
         observe(Event::Validating);
-        let bytes = fs::metadata(&output)
-            .map_err(|e| io_error(e, cancel))?
-            .len();
-        if bytes == 0 {
-            return Err(Error::Process(crate::text::en(crate::text::Msg::EmptyOutput).into()));
+        let mut bytes=fs::metadata(&output).map_err(|e|io_error(e,cancel))?.len();
+        if bytes==0{return Err(Error::Process(crate::text::en(crate::text::Msg::EmptyOutput).into()));}
+        if archive||recovered_errors{
+            if let Err(issue)=validate_output(request,&source,&plan,&output,cancel){
+                observe(Event::Diagnostic(&format!("Output validation: {issue}")));
+                check_cancel(cancel)?;
+                // Preserve the encoded original even if stream-copy or its
+                // validation fails. Never invoke another encoder for repair.
+                let original_chapters=archive&&source.raw["chapters"].as_array().is_some_and(|a|!a.is_empty());
+                observe(Event::Repairing);
+                match remux(request,&output,&repaired,cancel,original_chapters){
+                    Ok(())=>{observe(Event::Validating);match validate_output(request,&source,&plan,&repaired,cancel){
+                        Ok(())=>{
+                            output=repaired.clone();
+                            bytes=fs::metadata(&output).map_err(|e|io_error(e,cancel))?.len();
+                            recovered_errors=true;
+                            observe(Event::Diagnostic("Lossless remux passed metadata validation; source retained"));
+                        }
+                        Err(e)=>return Err(Error::Process(format!("Output validation: {issue}; remux validation: {e}"))),
+                    }},
+                    Err(Error::Cancelled)=>return Err(Error::Cancelled),
+                    Err(e)=>return Err(Error::Process(format!("Output validation: {issue}; remux failed: {e:?}"))),
+                }
+            }
         }
+        let final_destination=if recovered_errors{
+            let warn=warning_destination(&destination)?;
+            check_destination(&warn)?;
+            warn
+        }else{destination.clone()};
         if archive {
             if bytes>=source_meta.len(){return Err(Error::ArchiveSkipped(crate::text::en(crate::text::Msg::ArchiveNoGain)));}
-            let verified=media::probe(request.ffprobe,&output,cancel).map_err(|e|io_error(e,cancel))?;
-            if !crate::archive::valid_output(&source,&verified,&plan){
-                return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::ArchiveInvalidOutput)));
-            }
             unchanged(&source.path,&source_meta,cancel)?;
             let current=crate::archive::stamp(&source_path).ok();
             if source_stamp.is_some()&&current!=source_stamp{return Err(Error::SourceChanged);}
-            let archive_receipt=source_stamp.filter(|s|crate::archive::stamp(request.source).ok()==Some(*s))
+            let archive_receipt=source_stamp.filter(|_|!recovered_errors).filter(|s|crate::archive::stamp(request.source).ok()==Some(*s))
                 .zip(crate::archive::stamp(&output).ok()).map(|(source,output)|crate::archive::Receipt{source,output});
-            if same_name{
+            if same_name&&!recovered_errors{
                 let receipt=archive_receipt.ok_or(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::ArchiveNoReceipt)))?;
                 File::options().write(true).open(&output).and_then(|f|f.sync_all()).map_err(|e|io_error(e,cancel))?;
                 check_cancel(cancel)?;
@@ -752,33 +907,34 @@ fn encode_inner(
                 return Ok(Published{path:destination,bytes,route,selection:decision.selection,
                     video_bps:rate,elapsed:start.elapsed(),
                     archive_receipt:if outcome.original_deleted||outcome.original_replaced{None}else{Some(receipt)},
-                    archive_original_deleted:outcome.original_deleted,archive_original_replaced:outcome.original_replaced,archive_warning:outcome.warning});
+                    archive_original_deleted:outcome.original_deleted,archive_original_replaced:outcome.original_replaced,archive_warning:outcome.warning,recovered_errors:false,review_receipt:None});
             }
-            publish(&output,&destination,cancel)?;
-            return Ok(Published{path:destination,bytes,route,selection:decision.selection,
+            publish(&output,&final_destination,cancel)?;
+            let review_receipt=if recovered_errors{source_stamp.zip(crate::archive::stamp(&final_destination).ok()).map(|(source,output)|crate::archive::Receipt{source,output})}else{None};
+            return Ok(Published{path:final_destination,bytes,route,selection:decision.selection,
                 video_bps:rate,elapsed:start.elapsed(),archive_receipt,
-                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None});
+                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None,recovered_errors,review_receipt});
         }
         let overage_allowed=accept_oversize(plan.duration_us,request.policy.retry_limit_minutes,reencodes,bytes,plan.limit_bytes);
         if budget::fits(plan.limit_bytes, Some(bytes)) || overage_allowed {
             unchanged(&source.path, &source_meta, cancel)?;
-            publish(&output, &destination, cancel)?;
+            publish(&output, &final_destination, cancel)?;
             if overage_allowed {
                 observe(Event::OversizeAccepted{measured:bytes,limit:plan.limit_bytes,minutes:request.policy.retry_limit_minutes});
             }
             let elapsed = start.elapsed();
             return Ok(Published {
-                path: destination,
+                path: final_destination,
                 bytes,
                 route,
                 selection: decision.selection,
                 video_bps: rate,
                 elapsed,
                 archive_receipt:None,
-                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None,
+                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None,recovered_errors,review_receipt:None,
             });
         }
-        let next = (reencodes < MAX_REENCODES)
+        let next = (reencodes < MAX_REENCODES && !recovered_errors)
             .then(|| retry_bitrate(&plan, rate, bytes))
             .flatten();
         observe(Event::Oversize {
@@ -792,6 +948,17 @@ fn encode_inner(
         remove(&output, cancel)?;
     }
     unreachable!("the last capacity retry returns a result")
+    })();
+    if outcome.is_err()&&!matches!(&outcome,Err(Error::Cancelled|Error::ArchiveSkipped(_)))&&(!matches!(&outcome,Err(Error::DiskFull))||reached_end){
+        // No cleanup of a nonempty candidate on unexpected failure.
+        for candidate in [&staged,&repaired]{
+            if fs::metadata(candidate).is_ok_and(|m|m.is_file()&&m.len()>0){
+                stage.1=true;
+                observe(Event::Retained(candidate));
+            }
+        }
+    }
+    outcome
 }
 
 #[cfg(test)]

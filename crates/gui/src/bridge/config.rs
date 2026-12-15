@@ -189,6 +189,7 @@ pub(super) fn policy(root:&Path)->io::Result<CompressionPolicy> {
     p.peak_percent=number("peak_percent",p.peak_percent)?;
     p.vbv_percent=number("vbv_percent",p.vbv_percent)?;
     if let Some(v)=doc.get("allow_bpp_downscale") {p.allow_bpp_downscale=v.as_bool().ok_or_else(||invalid("allow_bpp_downscale"))?;}
+    if let Some(v)=doc.get("skip_recoverable_errors"){p.skip_recoverable_errors=v.as_bool().ok_or_else(||invalid("skip_recoverable_errors"))?;}
     if !p.valid(){return Err(invalid("compression policy"));}
     Ok(p)
 }
@@ -205,7 +206,11 @@ pub(super) fn save_advanced(root:&Path,dirs:&str,p:CompressionPolicy)->io::Resul
     let a=archive(root)?;
     save_advanced_with_archive(root,dirs,p,&a)
 }
+#[cfg(test)]
 pub(super) fn save_advanced_with_archive(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions)->io::Result<()> {
+    save_advanced_options(root,dirs,p,a,retain_review(root)?)
+}
+pub(super) fn save_advanced_options(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions,retain:bool)->io::Result<()> {
     if !p.valid(){return Err(invalid("compression policy"));}
     let mut doc=document(root)?;
     doc.insert("directories".into(),from_legacy("directories.txt",dirs)?);
@@ -214,12 +219,59 @@ pub(super) fn save_advanced_with_archive(root:&Path,dirs:&str,p:CompressionPolic
     doc.insert("peak_percent".into(),json!(p.peak_percent));
     doc.insert("vbv_percent".into(),json!(p.vbv_percent));
     doc.insert("allow_bpp_downscale".into(),json!(p.allow_bpp_downscale));
+    doc.insert("skip_recoverable_errors".into(),json!(p.skip_recoverable_errors));
     doc.insert("archive".into(),json!({"directory":a.mode(),"custom":a.custom.as_deref().map(|p|p.to_string_lossy()).unwrap_or_default(),"same_name":a.same_name}));
+    doc.insert("retain_review_tasks".into(),json!(retain));
     write_document(root,&doc)
 }
 
+const REVIEW:&str="retained-tasks.json";
+const REVIEW_LIMIT:u64=128*1024*1024;
+pub(super) fn retain_review(root:&Path)->io::Result<bool>{
+    match document(root)?.get("retain_review_tasks"){
+        None=>Ok(true),Some(v)=>v.as_bool().ok_or_else(||invalid("retain_review_tasks"))
+    }
+}
+pub(super) fn read_review(root:&Path)->io::Result<Option<Vec<u8>>>{
+    use std::io::Read;
+    let file=match fs::File::open(root.join(REVIEW)){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e)};
+    let mut raw=Vec::new();
+    file.take(REVIEW_LIMIT+1).read_to_end(&mut raw)?;
+    if raw.len() as u64>REVIEW_LIMIT{return Err(invalid(REVIEW));}
+    Ok(Some(raw))
+}
+pub(super) fn save_review(root:&Path,raw:&str)->io::Result<()>{
+    if raw.len() as u64>REVIEW_LIMIT{return Err(invalid(REVIEW));}
+    if raw=="{\"tasks\":[],\"version\":1}"||raw=="{\"version\":1,\"tasks\":[]}"{return clear_review(root);}
+    write_file(root,REVIEW,raw)
+}
+pub(super) fn clear_review(root:&Path)->io::Result<()>{
+    match fs::remove_file(root.join(REVIEW)){Ok(())=>Ok(()),Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e)}
+}
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_option_and_snapshot_storage(){
+        let root=std::env::temp_dir().join(format!("dotorca-review-config-{}",std::process::id()));
+        let _=fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert!(retain_review(&root).unwrap());
+        assert!(read_review(&root).unwrap().is_none());
+        let raw=r#"{"version":1,"tasks":[{"source":"中文 🎬"}]}"#;
+        save_review(&root,raw).unwrap();
+        assert_eq!(read_review(&root).unwrap().as_deref(),Some(raw.as_bytes()));
+        let next=r#"{"version":1,"tasks":[{"source":"next"}]}"#;
+        save_review(&root,next).unwrap();
+        assert_eq!(read_review(&root).unwrap().as_deref(),Some(next.as_bytes()));
+        save_advanced_options(&root,"\n\n",CompressionPolicy::default(),&super::super::ArchiveOptions::default(),false).unwrap();
+        assert!(!retain_review(&root).unwrap());
+        save(&root,LANGUAGE,"zh-CN\n").unwrap();
+        assert!(!retain_review(&root).unwrap());
+        clear_review(&root).unwrap();
+        clear_review(&root).unwrap();
+        assert!(read_review(&root).unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
     use super::*;
 
     #[test]
@@ -293,7 +345,7 @@ mod tests {
         assert_eq!(policy(&dir).unwrap().retry_limit_minutes,0);
         save_advanced(&dir,&dirs,CompressionPolicy{retry_limit_minutes:120,..CompressionPolicy::default()}).unwrap();
         assert_eq!(policy(&dir).unwrap().retry_limit_minutes,120);
-        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:90,peak_percent:110,vbv_percent:150,allow_bpp_downscale:false};
+        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:90,peak_percent:110,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false};
         save_advanced(&dir,&dirs,custom).unwrap();
         assert_eq!(policy(&dir).unwrap(),custom);
         save_advanced(&dir,&dirs,CompressionPolicy::default()).unwrap();

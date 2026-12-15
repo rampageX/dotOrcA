@@ -4,7 +4,7 @@ use std::ffi::CStr;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language { #[default] En, Zh }
 #[derive(Clone, Copy)]
-pub enum Msg { PositiveMiB, PercentRange, InvalidResolution, WorkerStopped, AbsolutePath, WorkerUnavailable, WaitStop, QueueFull, IdExhausted, WaitClear, QueueUnavailable, ResetFinished, CancelBefore, SoftwareFallback, RouteReason, NoCompatible, Preflight, EncoderFailed, Oversize, SourceEmpty, ZeroLimit, MakeOutput, MissingTool, OutputMetadata, CancelDuring, SourceWithin, SourceRetained, Exists, ExistsRetained, ProcessFailed, HardwareUnavailable, AccessDenied, LogFailed, Unknown, UnknownDepth, UnknownFps, UnknownPixel, Bwdif, OriginalCadence, Depth, Fps, TargetSummary, Container, Video, Color, Audio, Subtitle, LocateExe, ExeDirectory, StartQueue, InvalidLength, InvalidUtf8, WholeTarget, InvalidCodec, InvalidMode, QueueSummary, Clearing, Reading, DiagnosticShort, Queued, WaitingWorker, Inspecting, Checking, Encoding, Validating, Retrying, Cancelling, Saved, Skipped, Failed, Cancelled, SourceStatus, SizeUnknown, TargetStatus, MaxStatus, OriginalRetained, SettingsStart, RetryStatus, OutputStatus, ErrorHeader, Failure, SkipDetail, SourceSize, SourcePath, NoSourceMeta, Planned, Destination, SavedOutput, NoOutputMeta, NotAvailable, ConfigError, ConfigRead, NoTimeBase, TimeBaseLarge, EmptyOutput, MissingStreams, MissingFormat, InvalidStream, NotRegular, ProbeLimit, DetectCancelled, AbsoluteFfmpeg, AbsoluteExe, ExeExtension, CancelledLaunch, StdoutPanic, StderrPanic, DiskFull, InvalidDestination, SourceChanged, DynamicHdr, CapacityExceeded, UnsupportedMedia, UnknownDuration, UnsupportedStreams, UnknownGeometry, UnknownChannels, InsufficientCapacity, RateOverflow, NoRoute, IoError, EncodingToolQuery, ProbeError, HardwareNotListed, AdapterAbsent, SuspendedThreads, InitialThread, ThreadOwner, SuspendCount, LowBpp, AdaptiveScale, SpeedStatus, NvencNo10Bit, NvencOptions, NvencUnknown, VideoBrief, SourceMetadata, Progressive, Interlaced, MetadataReading, AttemptRate, VideoPipeline, CudaPipeline, CpuFilters, OversizeAccepted, OversizeSaved, InvalidPolicy, CompressionPolicy, Enabled, Disabled, HybridCudaPipeline, UnknownCudaPipeline, FrameLimit, InvalidFrameLimit, ClipboardImport, ClipboardUnreadable, ClipboardImportError, ArchiveAlreadyAv1, ArchiveLowRate, ArchiveExtraStreams, ArchiveNoGain, ArchiveInvalidOutput, ArchiveNoReceipt, ArchivePlan, ArchiveDeleting, ArchiveQueueBusy, ArchiveNothingToDelete, ArchiveDeleted, ArchiveDeleteFailed, ArchiveDeleteSummary, ArchiveAuto, ArchiveRecovery, ArchiveSameNameDone }
+pub enum Msg { PositiveMiB, PercentRange, InvalidResolution, WorkerStopped, AbsolutePath, WorkerUnavailable, WaitStop, QueueFull, IdExhausted, WaitClear, QueueUnavailable, ResetFinished, CancelBefore, SoftwareFallback, RouteReason, NoCompatible, Preflight, EncoderFailed, Oversize, SourceEmpty, ZeroLimit, MakeOutput, MissingTool, OutputMetadata, CancelDuring, SourceWithin, SourceRetained, Exists, ExistsRetained, ProcessFailed, HardwareUnavailable, AccessDenied, LogFailed, Unknown, UnknownDepth, UnknownFps, UnknownPixel, Bwdif, OriginalCadence, Depth, Fps, TargetSummary, Container, Video, Color, Audio, Subtitle, LocateExe, ExeDirectory, StartQueue, InvalidLength, InvalidUtf8, WholeTarget, InvalidCodec, InvalidMode, QueueSummary, Clearing, Reading, DiagnosticShort, Queued, WaitingWorker, Inspecting, Checking, Encoding, Validating, Retrying, Cancelling, Saved, Skipped, Failed, Cancelled, SourceStatus, SizeUnknown, TargetStatus, MaxStatus, OriginalRetained, SettingsStart, RetryStatus, OutputStatus, ErrorHeader, Failure, SkipDetail, SourceSize, SourcePath, NoSourceMeta, Planned, Destination, SavedOutput, NoOutputMeta, NotAvailable, ConfigError, ConfigRead, NoTimeBase, TimeBaseLarge, EmptyOutput, MissingStreams, MissingFormat, InvalidStream, NotRegular, ProbeLimit, DetectCancelled, AbsoluteFfmpeg, AbsoluteExe, ExeExtension, CancelledLaunch, StdoutPanic, StderrPanic, DiskFull, InvalidDestination, SourceChanged, DynamicHdr, CapacityExceeded, UnsupportedMedia, UnknownDuration, UnsupportedStreams, UnknownGeometry, UnknownChannels, InsufficientCapacity, RateOverflow, NoRoute, IoError, EncodingToolQuery, ProbeError, HardwareNotListed, AdapterAbsent, SuspendedThreads, InitialThread, ThreadOwner, SuspendCount, LowBpp, AdaptiveScale, SpeedStatus, NvencNo10Bit, NvencOptions, NvencUnknown, VideoBrief, SourceMetadata, Progressive, Interlaced, MetadataReading, AttemptRate, VideoPipeline, CudaPipeline, CpuFilters, OversizeAccepted, OversizeSaved, InvalidPolicy, CompressionPolicy, Enabled, Disabled, HybridCudaPipeline, UnknownCudaPipeline, FrameLimit, InvalidFrameLimit, ClipboardImport, ClipboardUnreadable, ClipboardImportError, ArchiveAlreadyAv1, ArchiveLowRate, ArchiveExtraStreams, ArchiveNoGain, ArchiveInvalidOutput, ArchiveNoReceipt, ArchivePlan, ArchiveDeleting, ArchiveQueueBusy, ArchiveNothingToDelete, ArchiveDeleted, ArchiveDeleteFailed, ArchiveDeleteSummary, ArchiveAuto, ArchiveRecovery, ArchiveSameNameDone, ArchiveIgnoreHint, ArchiveBlockedTrack, MediaDuration, VideoDuration, RecoveryPolicy, RecoveryDiagnostic, RecoverySaved, RecoveryInvalidOutput, EtaStatus, ReviewWaiting, ReviewUnavailable, ReviewReplacing, ReviewReplaced, ReviewReplaceFailed, RepairingOutput }
 const MESSAGES: &[(&str, &str)] = &[
     ("Enter a positive whole number of MiB within range.", "请输入范围内的正整数 MiB。"),
     ("Enter a whole percentage from 1 to 100.", "请输入 1 至 100 的整数百分比。"),
@@ -48,7 +48,7 @@ const MESSAGES: &[(&str, &str)] = &[
     ("{}-bit", "{} bit"),
     ("{} fps (average)", "{} fps（平均）"),
     ("{} | {} × {} | {} | {} | {} | Video {} kb/s | Audio tracks {}", "{} | {} × {} | {} | {} | {} | 视频 {} kb/s | 音轨数 {}"),
-    ("Container: {} | Duration: {} | Overall bitrate: {}", "封装：{} | 时长：{} | 总码率：{}"),
+    ("Container: {} | Overall bitrate: {}", "封装：{} | 总码率：{}"),
     ("Video: {} | {} × {} | {} | {} | {} | {} | {} | {}", "视频：{} | {} × {} | {} | {} | {} | {} | {} | {}"),
     ("Color: {} / {} / {} / {} | Field order: {}", "色彩：{} / {} / {} / {} | 场序：{}"),
     ("Audio: {} | {} channels | {} | {} Hz | {}", "音频：{} | {} 声道 | {} | {} Hz | {}"),
@@ -61,7 +61,7 @@ const MESSAGES: &[(&str, &str)] = &[
     ("Enter a whole number for the target.", "请输入整数目标容量。"),
     ("Invalid output codec.", "输出编码格式无效。"),
     ("Invalid capacity mode.", "容量模式无效。"),
-    ("{}/{} finished   |   {} slots   |   {} saved   |   {} skipped   |   {} failed   |   {} cancelled", "{}/{} 已结束   |   {} 并行   |   {} 已保存   |   {} 已跳过   |   {} 失败   |   {} 已取消"),
+    ("{}/{} finished   |   {} slots   |   {} saved   |   {} warnings   |   {} skipped   |   {} failed   |   {} cancelled", "{}/{} 已结束   |   {} 并行   |   {} 已保存   |   {} 警告   |   {} 已跳过   |   {} 失败   |   {} 已取消"),
     ("Stopping and clearing all tasks…", "正在停止并清空全部任务…"),
     ("reading…", "读取中…"),
     ("[Diagnostic shortened in UI; see task log.]", "[界面日志已截短，请查看任务日志。]"),
@@ -164,7 +164,7 @@ const MESSAGES: &[(&str, &str)] = &[
     ("Unable to read clipboard text (unavailable, invalid or too large).", "无法读取剪贴板文本（不可用、无效或过大）。"),
     ("Clipboard: {} added, {} invalid, {} rejected | {}", "剪贴板：导入 {} 个，无效 {} 个，未入队 {} 个 | {}"),
     ("Source is already AV1", "源视频已经是 AV1"),
-    ("Source BPP is at or below 0.04", "源视频 BPP 不超过 0.04"),
+    ("Source video bitrate is at or below target AV1 bitrate (BPP 0.04)", "源视频码率不超过目标 AV1 码率（BPP 0.04）"),
     ("Archive skipped: additional streams cannot be safely retained", "存档跳过：无法安全保留额外轨道"),
     ("Archive output was not smaller; original retained", "存档成品未缩小，保留原文件"),
     ("Archive output metadata validation failed", "存档成品元数据验证失败"),
@@ -179,6 +179,21 @@ const MESSAGES: &[(&str, &str)] = &[
     ("Auto (BPP 0.04)", "自动（BPP 0.04）"),
     ("Original retained in recovery folder: {} | {}", "原文件保存在恢复目录：{} | {}"),
     ("Same-name archive published; original replaced or deleted", "同名存档已发布，原文件已替换或删除"),
+    ("Archive: ignoring RTP hint track {}", "存档：忽略 RTP 提示轨 {}"),
+    ("Archive: unsupported track {}", "存档：不支持的额外轨道 {}"),
+    ("Duration: {}", "时长：{}"),
+    ("Video duration: {}", "视频轨时长：{}"),
+    ("Skip recoverable errors: {}", "跳过所有可忽略的错误：{}"),
+    ("FFmpeg reported recoverable errors; checking output", "FFmpeg 报告错误，继续检查成品"),
+    ("Saved with warnings (_WARN); original retained", "完成（有警告，_WARN）；保留原文件"),
+    ("Recovered output failed duration or track validation", "容错成品时长或轨道校验失败"),
+    ("ETA ~{}", "ETA ~{}"),
+    ("Awaiting manual review","等待人工验收"),
+    ("No eligible warning archive or FFprobe unavailable","没有符合条件的警告存档，或 FFprobe 不可用"),
+    ("Validating and replacing reviewed output...","正在校验并替换人工验收成品…"),
+    ("Manual review accepted; original replaced","人工验收通过，已替换源文件"),
+    ("Manual replacement failed: {}","人工替换失败：{}"),
+    ("Lossless remux in progress","正在无损重封装"),
 ];
 const LABELS: &[(&CStr, &CStr)] = &[
     (c"Details", c"详情"),
@@ -253,7 +268,23 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"Source directory", c"源文件目录"),
     (c"Custom", c"自定义"),
     (c"Output same name", c"输出同名文件"),
-    (c"In archive mode, after successful encoding the original is deleted automatically and the output keeps the original name (MP4 extension).", c"存档模式下，成功转码后，自动删除源文件，并且把成功的文件改名为原文件名（MP4 扩展名）。"),
+    (c"In archive mode, after successful encoding the original is deleted automatically and the output keeps the original basename and selected archive container extension.", c"存档模式下，成功转码后，自动删除源文件，并且把成功的文件改名为原文件主名（按存档封装确定扩展名）。"),
+    (c"Skip all recoverable errors", c"跳过所有可忽略的错误"),
+    (c"Outputs with errors use _WARN and retain originals; fatal errors still fail.", c"有错误的成品追加 _WARN 并保留原文件；不可恢复错误仍失败。"),
+    (c"%u/%u finished", c"%u/%u 已结束"),
+    (c"%u slots", c"%u 并行"),
+    (c"%u saved", c"%u 已保存"),
+    (c"%u warnings", c"%u 警告"),
+    (c"%u skipped", c"%u 已跳过"),
+    (c"%u failed", c"%u 失败"),
+    (c"%u cancelled", c"%u 已取消"),
+    (c"No matching tasks. Click the total to show all.", c"没有匹配任务，点击总数恢复全部。"),
+    (c"Retain failed and warning tasks on exit",c"退出时保留失败及警告任务"),
+    (c"Restore for review only on next launch; clearing tasks removes the saved records.",c"下次启动恢复供检查，不自动编码；主动清空任务会清除记录。"),
+    (c"Unable to save retained tasks. Check write access to retained-tasks.json beside the EXE.",c"无法保存保留任务，请检查 EXE 同级 retained-tasks.json 的写入权限。"),
+    (c"Confirm replacement",c"确认替换"),
+    (c"Replace the original with this manually reviewed archive?",c"已人工检查该警告成品，确认替换源文件？"),
+    (c"The original will be permanently removed after safe publication. Old records have no historical file identity; the current pair will be checked again. Verify the file and playback first.",c"安全发布后永久移除源文件。旧任务没有历史文件身份，将重新校验当前文件；请先确认文件对应关系及播放正常。"),
 ];
 pub fn label(lang: Language, id: u32) -> &'static CStr { let pair = LABELS.get(id as usize).copied().unwrap_or((c"", c"")); if lang == Language::Zh { pair.1 } else { pair.0 } }
 pub fn literal(lang: Language, key: Msg) -> &'static str { let p = MESSAGES[key as usize]; if lang == Language::Zh { p.1 } else { p.0 } }
@@ -314,7 +345,16 @@ pub fn video_summary(info: &MediaInfo) -> Option<String> {
 }
 pub fn media_summary(info: &MediaInfo) -> String {
     let unknown=en(Msg::Unknown);
-    let mut lines=vec![message!(Container,info.format.as_deref().unwrap_or(unknown),timecode(info.duration_us),bitrate(&info.raw["format"]["bit_rate"]))];
+    // Presentation only: prefer actual container duration, label a video
+    // stream fallback separately; never substitute encoding elapsed time.
+    let duration=if let Some(us)=info.duration_us.filter(|&n|n>0){
+        message!(MediaDuration,timecode(Some(us)))
+    }else if let Some(us)=info.streams.iter()
+        .find(|s|s.kind.as_deref()==Some("video")&&!s.attached_picture)
+        .and_then(|s|s.duration_us).filter(|&n|n>0){
+        message!(VideoDuration,timecode(Some(us)))
+    }else{message!(MediaDuration,unknown)};
+    let mut lines=vec![duration,message!(Container,info.format.as_deref().unwrap_or(unknown),bitrate(&info.raw["format"]["bit_rate"]))];
     for s in &info.streams {
         match s.kind.as_deref() {
             Some("video") if !s.attached_picture => {
@@ -329,4 +369,21 @@ pub fn media_summary(info: &MediaInfo) -> String {
     lines.join("\n")
 }
 pub fn pipeline_error(error: pipeline::Error) -> String { use pipeline::Error as E; match error { E::Budget(e)=>en(match e { budget::Error::UnknownDuration=>Msg::UnknownDuration,budget::Error::UnsupportedStreams=>Msg::UnsupportedStreams,budget::Error::UnknownGeometry=>Msg::UnknownGeometry,budget::Error::UnknownChannels=>Msg::UnknownChannels,budget::Error::InsufficientCapacity=>Msg::InsufficientCapacity,budget::Error::RateOverflow=>Msg::RateOverflow }).into(), E::Cancelled=>en(Msg::CancelDuring).into(), E::DiskFull=>en(Msg::DiskFull).into(), E::DestinationExists=>en(Msg::Exists).into(), E::InvalidDestination=>en(Msg::InvalidDestination).into(), E::SourceChanged=>en(Msg::SourceChanged).into(), E::UnsupportedDynamicHdr=>en(Msg::DynamicHdr).into(), E::UnsupportedMedia(s)=>message!(UnsupportedMedia,s), E::Io(e)=>message!(IoError,e), E::Process(s)=>s, E::NoRoute=>en(Msg::NoRoute).into(), E::HardwareRouteUnavailable=>en(Msg::HardwareUnavailable).into(), E::CapacityExceeded{limit,measured}=>message!(CapacityExceeded,measured,limit), E::ArchiveSkipped(reason)=>reason.into() } }
-#[cfg(test)] mod tests { use super::*; #[test] fn known_templates_keep_values_and_raw_text() { assert_eq!(crate::media::Hdr::Sdr.label(),"SDR"); assert_eq!(crate::media::Hdr::Pq.label(),"PQ"); assert_eq!(crate::media::Hdr::Hlg.label(),"HLG"); assert_eq!(codec_label("aac"),"AAC"); assert_eq!(localize(Language::Zh,&message!(VideoBrief,"HEVC Main 10",1920,1080,message!(Depth,10),message!(Fps,"29.970"),en(Msg::Unknown),en(Msg::Interlaced),"SDR")),"源视频：HEVC Main 10 | 1920 × 1080 | 10 bit | 29.970 fps（平均） | 未知 | 隔行 | SDR"); assert_eq!(localize(Language::Zh,&message!(MissingTool,"C:\\unknown\\ffmpeg.exe")),"未找到 FFmpeg/FFprobe 工具组：C:\\unknown\\ffmpeg.exe（自动模式也搜索 PATH）"); assert_eq!(localize(Language::Zh,&message!(TargetSummary,"HEVC",1920,1080,"10-bit","PQ",en(Msg::OriginalCadence),1000,2)),"HEVC | 1920 × 1080 | 10 bit | PQ | 保留原帧率 | 视频 1000 kb/s | 音轨数 2"); assert_eq!(localize(Language::Zh,"arbitrary FFmpeg diagnostic"),"arbitrary FFmpeg diagnostic"); } }
+#[cfg(test)] mod tests { use super::*;
+    #[test]
+    fn media_duration_has_its_own_line_and_explicit_fallback(){
+        let mut raw=serde_json::json!({"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"14391.594667","bit_rate":"6457000"},"streams":[
+            {"index":0,"codec_type":"video","codec_name":"h264","duration":"14391.443733","width":1920,"height":1080},
+            {"index":1,"codec_type":"audio","duration":"14391.594667"}]});
+        let parse=|v:&serde_json::Value|crate::media::parse("test.mp4".into(),v.to_string().as_bytes()).unwrap();
+        let info=parse(&raw);
+        let summary=media_summary(&info);
+        assert_eq!(summary.lines().next(),Some("Duration: 03:59:51.594"));
+        assert_eq!(lines(Language::Zh,&summary).lines().next(),Some("时长：03:59:51.594"));
+        raw["format"]["duration"]=serde_json::json!("N/A");
+        assert_eq!(media_summary(&parse(&raw)).lines().next(),Some("Video duration: 03:59:51.443"));
+        raw["streams"][0]["duration"]=serde_json::Value::Null;
+        assert_eq!(media_summary(&parse(&raw)).lines().next(),Some("Duration: unknown"));
+        assert_eq!(timecode(Some(360_000_000_000)),"100:00:00.000");
+    }
+    #[test] fn known_templates_keep_values_and_raw_text() { assert_eq!(crate::media::Hdr::Sdr.label(),"SDR"); assert_eq!(crate::media::Hdr::Pq.label(),"PQ"); assert_eq!(crate::media::Hdr::Hlg.label(),"HLG"); assert_eq!(codec_label("aac"),"AAC"); assert_eq!(localize(Language::Zh,&message!(VideoBrief,"HEVC Main 10",1920,1080,message!(Depth,10),message!(Fps,"29.970"),en(Msg::Unknown),en(Msg::Interlaced),"SDR")),"源视频：HEVC Main 10 | 1920 × 1080 | 10 bit | 29.970 fps（平均） | 未知 | 隔行 | SDR"); assert_eq!(localize(Language::Zh,&message!(MissingTool,"C:\\unknown\\ffmpeg.exe")),"未找到 FFmpeg/FFprobe 工具组：C:\\unknown\\ffmpeg.exe（自动模式也搜索 PATH）"); assert_eq!(localize(Language::Zh,&message!(TargetSummary,"HEVC",1920,1080,"10-bit","PQ",en(Msg::OriginalCadence),1000,2)),"HEVC | 1920 × 1080 | 10 bit | PQ | 保留原帧率 | 视频 1000 kb/s | 音轨数 2"); assert_eq!(localize(Language::Zh,"arbitrary FFmpeg diagnostic"),"arbitrary FFmpeg diagnostic"); } }

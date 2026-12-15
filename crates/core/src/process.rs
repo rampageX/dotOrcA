@@ -35,6 +35,42 @@ fn drain(mut r: impl Read, limit: usize) -> io::Result<Capture> {
     }
     Ok(Capture { bytes, discarded })
 }
+// Keep stdout's prefix-only contract (particularly ffprobe JSON). Stderr
+// instead retains both ends, without an unbounded buffer or pipe backpressure.
+fn drain_stderr(mut r: impl Read, limit: usize) -> io::Result<Capture> {
+    let head_limit=limit/4;
+    let tail_limit=limit-head_limit;
+    let mut head=Vec::new();
+    let mut tail=std::collections::VecDeque::<u8>::new();
+    let mut total=0u64;
+    let mut buf=[0u8;8192];
+    loop {
+        let n=match r.read(&mut buf){Ok(0)=>break,Ok(n)=>n,Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,Err(e)=>return Err(e)};
+        total=total.saturating_add(n as u64);
+        let first=n.min(head_limit.saturating_sub(head.len()));
+        head.extend_from_slice(&buf[..first]);
+        let remaining=&buf[first..n];
+        if remaining.len()>=tail_limit {
+            tail.clear();
+            tail.extend(&remaining[remaining.len()-tail_limit..]);
+        }else{
+            let excess=(tail.len()+remaining.len()).saturating_sub(tail_limit);
+            tail.drain(..excess);
+            tail.extend(remaining);
+        }
+    }
+    let discarded=total.saturating_sub((head.len()+tail.len()) as u64);
+    head.extend(tail);
+    Ok(Capture{bytes:head,discarded})
+}
+pub(crate) fn stderr_text(c:&Capture)->String{
+    if c.discarded==0{return String::from_utf8_lossy(&c.bytes).into_owned();}
+    let split=c.bytes.len()/4;
+    // Decode each retained byte range separately; no invalid UTF-8 escapes.
+    format!("{}\n[stderr truncated: {} bytes omitted]\n{}",
+        String::from_utf8_lossy(&c.bytes[..split]),c.discarded,
+        String::from_utf8_lossy(&c.bytes[split..]))
+}
 pub fn run(req: &Request, cancelled: &AtomicBool) -> io::Result<Outcome> {
     let (outcome, stdout) = run_with_stdout(req, cancelled, |reader| drain(reader, req.stdout_limit))?;
     Ok(Outcome { stdout: stdout?, ..outcome })
@@ -63,7 +99,7 @@ pub(crate) fn run_with_stdout<T: Send>(
     // Scoped readers are independent of caller/UI, and always drain both pipes.
     thread::scope(|scope| {
         let a = scope.spawn(move || read_stdout(stdout));
-        let b = scope.spawn(move || drain(stderr, req.stderr_limit));
+        let b = scope.spawn(move || drain_stderr(stderr, req.stderr_limit));
         let result = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok((Stop::Exited, status)),
@@ -95,6 +131,17 @@ mod tests {
     #[test] fn bounded_capture() {
         let c=drain(&b"0123456789"[..],4).unwrap();
         assert_eq!(c.bytes,b"0123"); assert_eq!(c.discarded,6);
+    }
+    #[test] fn stderr_keeps_both_ends_and_exact_omission(){
+        let raw=format!("HEAD{}TAIL","中".repeat(40000));
+        let c=drain_stderr(raw.as_bytes(),65536).unwrap();
+        assert_eq!(c.bytes.len(),65536);
+        assert_eq!(c.discarded,(raw.len()-65536) as u64);
+        let s=stderr_text(&c);
+        assert!(s.starts_with("HEAD")&&s.ends_with("TAIL"));
+        assert!(s.contains(&format!("{} bytes omitted",c.discarded)));
+        assert_eq!(drain_stderr(&b"abc"[..],0).unwrap().discarded,3);
+        assert_eq!(drain_stderr(&b"abc"[..],16).unwrap().bytes,b"abc");
     }
     #[cfg(windows)]
     #[test] fn shell_scripts_rejected() {

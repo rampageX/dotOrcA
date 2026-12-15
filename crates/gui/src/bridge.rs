@@ -13,11 +13,16 @@ use std::{cell::RefCell, ffi::c_char, fs, io, path::{Path, PathBuf}, ptr, sync::
 struct Gui {
     queue: Option<Queue>,
     snapshot: Vec<Arc<Job>>,
+    frame_slots:u32,
+    frame_notice:String,
     notice: String,
     language: Language,
     paths: Paths,
     policy: CompressionPolicy,
     archive:ArchiveOptions,
+    retain_review:bool,
+    review_initialized:bool,
+    review_read_failed:bool,
 }
 
 #[derive(Clone,Debug,Default,PartialEq,Eq)]
@@ -62,9 +67,23 @@ thread_local! {
 #[cfg(any(windows, test))]
 pub fn shutdown() {
     let queue = APP.with_borrow_mut(|app| app.queue.take());
-    if let Some(queue) = queue {
-        queue.shutdown();
+    if let Some(queue) = queue { queue.shutdown(); }
+}
+#[cfg(windows)]
+pub fn shutdown_persist()->io::Result<()>{
+    let (queue,initialized,enabled,read_failed)=APP.with_borrow_mut(|app|
+        (app.queue.take(),app.review_initialized,app.retain_review,app.review_read_failed));
+    let jobs=queue.map_or_else(Vec::new,Queue::shutdown_snapshot);
+    // A secondary SendTo process never initializes the GUI and must not write.
+    if !initialized{return Ok(());}
+    if read_failed{
+        if enabled&&jobs.iter().any(|j|j.phase==Phase::Failed||(j.phase==Phase::Published&&j.recovered_errors)){
+            return Err(io::Error::other("Existing retained-task snapshot could not be read; preserved without overwrite"));
+        }
+        return Ok(());
     }
+    let root=config_dir()?;
+    if enabled{config::save_review(&root,&orca_core::queue::review_snapshot(&jobs)?)}else{config::clear_review(&root)}
 }
 
 fn boundary(action: impl FnOnce(&mut Gui) -> i32) -> i32 {
@@ -114,6 +133,21 @@ pub extern "C" fn orca_ui_init(system_zh: i32) -> i32 {
         match config_dir().and_then(|root|config::archive(&root)){
             Ok(options)=>app.archive=options,
             Err(e)=>{app.archive=ArchiveOptions::default();app.notice=message!(ConfigRead,e);}
+        }
+        app.review_initialized=true;
+        match config_dir().and_then(|root|config::retain_review(&root)){
+            Ok(enabled)=>app.retain_review=enabled,
+            Err(e)=>{app.review_read_failed=true;app.notice=message!(ConfigRead,e);}
+        }
+        if app.retain_review&&!app.review_read_failed{
+            let result=(||->io::Result<()>{
+                let root=config_dir()?;
+                if let Some(raw)=config::read_review(&root)?{
+                    app.queue().map_err(io::Error::other)?.restore_review(&raw)?;
+                }
+                Ok(())
+            })();
+            if let Err(e)=result{app.review_read_failed=true;app.notice=message!(ConfigRead,e);}
         }
         i32::from(app.language == Language::Zh)
     })
@@ -236,11 +270,11 @@ pub unsafe extern "C" fn orca_get_directory(kind:i32,out:*mut c_char,cap:usize) 
 #[repr(C)]
 #[derive(Clone,Copy)]
 pub struct UiPolicy {
-    retry:[c_char;12],budget:[c_char;12],peak:[c_char;12],vbv:[c_char;12],bpp:i32,
+    retry:[c_char;12],budget:[c_char;12],peak:[c_char;12],vbv:[c_char;12],bpp:i32,recover:i32,
 }
 impl UiPolicy {
     fn from_policy(p:CompressionPolicy)->Self {
-        let mut v=Self{retry:[0;12],budget:[0;12],peak:[0;12],vbv:[0;12],bpp:i32::from(p.allow_bpp_downscale)};
+        let mut v=Self{retry:[0;12],budget:[0;12],peak:[0;12],vbv:[0;12],bpp:i32::from(p.allow_bpp_downscale),recover:i32::from(p.skip_recoverable_errors)};
         for (buf,n) in [(&mut v.retry,p.retry_limit_minutes),(&mut v.budget,p.video_budget_percent),(&mut v.peak,p.peak_percent),(&mut v.vbv,p.vbv_percent)] {
             unsafe{write_text(buf.as_mut_ptr(),buf.len(),&n.to_string());}
         }
@@ -253,9 +287,9 @@ impl UiPolicy {
             if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit){return None;}
             std::str::from_utf8(&bytes).ok()?.parse::<u32>().ok()
         };
-        if !(0..=1).contains(&self.bpp){return None;}
+        if !(0..=1).contains(&self.bpp)||!(0..=1).contains(&self.recover){return None;}
         let p=CompressionPolicy{retry_limit_minutes:number(&self.retry)?,video_budget_percent:number(&self.budget)?,
-            peak_percent:number(&self.peak)?,vbv_percent:number(&self.vbv)?,allow_bpp_downscale:self.bpp==1};
+            peak_percent:number(&self.peak)?,vbv_percent:number(&self.vbv)?,allow_bpp_downscale:self.bpp==1,skip_recoverable_errors:self.recover==1};
         p.valid().then_some(p)
     }
 }
@@ -273,8 +307,10 @@ pub unsafe extern "C" fn orca_get_archive(mode:*mut i32,same_name:*mut i32)->i32
     boundary(|app|{unsafe{mode.write(app.archive.mode());same_name.write(i32::from(app.archive.same_name));}1})
 }
 #[no_mangle]
+pub extern "C" fn orca_get_retain_review()->i32{boundary(|app|i32::from(app.retain_review))}
+#[no_mangle]
 pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*const c_char,tn:usize,value:*const UiPolicy,
-    archive_mode:i32,archive_path:*const c_char,archive_len:usize,same_name:i32) -> i32 {
+    archive_mode:i32,archive_path:*const c_char,archive_len:usize,same_name:i32,retain_review:i32) -> i32 {
     if value.is_null() || !value.is_aligned(){return -1;}
     boundary(|app| {
         let out=if on==0 {""} else {match unsafe{utf8(output,on,131072)}{Ok(v)=>v,Err(_)=>return 0}};
@@ -284,8 +320,17 @@ pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*
         let Some(policy)=(unsafe{value.read()}).parse() else{return 2;};
         let custom=if archive_len==0{""}else{match unsafe{utf8(archive_path,archive_len,131072)}{Ok(v)=>v,Err(_)=>return 0}};
         let Some(archive)=ArchiveOptions::parse(archive_mode,custom,same_name)else{return 0;};
-        match config_dir().and_then(|root|config::save_advanced_with_archive(&root,&format!("{out}\n{tool}\n"),policy,&archive)){
-            Ok(())=>{app.paths=paths;app.policy=policy;app.archive=archive;app.notice.clear();1},
+        if !(0..=1).contains(&retain_review){return 2;}
+        let enabled=retain_review==1;
+        match config_dir().and_then(|root|config::save_advanced_options(&root,&format!("{out}\n{tool}\n"),policy,&archive,enabled)){
+            Ok(())=>{
+                app.paths=paths;app.policy=policy;app.archive=archive;app.retain_review=enabled;app.notice.clear();
+                if !enabled{
+                    app.review_read_failed=false;
+                    if let Err(e)=config_dir().and_then(|root|config::clear_review(&root)){app.notice=message!(ConfigError,e);}
+                }
+                1
+            },
             Err(e)=>{app.notice=message!(ConfigError,e);3}
         }
     })
@@ -437,9 +482,24 @@ pub extern "C" fn orca_action(action: u32, id: u32) -> i32 {
         };
         match action {
             1 => queue.cancel(id),
-            2 => queue.clear_finished(),
-            3 => queue.clear_all(),
+            2|3 => {
+                if queue.archive_delete_status().1{return 0;}
+                if action==2{queue.clear_finished();}else{queue.clear_all();}
+                // Explicit clear also invalidates the previous session snapshot.
+                if app.review_initialized{
+                    match config_dir().and_then(|root|config::clear_review(&root)){
+                        Ok(())=>app.review_read_failed=false,
+                        Err(e)=>app.notice=message!(ConfigError,e),
+                    }
+                }
+            },
             5 => if let Err(error)=queue.delete_archived_sources(){app.notice=error.into();return 0;},
+            6 => {
+                let Some((_,ffprobe))=config_dir().ok().and_then(|root|app.paths.resolve_tools(&root))else{
+                    app.notice=text::en(Msg::ReviewUnavailable).into();return 0;
+                };
+                if let Err(error)=queue.confirm_warning(id,ffprobe){app.notice=error.into();return 0;}
+            },
             4 => if let Err(error) = queue.reset(id) {
                 app.notice = error.into();
                 return 0;
@@ -457,6 +517,44 @@ pub extern "C" fn orca_archive_delete_count()->i32{
     }))
 }
 
+// Category IDs are shared with the native status strip. Zero is the
+// unfiltered view (and the category of nonterminal tasks).
+fn result_category(phase:Phase,warn:bool)->u32{
+    match phase{
+        Phase::Published=>if warn{2}else{1},
+        Phase::Skipped=>3,
+        Phase::Failed=>4,
+        Phase::Cancelled=>5,
+        _=>0,
+    }
+}
+fn result_counts(rows:impl IntoIterator<Item=(Phase,bool)>)->[u32;6]{
+    let mut counts=[0;6];
+    for (phase,warn) in rows{counts[result_category(phase,warn) as usize]+=1;}
+    counts
+}
+#[repr(C)]
+pub struct QueueSummary{
+    total:u32,finished:u32,slots:u32,saved:u32,warnings:u32,skipped:u32,failed:u32,cancelled:u32,
+}
+fn queue_summary(app:&Gui)->QueueSummary{
+    let c=result_counts(app.snapshot.iter().map(|j|(j.phase,j.recovered_errors)));
+    QueueSummary{total:c.iter().sum(),finished:c[1..].iter().sum(),slots:app.frame_slots,saved:c[1],warnings:c[2],skipped:c[3],failed:c[4],cancelled:c[5]}
+}
+#[no_mangle]
+pub unsafe extern "C" fn orca_summary(out:*mut QueueSummary,capacity:usize,notice:*mut c_char,notice_capacity:usize)->i32{
+    if out.is_null()||!out.is_aligned()||capacity!=std::mem::size_of::<QueueSummary>()||notice.is_null()||notice_capacity==0{return -1;}
+    boundary(|app|{
+        unsafe{out.write(queue_summary(app));write_text(notice,notice_capacity,&app.frame_notice);}
+        1
+    })
+}
+#[no_mangle]
+pub extern "C" fn orca_row_matches(index:u32,filter:u32)->i32{
+    if filter>5{return -1;}
+    boundary(|app|app.snapshot.get(index as usize).map_or(-1,|j|i32::from(filter==0||result_category(j.phase,j.recovered_errors)==filter)))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn orca_frame(out: *mut c_char, capacity: usize, count: *mut u32) -> i32 {
     if count.is_null() || !count.is_aligned() || out.is_null() || capacity == 0 {
@@ -466,42 +564,32 @@ pub unsafe extern "C" fn orca_frame(out: *mut c_char, capacity: usize, count: *m
         let (snapshot, clearing, slots) = app.queue.as_ref().map_or_else(
             || (Vec::new(), false, 1), Queue::snapshot_status);
         app.snapshot = snapshot;
-        let total = app.snapshot.len();
-        let finished = app.snapshot.iter().filter(|j| j.phase.finished()).count();
-        let published = app
-            .snapshot
-            .iter()
-            .filter(|j| j.phase == Phase::Published)
-            .count();
-        let skipped = app.snapshot.iter().filter(|j| j.phase == Phase::Skipped).count();
-        let failed = app
-            .snapshot
-            .iter()
-            .filter(|j| j.phase == Phase::Failed)
-            .count();
+        app.frame_slots=slots as u32;
+        let summary=queue_summary(app);
          let (_,deleting,archive_notice)=app.queue.as_ref().map_or((0,false,None),Queue::archive_delete_status);
         let active = clearing || deleting || app
             .snapshot
             .iter()
             .any(|j| j.source_size_pending || j.source_meta_pending || (!j.phase.finished() && j.phase != Phase::Waiting));
         let lang = app.language;
-        let mut text = localized!(lang, QueueSummary,finished,total,slots,published,skipped,failed,finished-published-skipped-failed);
+        let mut notice = String::new();
+        let mut append=|s:&str|{if !notice.is_empty(){notice.push_str("   |   ");}notice.push_str(s);};
         if clearing {
-            text.push_str("   |   ");
-            text.push_str(text::literal(lang, Msg::Clearing));
+            append(text::literal(lang, Msg::Clearing));
         }
         if !app.notice.is_empty() {
-            text.push_str("   |   ");
-            text.push_str(&text::localize(lang, &app.notice));
+            append(&text::localize(lang, &app.notice));
         }
-        if let Some(notice)=archive_notice{text.push_str("   |   ");text.push_str(&text::localize(lang,&notice));}
+        if let Some(n)=archive_notice{append(&text::localize(lang,&n));}
         if let Some(error)=app.queue.as_ref().and_then(Queue::log_error) {
-            text.push_str("   |   ");
-            text.push_str(&text::localize(lang,&error));
+            append(&text::localize(lang,&error));
         }
+        app.frame_notice=notice;
+        let mut status=localized!(lang,QueueSummary,summary.finished,summary.total,summary.slots,summary.saved,summary.warnings,summary.skipped,summary.failed,summary.cancelled);
+        if !app.frame_notice.is_empty(){status.push_str("   |   ");status.push_str(&app.frame_notice);}
         unsafe {
-            *count = total as u32;
-            write_text(out, capacity, &text);
+            *count = summary.total;
+            write_text(out, capacity, &status);
         }
         i32::from(active)
     })
@@ -526,10 +614,13 @@ pub extern "C" fn orca_taskbar_progress()->i32{
     // Copy the same Arc<Job> views under the existing short queue lock.
     boundary(|app|{
         let jobs=app.queue.as_ref().map_or_else(Vec::new,Queue::snapshot);
-        taskbar_progress(jobs.iter().map(|j|(j.phase,j.settings.is_some(),j.progress_percent)))
+        taskbar_progress(jobs.iter().map(|j|(j.phase,j.settings.is_some()&&!j.restored,j.progress_percent)))
     })
 }
 
+fn eta_text(seconds:u64)->String{
+    format!("{:02}:{:02}:{:02}",seconds/3600,(seconds/60)%60,seconds%60)
+}
 fn readable_size(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = KIB * 1024;
@@ -559,7 +650,8 @@ fn diagnostic_preview(error: &str, lang: Language) -> String {
     }
     let first = error.floor_char_boundary(4096);
     let last = error.ceil_char_boundary(error.len() - 12 * 1024);
-    format!("{}\n{}\n{}", &error[..first], text::literal(lang,Msg::DiagnosticShort), &error[last..])
+    let omission=error.lines().find(|l|l.starts_with("[stderr truncated: ")).unwrap_or("");
+    format!("{}\n{}\n{}\n{}", &error[..first], text::literal(lang,Msg::DiagnosticShort),omission, &error[last..])
 }
 
 fn phase_text(phase: Phase, lang: Language) -> &'static str { text::literal(lang, match phase {
@@ -583,7 +675,7 @@ fn target_text(job: &Job, lang: Language) -> Option<String> {
 #[repr(C)]
 pub struct Row {
     id: u32,
-    // Bit 0: can cancel; bit 1: terminal row (can reset); bit 2: cancelled.
+    // Bit 0: can cancel; bit 1: terminal; bit 2: cancelled; bit 3: source deleted; bit 4: failed.
     flags: u32,
     percent: i32,
     video_acceleration: u32,
@@ -603,7 +695,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         };
         let mut row = Row {
             id: job.id,
-            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3),
+            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3) | (u32::from(job.phase==Phase::Failed)<<4) | (u32::from(job.phase==Phase::Published&&job.recovered_errors)<<5) | (u32::from(job.warning_replace_ready())<<6),
             percent: job.progress_percent.map_or(-1, i32::from),
             video_acceleration: job.video_acceleration as u32,
             name: [0; 1024],
@@ -616,10 +708,14 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
             .unwrap_or(job.source.as_os_str())
             .to_string_lossy();
         let lang = app.language;
-        let phase = phase_text(job.phase,lang);
+        let phase = if job.phase==Phase::Validating&&job.repairing{text::literal(lang,Msg::RepairingOutput)}else{phase_text(job.phase,lang)};
         let phase = if let Some(reason) = job.failure.as_deref().or(job.skip_reason) {
-            format!("{phase}: {}",text::localize(lang,reason))
-        } else { phase.to_owned() };
+            let mut result=format!("{phase}: {}",text::localize(lang,reason));
+            if job.phase==Phase::Skipped&&reason==text::en(Msg::ArchiveExtraStreams){
+                if let Some(track)=&job.archive_skip_detail{result.push_str(" | ");result.push_str(track);}
+            }
+            result
+        } else if job.phase==Phase::Published&&job.recovered_errors{text::literal(lang,Msg::RecoverySaved).into()}else { phase.to_owned() };
         let mut status = format!("{phase}  |  {}",localized!(lang,SourceStatus,source_size(job,lang)));
         if let Some(settings) = job.settings {
             let target = target_text(job,lang).unwrap_or_default();
@@ -632,12 +728,13 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         } else if job.phase == Phase::Waiting {
             status.push_str(&format!("  |  {}",text::literal(lang,Msg::SettingsStart)));
         }
-        if job.source_deleted{status.push_str(&format!("  |  {}",text::literal(lang,if job.settings.is_some_and(|s|s.archive_same_name()){Msg::ArchiveSameNameDone}else{Msg::ArchiveDeleted})));}
+        if job.source_deleted{status.push_str(&format!("  |  {}",text::literal(lang,if job.manual_confirmed()||job.settings.is_some_and(|s|s.archive_same_name()){Msg::ArchiveSameNameDone}else{Msg::ArchiveDeleted})));}
         if let Some(error)=&job.archive_delete_error{status.push_str(&format!("  |  {}",text::localize(lang,error)));}
-        else if !job.source_deleted&&job.phase==Phase::Published&&job.settings.is_some_and(|s|s.target()==Target::Archive)&&!job.archive_delete_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ArchiveNoReceipt)));}
+        else if job.warning_replace_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ReviewWaiting)));}
+        else if !job.recovered_errors&&!job.source_deleted&&job.phase==Phase::Published&&job.settings.is_some_and(|s|s.target()==Target::Archive)&&!job.archive_delete_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ArchiveNoReceipt)));}
         if job.retries > 0 { status.push_str(&format!("  |  {}",localized!(lang,RetryStatus,job.retries))); }
         if let Some(encoder) = job.encoder { status.push_str(&format!("  |  {encoder}")); }
-        if job.phase==Phase::Encoding {if let Some(speed)=job.speed {status.push_str(&format!("  |  {}",localized!(lang,SpeedStatus,format!("{speed:.2}"))));}}
+        if job.phase==Phase::Encoding {if let Some(speed)=job.speed {status.push_str(&format!("  |  {}",localized!(lang,SpeedStatus,format!("{speed:.2}"))));}if let Some(eta)=job.eta_seconds{status.push_str(&format!("  |  {}",localized!(lang,EtaStatus,eta_text(eta))));}}
         if let (Some(bytes),Some(elapsed)) = (job.bytes,job.elapsed) {
             status.push_str(&format!("  |  {}",localized!(lang,OutputStatus,readable_size(bytes),format!("{:.1}",elapsed.as_secs_f64()))));
             if let Some(limit)=job.target_bytes.filter(|&n|n>0 && bytes>n) {
@@ -662,12 +759,12 @@ fn detail_section(job: &Job, lang: Language, section: u32) -> String {
     match section {
         0 => {
             lines.push(localized!(lang,SourceSize,source_size(job,lang)));
-            lines.push(localized!(lang,SourcePath,job.source.display()));
             lines.push(job.source_info.as_deref().map_or_else(|| {
                 if job.source_meta_pending {text::literal(lang,Msg::MetadataReading).into()}
                 else if let Some(error)=&job.source_meta_error {text::localize(lang,error)}
                 else {text::literal(lang,Msg::NoSourceMeta).into()}
             },|s|text::lines(lang,s)));
+            lines.push(localized!(lang,SourcePath,job.source.display()));
         }
         1 => {
             if let Some(target) = target_text(job,lang) { lines.push(localized!(lang,TargetStatus,target)); }
@@ -676,7 +773,6 @@ fn detail_section(job: &Job, lang: Language, section: u32) -> String {
             if let Some(path) = &job.destination { lines.push(localized!(lang,Destination,path.display())); }
         }
         2 => {
-            if let Some(path) = &job.output { lines.push(localized!(lang,SavedOutput,path.display())); }
             if let (Some(bytes),Some(elapsed)) = (job.bytes,job.elapsed) {
                 lines.push(localized!(lang,OutputStatus,readable_size(bytes),format!("{:.1}",elapsed.as_secs_f64())));
                 if let Some(limit)=job.target_bytes.filter(|&n|n>0 && bytes>n) {
@@ -684,18 +780,25 @@ fn detail_section(job: &Job, lang: Language, section: u32) -> String {
                 }
             }
             if job.output.is_some() { lines.push(job.output_info.as_deref().map_or_else(||text::literal(lang,Msg::NoOutputMeta).into(),|s|text::lines(lang,s))); }
+            if let Some(path) = &job.output { lines.push(localized!(lang,SavedOutput,path.display())); }
         }
         3 => {
             lines.push(phase_text(job.phase,lang).into());
             if let Some(reason) = job.skip_reason { lines.push(localized!(lang,SkipDetail,text::localize(lang,reason))); }
             if let Some(encoder) = job.encoder { lines.push(encoder.into()); }
             if let Some(p) = job.progress_percent { lines.push(format!("{p}%")); }
-            if job.phase==Phase::Encoding {if let Some(speed)=job.speed {lines.push(localized!(lang,SpeedStatus,format!("{speed:.2}")));}}
+            if job.phase==Phase::Encoding {if let Some(speed)=job.speed {lines.push(localized!(lang,SpeedStatus,format!("{speed:.2}")));}if let Some(eta)=job.eta_seconds{lines.push(localized!(lang,EtaStatus,eta_text(eta)));}}
             if job.retries > 0 { lines.push(localized!(lang,RetryStatus,job.retries)); }
-            lines.extend(job.detail.iter().map(|s|text::localize(lang,s)));
+            lines.extend(job.detail.iter().filter(|s|!job.recovered_errors||s.as_str()!=text::en(Msg::ArchiveNoReceipt)).map(|s|text::localize(lang,s)));
+            if job.warning_replace_ready(){lines.push(text::literal(lang,Msg::ReviewWaiting).into());}
         }
         4 => {
             if let Some(reason) = &job.failure { lines.push(localized!(lang,Failure,text::localize(lang,reason))); }
+            for path in &job.retained_outputs{lines.push(format!("{}: {}",if lang==Language::Zh{"保留的待检查成品"}else{"Retained output for review"},path.display()));}
+            if let Some(error)=&job.recovery_diagnostic{
+                lines.push(text::literal(lang,Msg::RecoveryDiagnostic).into());
+                lines.push(diagnostic_preview(error,lang));
+            }
             if let Some(error) = &job.encoder_error {
                 lines.push(text::literal(lang,Msg::ErrorHeader).into());
                 // The raw captured FFmpeg diagnostic is not translated.
@@ -724,6 +827,48 @@ pub unsafe extern "C" fn orca_detail(id: u32, section: u32, out: *mut c_char, ca
 mod tests {
     use super::*;
 
+    #[test]
+    fn eta_format_preserves_long_hours(){
+        assert_eq!(eta_text(1),"00:00:01");
+        assert_eq!(eta_text(3661),"01:01:01");
+        assert_eq!(eta_text(360001),"100:00:01");
+    }
+    #[test]
+    fn summary_categories_are_exclusive_and_filter_does_not_mutate_snapshot(){
+        use Phase::*;
+        let cases=[(Waiting,false),(Encoding,false),(Published,false),(Published,true),(Skipped,false),(Failed,false),(Cancelled,false)];
+        assert_eq!(result_counts(cases),[2,1,1,1,1,1]);
+        assert_eq!(result_category(Failed,true),4);
+        assert_eq!(result_category(Encoding,true),0);
+        let mut count=0;let mut status=[0;768];
+        for i in 0..cases.len(){
+            let path=std::env::temp_dir().join(format!("summary-filter-{i}.mp4"));
+            let name=path.to_str().unwrap();
+            unsafe{assert_eq!(orca_add_path(name.as_ptr().cast(),name.len()),1);}
+        }
+        unsafe{assert!(orca_frame(status.as_mut_ptr(),status.len(),&mut count)>=0);}
+        assert_eq!(count,cases.len() as u32);
+        APP.with_borrow_mut(|app|{
+            for (j,(phase,warn)) in app.snapshot.iter_mut().zip(cases){
+                let j=Arc::make_mut(j);j.phase=phase;j.recovered_errors=warn;
+            }
+        });
+        let mut summary=std::mem::MaybeUninit::<QueueSummary>::uninit();
+        unsafe{
+            assert_eq!(orca_summary(summary.as_mut_ptr(),std::mem::size_of::<QueueSummary>(),status.as_mut_ptr(),status.len()),1);
+            let q=summary.assume_init();
+            assert_eq!([q.total,q.finished,q.saved,q.warnings,q.skipped,q.failed,q.cancelled],[7,5,1,1,1,1,1]);
+        }
+        for f in 0..=5{
+            for (i,(phase,warn)) in cases.iter().copied().enumerate(){
+                assert_eq!(orca_row_matches(i as u32,f),i32::from(f==0||result_category(phase,warn)==f));
+            }
+        }
+        assert_eq!(orca_row_matches(0,6),-1);
+        assert_eq!(orca_row_matches(99,0),-1);
+        APP.with_borrow(|app|assert_eq!(app.snapshot.len(),7));
+        shutdown();
+    }
     #[test]
     fn taskbar_aggregates_started_jobs_and_clears_on_completion(){
         use Phase::*;
@@ -779,7 +924,7 @@ mod tests {
     fn config_values_and_paths_are_validated() {
         let default=CompressionPolicy::default();
         assert_eq!(UiPolicy::from_policy(default).parse(),Some(default));
-        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:88,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false};
+        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:88,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false};
         assert_eq!(UiPolicy::from_policy(custom).parse(),Some(custom));
         assert!(UiPolicy::from_policy(CompressionPolicy{peak_percent:99,..default}).parse().is_none());
         assert!(settings_valid("100","50",1,2,3));
@@ -825,6 +970,62 @@ mod tests {
             assert_eq!(settings.max_long_edge(),1280);
             assert_eq!(settings.frame_limit(),orca_core::budget::FrameLimit::Fps30);
         });
+        shutdown();
+    }
+
+    #[test]
+    fn failed_row_has_explicit_color_flag(){
+        let path=std::env::temp_dir().join("failed-color-test.mp4");
+        let path_str=path.to_str().unwrap();
+        let mut buf=[0;512];let mut count=0;
+        unsafe{
+            assert_eq!(orca_add_path(path_str.as_ptr().cast(),path_str.len()),1);
+            assert!(orca_frame(buf.as_mut_ptr(),buf.len(),&mut count)>=0);
+            let mut row=std::mem::MaybeUninit::<Row>::uninit();
+            for phase in [Phase::Failed,Phase::Skipped,Phase::Cancelled,Phase::Published]{
+                APP.with_borrow_mut(|app|{
+                    let job=std::sync::Arc::make_mut(&mut app.snapshot[0]);
+                    job.phase=phase;
+                    job.failure=(phase==Phase::Failed).then(||"test failure".into());
+                    job.recovered_errors=phase==Phase::Published;
+                });
+                assert_eq!(orca_row(0,row.as_mut_ptr(),std::mem::size_of::<Row>()),1);
+                let flags=row.assume_init_read().flags;
+                assert_eq!((flags&16)!=0,phase==Phase::Failed);
+                assert_eq!((flags&32)!=0,phase==Phase::Published);
+            }
+        }
+        shutdown();
+    }
+    #[test]
+    fn detail_sections_show_media_duration_separately_from_encode_time(){
+        let path=std::env::temp_dir().join("duration-test.mp4");
+        let path_str=path.to_str().unwrap();
+        let mut buf=[0;4096];let mut count=0;
+        unsafe{
+            assert_eq!(orca_add_path(path_str.as_ptr().cast(),path_str.len()),1);
+            assert!(orca_frame(buf.as_mut_ptr(),buf.len(),&mut count)>=0);
+        }
+        let id=APP.with_borrow_mut(|app|{
+            let job=std::sync::Arc::make_mut(&mut app.snapshot[0]);
+            let raw=serde_json::json!({"format":{"duration":"14391.594667"},"streams":[]});
+            let info=orca_core::media::parse(path.clone(),raw.to_string().as_bytes()).unwrap();
+            job.source_info=Some(text::media_summary(&info));
+            job.output_info=job.source_info.clone();
+            job.output=Some(path.clone());
+            job.bytes=Some(1024);
+            job.elapsed=Some(std::time::Duration::from_secs(17));
+            app.language=Language::Zh;
+            job.id
+        });
+        unsafe{
+            for section in [0,2]{
+                assert_eq!(orca_detail(id,section,buf.as_mut_ptr(),buf.len()),1);
+                let content=std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap();
+                assert!(content.lines().any(|s|s=="时长：03:59:51.594"));
+                assert!(content.find("时长：").unwrap()<content.find("duration-test.mp4").unwrap());
+            }
+        }
         shutdown();
     }
 

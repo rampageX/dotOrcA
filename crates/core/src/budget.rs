@@ -95,6 +95,14 @@ fn adequate_bpp(codec:Codec,bps:u64,w:u64,h:u64,rate:Option<Rational>,interlaced
         bits>=pixels
     })
 }
+fn scaled_geometry(w:u64,h:u64,edge:u64)->Option<(u64,u64)>{
+    let long=w.max(h);
+    if w<2||h<2||edge<2{return None;}
+    if edge>=long{return Some((w,h));}
+    let scale=|side|((u128::from(side)*u128::from(edge)/u128::from(long)) as u64)&!1;
+    let (x,y)=(scale(w),scale(h));
+    (x>=2&&y>=2).then_some((x,y))
+}
 pub fn plan(media: &MediaInfo, limit: u64, codec: Codec, max_long_edge: u32) -> Result<Plan<'_>, Error> {
     plan_with_bpp(media,limit,codec,max_long_edge,true)
 }
@@ -163,12 +171,7 @@ pub fn plan_with_fps(media: &MediaInfo, limit: u64, codec: Codec, max_long_edge:
         let rate=post_rate(rate,interlaced).filter(|r|u128::from(r.numerator)*u128::from(target.denominator)<u128::from(target.numerator)*u128::from(r.denominator)).unwrap_or(target);
         (Some(rate),false)
     }else{(rate,interlaced)};
-    let geometry=|edge:u64|->Option<(u64,u64)> {
-        if edge==long{return Some((w,h));}
-        let scale=|side| ((u128::from(side)*u128::from(edge)/u128::from(long)) as u64)&!1;
-        let (x,y)=(scale(w),scale(h));
-        (x>=2&&y>=2).then_some((x,y))
-    };
+    let geometry=|edge:u64|scaled_geometry(w,h,edge);
     let (mut width,mut height)=geometry(cap).ok_or(Error::UnknownGeometry)?;
     let mut adaptive_downscale=false;
     if allow_bpp_downscale && !short_video(duration) && bpp_rate.is_some() {
@@ -190,16 +193,22 @@ pub fn archive_bitrate(w:u64,h:u64,rate:Rational)->Result<u64,Error>{
         .and_then(|n|n.checked_mul(threshold(Codec::Av1))).ok_or(Error::RateOverflow)?;
     u64::try_from(bits.div_ceil(u128::from(rate.denominator)*100)).map_err(|_|Error::RateOverflow)
 }
-pub fn archive_plan(media:&MediaInfo,max_long_edge:u32,frame_limit:FrameLimit)->Result<Plan<'_>,Error>{
-    let size=media.size_bytes.filter(|&n|n>1).ok_or(Error::InsufficientCapacity)?;
-    let mut plan=plan_with_fps(media,size-1,Codec::Av1,max_long_edge,false,frame_limit)?;
-    let interlaced=matches!(plan.source.raw["field_order"].as_str(),Some("tt"|"bb"|"tb"|"bt"));
-    let rate=post_rate(plan.source_rate,interlaced).ok_or(Error::UnknownGeometry)?;
-    let rate=match plan.drop_rate {
+/// Shared admission and encode target; independent of the audio budget.
+pub(crate) fn archive_target_bitrate(source:&Stream,max_long_edge:u32,frame_limit:FrameLimit)->Result<u64,Error>{
+    let (w,h)=source.width.zip(source.height).ok_or(Error::UnknownGeometry)?;
+    let (w,h)=scaled_geometry(w,h,u64::from(max_long_edge)).ok_or(Error::UnknownGeometry)?;
+    let interlaced=matches!(source.raw["field_order"].as_str(),Some("tt"|"bb"|"tb"|"bt"));
+    let rate=post_rate(source.avg_rate,interlaced).ok_or(Error::UnknownGeometry)?;
+    let rate=match drop_rate(source,interlaced,frame_limit){
         Some(target) if u128::from(target.numerator)*u128::from(rate.denominator)<u128::from(rate.numerator)*u128::from(target.denominator)=>target,
         _=>rate,
     };
-    plan.video_bps=archive_bitrate(plan.width,plan.height,rate)?;
+    archive_bitrate(w,h,rate)
+}
+pub fn archive_plan(media:&MediaInfo,max_long_edge:u32,frame_limit:FrameLimit)->Result<Plan<'_>,Error>{
+    let size=media.size_bytes.filter(|&n|n>1).ok_or(Error::InsufficientCapacity)?;
+    let mut plan=plan_with_fps(media,size-1,Codec::Av1,max_long_edge,false,frame_limit)?;
+    plan.video_bps=archive_target_bitrate(plan.source,max_long_edge,frame_limit)?;
     plan.video_bytes=u64::try_from((u128::from(plan.video_bps)*u128::from(plan.duration_us)).div_ceil(8_000_000)).map_err(|_|Error::RateOverflow)?;
     plan.archive=true;
     plan.low_bpp=false;
