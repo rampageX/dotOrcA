@@ -554,6 +554,11 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
 }
 
 #[test]
+fn warning_destination_is_distinct_and_keeps_extension(){
+    assert_eq!(warning_destination(Path::new("source.MP4")).unwrap(),PathBuf::from("source_WARN.MP4"));
+    assert_eq!(warning_destination(Path::new("source_ARCHIVE_AV1_1920.MP4")).unwrap(),PathBuf::from("source_ARCHIVE_AV1_1920_WARN.MP4"));
+}
+#[test]
 fn archive_av1_keeps_b_frames_timestamps_and_strict_errors(){
     let info=media::parse("input.mp4".into(),br#"{"format":{"duration":"30","size":"100000000"},"streams":[{"codec_type":"video","width":1920,"height":1080,"pix_fmt":"yuv420p","avg_frame_rate":"30000/1001","r_frame_rate":"30000/1001","time_base":"1/90000"}]}"#).unwrap();
     let mut plan=budget::archive_plan(&info,1920,budget::FrameLimit::Original).unwrap();
@@ -572,6 +577,9 @@ fn archive_av1_keeps_b_frames_timestamps_and_strict_errors(){
         assert_eq!(arg("-fps_mode:v").as_deref(),Some("passthrough"));
         assert!(cmd.args.iter().any(|a|a=="-copyts"));
         assert!(cmd.args.iter().any(|a|a=="-xerror"));
+        let tolerant=EncodeRequest{policy:CompressionPolicy::default(),..request};
+        let cmd2=encode_command(&tolerant,&info,&plan,clock,false,Route::Nvenc,caps,Some(true),plan.video_bps,destination);
+        assert!(!cmd2.args.iter().any(|a|a=="-xerror"));
         assert!(!arg("-vf").unwrap().contains("fps="));
         assert!(arg("-vf").unwrap().ends_with(&monotonic_pts_filter(1,90000)));
     }

@@ -188,6 +188,8 @@ pub struct Job {
     pub selection: Option<Selection>,
     pub detail: Vec<String>,
     pub encoder_error: Option<String>,
+    pub recovery_diagnostic: Option<String>,
+    pub recovered_errors: bool,
     pub retries: u32,
     pub source_info: Option<String>,
     pub target_info: Option<String>,
@@ -202,7 +204,7 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn archive_delete_ready(&self)->bool{self.phase==Phase::Published&&!self.source_deleted&&self.archive_receipt.is_some()&&self.output.is_some()&&self.settings.is_some_and(|s|s.target()==Target::Archive)}
+    pub fn archive_delete_ready(&self)->bool{self.phase==Phase::Published&&!self.recovered_errors&&!self.source_deleted&&self.archive_receipt.is_some()&&self.output.is_some()&&self.settings.is_some_and(|s|s.target()==Target::Archive)}
     fn waiting(id: u32, source: &Path) -> Self {
         Self {
             id,
@@ -226,6 +228,8 @@ impl Job {
             selection: None,
             detail: Vec::new(),
             encoder_error: None,
+            recovery_diagnostic:None,
+            recovered_errors:false,
             retries: 0,
             source_info: None,
             target_info: None,
@@ -775,6 +779,7 @@ fn observe(job: &mut Job, event: Event<'_>) {
         Event::Plan(plan) => {
             if let Some(settings)=job.settings {
                 let p=settings.policy;
+                note(job,message!(RecoveryPolicy,text::en(if p.skip_recoverable_errors{Msg::Enabled}else{Msg::Disabled})));
                 if plan.archive{note(job,text::en(Msg::ArchivePlan).into());}
                 else{note(job,message!(CompressionPolicy,p.video_budget_percent,p.peak_percent,p.vbv_percent,p.retry_limit_minutes,text::en(if p.allow_bpp_downscale {Msg::Enabled} else {Msg::Disabled})));}
             }
@@ -833,6 +838,11 @@ fn observe(job: &mut Job, event: Event<'_>) {
         Event::Validating => {
             job.phase = Phase::Validating;
             job.progress_percent = None;
+        }
+        Event::RecoverableDiagnostic(detail)=>{
+            // Retain the first diagnostic even across capacity retries.
+            if job.recovery_diagnostic.is_none(){job.recovery_diagnostic=Some(detail.to_owned());}
+            note(job,text::en(Msg::RecoveryDiagnostic).into());
         }
         Event::RouteFailed { route, detail } => {
             job.encoder_error = Some(detail.to_owned());
@@ -992,6 +1002,8 @@ fn encode(
             }
             Ok(Some(out)) => {
                 job.phase = Phase::Published;
+                job.recovered_errors=out.recovered_errors;
+                if job.recovered_errors{note(job,text::en(Msg::RecoverySaved).into());}
                 job.archive_receipt=out.archive_receipt;
                 job.source_deleted=out.archive_original_deleted||out.archive_original_replaced;
                 job.archive_delete_error=out.archive_warning;

@@ -54,7 +54,8 @@ fn close_duration(a:u64,b:u64)->bool{a.abs_diff(b)<=(a/100).clamp(250_000,1_000_
 fn chapters(info:&MediaInfo)->usize{info.raw["chapters"].as_array().map_or(0,Vec::len)}
 pub(crate) fn valid_output(input:&MediaInfo,output:&MediaInfo,plan:&Plan<'_>)->bool{
     let Some(v)=video(output) else{return false;};
-    if v.codec.as_deref()!=Some("av1")||v.width!=Some(plan.width)||v.height!=Some(plan.height)
+    let codec=match plan.codec{budget::Codec::Av1=>"av1",budget::Codec::Hevc=>"hevc",budget::Codec::H264=>"h264"};
+    if v.codec.as_deref()!=Some(codec)||v.width!=Some(plan.width)||v.height!=Some(plan.height)
         ||v.bit_depth!=plan.output_depth()||output.streams.iter().filter(|s|s.kind.as_deref()==Some("video")&&!s.attached_picture).count()!=1{return false;}
     let Some(duration)=output.duration_us else{return false;};
     if !close_duration(plan.duration_us,duration){return false;}
@@ -63,8 +64,8 @@ pub(crate) fn valid_output(input:&MediaInfo,output:&MediaInfo,plan:&Plan<'_>)->b
     let b:Vec<_>=output.streams.iter().filter(|s|s.kind.as_deref()==Some("audio")).collect();
     a.len()==b.len()&&a.iter().zip(b).all(|(a,b)|a.channels==b.channels&&
         a.duration_us.zip(b.duration_us).is_none_or(|(x,y)|close_duration(x,y)))&&
-        input.streams.iter().filter(|s|s.kind.as_deref()==Some("subtitle")).count()==
-        output.streams.iter().filter(|s|s.kind.as_deref()==Some("subtitle")).count()&&chapters(input)==chapters(output)
+        input.streams.iter().filter(|s|s.kind.as_deref()==Some("subtitle")&&subtitle(s)).count()==
+        output.streams.iter().filter(|s|s.kind.as_deref()==Some("subtitle")).count()&&(!plan.archive||chapters(input)==chapters(output))
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct Stamp{volume:u32,index:u64,length:u64,created:u64,modified:u64}

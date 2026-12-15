@@ -31,11 +31,12 @@ pub struct CompressionPolicy {
     pub peak_percent: u32,
     pub vbv_percent: u32,
     pub allow_bpp_downscale: bool,
+    pub skip_recoverable_errors: bool,
 }
 impl Default for CompressionPolicy {
     fn default()->Self {
         Self { retry_limit_minutes:DEFAULT_RETRY_LIMIT_MINUTES, video_budget_percent:95,
-            peak_percent:120, vbv_percent:200, allow_bpp_downscale:true }
+            peak_percent:120, vbv_percent:200, allow_bpp_downscale:true, skip_recoverable_errors:true }
     }
 }
 impl CompressionPolicy {
@@ -44,7 +45,7 @@ impl CompressionPolicy {
         (100..=400).contains(&self.peak_percent) &&
         (100..=1000).contains(&self.vbv_percent)
     }
-    pub fn strict()->Self { Self {retry_limit_minutes:0,..Self::default()} }
+    pub fn strict()->Self { Self {retry_limit_minutes:0,skip_recoverable_errors:false,..Self::default()} }
 }
 fn percent_rate(rate:u64,percent:u32)->u64 {
     (u128::from(rate)*u128::from(percent)/100).min(u128::from(u64::MAX)).max(1) as u64
@@ -101,6 +102,7 @@ pub enum Event<'a> {
         video_bps: u64,
     },
     Validating,
+    RecoverableDiagnostic(&'a str),
     RouteFailed {
         route: Route,
         detail: &'a str,
@@ -124,8 +126,15 @@ pub struct Published {
     pub(crate) archive_original_deleted:bool,
     pub(crate) archive_original_replaced:bool,
     pub(crate) archive_warning:Option<String>,
+    pub(crate) recovered_errors:bool,
 }
 
+fn warning_destination(path:&Path)->Result<PathBuf,Error>{
+    let mut name=path.file_stem().ok_or(Error::InvalidDestination)?.to_os_string();
+    name.push("_WARN.");
+    name.push(path.extension().ok_or(Error::InvalidDestination)?);
+    Ok(path.with_file_name(name))
+}
 fn check_cancel(cancel: &AtomicBool) -> Result<(), Error> {
     if cancel.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
@@ -365,12 +374,12 @@ fn encode_command(
             "-n",
             "-loglevel",
             "error",
-            "-xerror",
             "-abort_on",
             "empty_output",
             "-copyts",
             "-noautorotate",
         ]);
+    if !request.policy.skip_recoverable_errors {cmd=cmd.args(["-xerror"]);}
     if route == Route::Nvenc {
         if nvdec_supported==Some(false) {
             cmd=cmd.args(["-hwaccel","none"]);
@@ -503,7 +512,7 @@ fn encode_command(
     cmd
 }
 
-fn run_encoder(cmd: &Request, encoder: &str, cancel: &AtomicBool) -> Result<(), Error> {
+fn run_encoder(cmd: &Request, encoder: &str, cancel: &AtomicBool) -> Result<Option<String>, Error> {
     finish_encoder(process::run(cmd, cancel), encoder, cancel)
 }
 
@@ -511,7 +520,7 @@ fn finish_encoder(
     result: io::Result<process::Outcome>,
     encoder: &str,
     cancel: &AtomicBool,
-) -> Result<(), Error> {
+) -> Result<Option<String>, Error> {
     let out = result.map_err(|e| io_error(e, cancel))?;
     check_cancel(cancel)?;
     if out.stop == Stop::TimedOut {
@@ -531,7 +540,12 @@ fn finish_encoder(
         return Err(Error::DiskFull);
     }
     if out.status.success() {
-        return Ok(());
+        // At loglevel error, any diagnostic (even unknown or truncated)
+        // disqualifies the output from automatic source removal.
+        if out.stderr.bytes.is_empty() && out.stderr.discarded==0{return Ok(None);}
+        let mut diagnostic=stderr.into_owned();
+        if out.stderr.discarded>0{diagnostic.push_str(&format!("\n[stderr truncated: {} bytes omitted]",out.stderr.discarded));}
+        return Ok(Some(diagnostic));
     }
     let detail = format!("{encoder}: {}: {}", out.status, stderr);
     Err(Error::Process(detail))
@@ -713,6 +727,7 @@ fn encode_inner(
     let stage = Stage::create(&directory).map_err(|e| io_error(e, cancel))?;
     let output = stage.0.join("encoded.mp4");
     let mut rate = initial_bitrate(&plan, route, request.policy);
+    let mut recovered_errors=false;
     for reencodes in 0..=MAX_REENCODES {
         check_cancel(cancel)?;
         unchanged(&source.path, &source_meta, cancel)?;
@@ -739,7 +754,11 @@ fn encode_inner(
         if let Err(Error::Process(detail)) = &result {
             observe(Event::RouteFailed { route, detail });
         }
-        result?;
+        if let Some(detail)=result?{
+            observe(Event::RecoverableDiagnostic(&detail));
+            if !request.policy.skip_recoverable_errors{return Err(Error::Process(detail));}
+            recovered_errors=true;
+        }
         observe(Event::Validating);
         let bytes = fs::metadata(&output)
             .map_err(|e| io_error(e, cancel))?
@@ -747,6 +766,11 @@ fn encode_inner(
         if bytes == 0 {
             return Err(Error::Process(crate::text::en(crate::text::Msg::EmptyOutput).into()));
         }
+        let final_destination=if recovered_errors{
+            let warn=warning_destination(&destination)?;
+            check_destination(&warn)?;
+            warn
+        }else{destination.clone()};
         if archive {
             if bytes>=source_meta.len(){return Err(Error::ArchiveSkipped(crate::text::en(crate::text::Msg::ArchiveNoGain)));}
             let verified=media::probe(request.ffprobe,&output,cancel).map_err(|e|io_error(e,cancel))?;
@@ -756,9 +780,9 @@ fn encode_inner(
             unchanged(&source.path,&source_meta,cancel)?;
             let current=crate::archive::stamp(&source_path).ok();
             if source_stamp.is_some()&&current!=source_stamp{return Err(Error::SourceChanged);}
-            let archive_receipt=source_stamp.filter(|s|crate::archive::stamp(request.source).ok()==Some(*s))
+            let archive_receipt=source_stamp.filter(|_|!recovered_errors).filter(|s|crate::archive::stamp(request.source).ok()==Some(*s))
                 .zip(crate::archive::stamp(&output).ok()).map(|(source,output)|crate::archive::Receipt{source,output});
-            if same_name{
+            if same_name&&!recovered_errors{
                 let receipt=archive_receipt.ok_or(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::ArchiveNoReceipt)))?;
                 File::options().write(true).open(&output).and_then(|f|f.sync_all()).map_err(|e|io_error(e,cancel))?;
                 check_cancel(cancel)?;
@@ -766,30 +790,36 @@ fn encode_inner(
                 return Ok(Published{path:destination,bytes,route,selection:decision.selection,
                     video_bps:rate,elapsed:start.elapsed(),
                     archive_receipt:if outcome.original_deleted||outcome.original_replaced{None}else{Some(receipt)},
-                    archive_original_deleted:outcome.original_deleted,archive_original_replaced:outcome.original_replaced,archive_warning:outcome.warning});
+                    archive_original_deleted:outcome.original_deleted,archive_original_replaced:outcome.original_replaced,archive_warning:outcome.warning,recovered_errors:false});
             }
-            publish(&output,&destination,cancel)?;
-            return Ok(Published{path:destination,bytes,route,selection:decision.selection,
+            publish(&output,&final_destination,cancel)?;
+            return Ok(Published{path:final_destination,bytes,route,selection:decision.selection,
                 video_bps:rate,elapsed:start.elapsed(),archive_receipt,
-                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None});
+                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None,recovered_errors});
         }
         let overage_allowed=accept_oversize(plan.duration_us,request.policy.retry_limit_minutes,reencodes,bytes,plan.limit_bytes);
         if budget::fits(plan.limit_bytes, Some(bytes)) || overage_allowed {
             unchanged(&source.path, &source_meta, cancel)?;
-            publish(&output, &destination, cancel)?;
+            if recovered_errors{
+                let verified=media::probe(request.ffprobe,&output,cancel).map_err(|e|io_error(e,cancel))?;
+                if !crate::archive::valid_output(&source,&verified,&plan){
+                    return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::RecoveryInvalidOutput)));
+                }
+            }
+            publish(&output, &final_destination, cancel)?;
             if overage_allowed {
                 observe(Event::OversizeAccepted{measured:bytes,limit:plan.limit_bytes,minutes:request.policy.retry_limit_minutes});
             }
             let elapsed = start.elapsed();
             return Ok(Published {
-                path: destination,
+                path: final_destination,
                 bytes,
                 route,
                 selection: decision.selection,
                 video_bps: rate,
                 elapsed,
                 archive_receipt:None,
-                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None,
+                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None,recovered_errors,
             });
         }
         let next = (reencodes < MAX_REENCODES)

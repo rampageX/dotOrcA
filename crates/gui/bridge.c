@@ -42,7 +42,7 @@ typedef struct { char mib[24],percent[24]; int32_t mode,codec,resolution,fps; } 
 extern int32_t orca_load_settings(orca_settings *out);
 extern int32_t orca_save_settings(const orca_settings *value);
 extern int32_t orca_get_directory(int32_t kind,char *out,size_t cap);
-typedef struct { char retry[12],budget[12],peak[12],vbv[12]; int32_t bpp; } orca_policy;
+typedef struct { char retry[12],budget[12],peak[12],vbv[12]; int32_t bpp,recover; } orca_policy;
 extern int32_t orca_get_policy(orca_policy *out,int32_t defaults);
 extern int32_t orca_get_archive(int32_t *mode,int32_t *same_name);
 extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy,int32_t archive_mode,const char *archive_path,size_t archive_len,int32_t same_name);
@@ -364,6 +364,7 @@ static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect
         }
         if(job.video[0]) cui_text(ui,job.video,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
         if(job.flags&16u){cui_text(ui,job.status,.color=CUI_COLOR_DANGER);}
+        else if(job.flags&32u){cui_text(ui,job.status,.color=CUI_COLOR_WARNING);}
         else{cui_secondary(ui,job.status);}
         if (job.percent >= 0) {
             /* Keep the original green for strict GPU video processing.
@@ -679,6 +680,9 @@ static void tick_advanced(window_state *window) {
             bool allow_bpp=window->policy.bpp!=0;
             if(cui_checkbox(ui,orca_label(L_BPP),&allow_bpp))window->policy.bpp=allow_bpp?1:0;
             cui_secondary(ui,orca_label(L_BPP_HELP));
+            bool recover=window->policy.recover!=0;
+            if(cui_checkbox(ui,orca_label(L_RECOVER),&recover))window->policy.recover=recover?1:0;
+            cui_secondary(ui,orca_label(L_RECOVER_HELP));
             cui_separator(ui);
             cui_text(ui,orca_label(L_ARCHIVE_GROUP),.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
             const char *archive_dirs[]={orca_label(L_ARCHIVE_GLOBAL),orca_label(L_ARCHIVE_SOURCE),orca_label(L_ARCHIVE_CUSTOM)};

@@ -236,11 +236,11 @@ pub unsafe extern "C" fn orca_get_directory(kind:i32,out:*mut c_char,cap:usize) 
 #[repr(C)]
 #[derive(Clone,Copy)]
 pub struct UiPolicy {
-    retry:[c_char;12],budget:[c_char;12],peak:[c_char;12],vbv:[c_char;12],bpp:i32,
+    retry:[c_char;12],budget:[c_char;12],peak:[c_char;12],vbv:[c_char;12],bpp:i32,recover:i32,
 }
 impl UiPolicy {
     fn from_policy(p:CompressionPolicy)->Self {
-        let mut v=Self{retry:[0;12],budget:[0;12],peak:[0;12],vbv:[0;12],bpp:i32::from(p.allow_bpp_downscale)};
+        let mut v=Self{retry:[0;12],budget:[0;12],peak:[0;12],vbv:[0;12],bpp:i32::from(p.allow_bpp_downscale),recover:i32::from(p.skip_recoverable_errors)};
         for (buf,n) in [(&mut v.retry,p.retry_limit_minutes),(&mut v.budget,p.video_budget_percent),(&mut v.peak,p.peak_percent),(&mut v.vbv,p.vbv_percent)] {
             unsafe{write_text(buf.as_mut_ptr(),buf.len(),&n.to_string());}
         }
@@ -253,9 +253,9 @@ impl UiPolicy {
             if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit){return None;}
             std::str::from_utf8(&bytes).ok()?.parse::<u32>().ok()
         };
-        if !(0..=1).contains(&self.bpp){return None;}
+        if !(0..=1).contains(&self.bpp)||!(0..=1).contains(&self.recover){return None;}
         let p=CompressionPolicy{retry_limit_minutes:number(&self.retry)?,video_budget_percent:number(&self.budget)?,
-            peak_percent:number(&self.peak)?,vbv_percent:number(&self.vbv)?,allow_bpp_downscale:self.bpp==1};
+            peak_percent:number(&self.peak)?,vbv_percent:number(&self.vbv)?,allow_bpp_downscale:self.bpp==1,skip_recoverable_errors:self.recover==1};
         p.valid().then_some(p)
     }
 }
@@ -603,7 +603,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         };
         let mut row = Row {
             id: job.id,
-            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3) | (u32::from(job.phase==Phase::Failed)<<4),
+            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3) | (u32::from(job.phase==Phase::Failed)<<4) | (u32::from(job.phase==Phase::Published&&job.recovered_errors)<<5),
             percent: job.progress_percent.map_or(-1, i32::from),
             video_acceleration: job.video_acceleration as u32,
             name: [0; 1024],
@@ -623,7 +623,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
                 if let Some(track)=&job.archive_skip_detail{result.push_str(" | ");result.push_str(track);}
             }
             result
-        } else { phase.to_owned() };
+        } else if job.phase==Phase::Published&&job.recovered_errors{text::literal(lang,Msg::RecoverySaved).into()}else { phase.to_owned() };
         let mut status = format!("{phase}  |  {}",localized!(lang,SourceStatus,source_size(job,lang)));
         if let Some(settings) = job.settings {
             let target = target_text(job,lang).unwrap_or_default();
@@ -700,6 +700,10 @@ fn detail_section(job: &Job, lang: Language, section: u32) -> String {
         }
         4 => {
             if let Some(reason) = &job.failure { lines.push(localized!(lang,Failure,text::localize(lang,reason))); }
+            if let Some(error)=&job.recovery_diagnostic{
+                lines.push(text::literal(lang,Msg::RecoveryDiagnostic).into());
+                lines.push(diagnostic_preview(error,lang));
+            }
             if let Some(error) = &job.encoder_error {
                 lines.push(text::literal(lang,Msg::ErrorHeader).into());
                 // The raw captured FFmpeg diagnostic is not translated.
@@ -783,7 +787,7 @@ mod tests {
     fn config_values_and_paths_are_validated() {
         let default=CompressionPolicy::default();
         assert_eq!(UiPolicy::from_policy(default).parse(),Some(default));
-        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:88,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false};
+        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:88,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false};
         assert_eq!(UiPolicy::from_policy(custom).parse(),Some(custom));
         assert!(UiPolicy::from_policy(CompressionPolicy{peak_percent:99,..default}).parse().is_none());
         assert!(settings_valid("100","50",1,2,3));
