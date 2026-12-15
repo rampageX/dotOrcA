@@ -5,7 +5,7 @@
 能烧的尽管烧，有毒的单独标记，烧不动的原样退回。绝不为了消灭垃圾，把粮仓也给烧了。
 
 ## 阶段纪律
-- 先读 docs/CHARTER.md、docs/ROADMAP.md、docs/ARCHITECTURE.md、docs/S00.md。当前阶段之外不实现功能；验收后更新任务卡，再进入下一阶段。
+- 先读 docs/CHARTER.md、docs/ROADMAP.md、docs/ARCHITECTURE.md、docs/S00.md。同时查阅 [docs/TODO.md](docs/TODO.md) 中未结事项；当前阶段之外不实现功能；验收后更新任务卡，再进入下一阶段。
 - Rust + CUI v1.5.0，固定上游 commit f9597a30d3bba4f7ef3e0f918e31c28bdcd4d2a3。软件渲染，事件驱动；不引入 Go/Fyne、NWG、WinSafe、GPUI 或 FGS 代码。核心不依赖 CUI/CMake/C 编译器。
 - GUI 只负责显示和交互，所有算法、任务和状态在 Rust。C ABI 只暴露小型明确接口，明确缓冲区长度、UTF-8、所有权、生命周期；不得让 Rust panic 穿越 FFI，不保留借用的 C 指针，不在后台线程调用 CUI。核心禁止 unsafe；平台特定 unsafe 单独隔离、说明安全前提。
 - 主界面只暴露目标容量、视频格式、最大分辨率、最大帧率、语言及任务操作；不要把算法配置塞入主界面。首屏优先：不在首次显示前阻塞执行硬件检测、网络访问。字体初始化需评估，不分发系统字体。工作线程不得等待 GUI、日志刷新或无界队列；UI 读取最新快照，不补播过期状态。
