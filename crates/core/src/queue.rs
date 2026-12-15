@@ -190,6 +190,7 @@ pub struct Job {
     pub detail: Vec<String>,
     pub encoder_error: Option<String>,
     pub recovery_diagnostic: Option<String>,
+    pub retained_outputs: Vec<PathBuf>,
     pub recovered_errors: bool,
     pub retries: u32,
     pub source_info: Option<String>,
@@ -231,6 +232,7 @@ impl Job {
             detail: Vec::new(),
             encoder_error: None,
             recovery_diagnostic:None,
+            retained_outputs:Vec::new(),
             recovered_errors:false,
             retries: 0,
             source_info: None,
@@ -839,6 +841,9 @@ fn observe(job: &mut Job, event: Event<'_>) {
             job.speed=None;
             job.eta_seconds=None;
         }
+        Event::Destination(path)=>job.destination=Some(path.to_path_buf()),
+        Event::Diagnostic(detail)=>note(job,detail.to_owned()),
+        Event::Retained(path)=>job.retained_outputs.push(path.to_path_buf()),
         Event::Validating => {
             job.phase = Phase::Validating;
             job.progress_percent = None;
@@ -886,12 +891,13 @@ fn output_directory(root:&Path,source:&Path,settings:Settings,paths:&Paths)->Res
     Ok(paths.output.clone().unwrap_or_else(||root.join("output")))
 }
 fn output_path(dir: &Path, source: &Path, settings: Settings) -> PathBuf {
+    let ext=if settings.target()==Target::Archive{crate::archive::extension(source,None)}else{"MP4"};
     if settings.archive_same_name(){
-        if source.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case("mp4")){
+        if source.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case(ext)){
             return dir.join(source.file_name().expect("checked on admission"));
         }
         let mut name=source.file_stem().expect("checked on admission").to_os_string();
-        name.push(".MP4");
+        name.push(format!(".{ext}"));
         return dir.join(name);
     }
     let mut name = source.file_stem().expect("checked on admission").to_os_string();
@@ -902,7 +908,7 @@ fn output_path(dir: &Path, source: &Path, settings: Settings) -> PathBuf {
     };
     let codec = settings.codec().label();
     let fps=settings.frame_limit().fps().map_or_else(String::new,|n|format!("_{n}fps"));
-    name.push(format!("_{target}_{codec}_{}{fps}.MP4", settings.max_long_edge()));
+    name.push(format!("_{target}_{codec}_{}{fps}.{ext}", settings.max_long_edge()));
     dir.join(name)
 }
 
@@ -954,12 +960,11 @@ fn encode(
         update.modify(|job| job.destination = Some(destination.clone()));
         // Skip existing targets before launching any media or encoder process.
         // The pipeline also protects against a destination created concurrently.
-        match fs::symlink_metadata(&destination) {
-            Ok(_) if settings.archive_same_name()&&crate::archive::same_path(&job.source,&destination)=>{},
+        if !archive {match fs::symlink_metadata(&destination) {
             Ok(_) => return Err(pipeline::Error::DestinationExists),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(pipeline::Error::Io(e)),
-        }
+        }}
         let (ffmpeg,ffprobe) = job.paths.resolve_tools(root).ok_or_else(|| {
             let dir = job.paths.tools.clone().unwrap_or_else(||root.join("tools"));
             pipeline::Error::Io(io::Error::new(io::ErrorKind::NotFound,
@@ -1028,7 +1033,11 @@ fn encode(
                 if job.phase==Phase::Skipped{job.skip_reason=Some(reason);note(job,text::en(Msg::SourceRetained).into());}
             }
             Err(pipeline::Error::DestinationExists) => {
-                if cancel.load(Ordering::Acquire) {
+                if !job.retained_outputs.is_empty(){
+                    job.phase=Phase::Failed;
+                    job.failure=Some(text::en(Msg::Exists).into());
+                    note(job,text::en(Msg::ExistsRetained).into());
+                }else if cancel.load(Ordering::Acquire) {
                     job.phase = Phase::Cancelled;
                     note(job, text::en(Msg::CancelDuring).into());
                 } else {
@@ -1045,7 +1054,9 @@ fn encode(
                 job.phase = Phase::Failed;
                 let detail = match error {
                     pipeline::Error::Process(detail) => {
-                        job.encoder_error = Some(detail);
+                        if let Some(previous)=job.encoder_error.as_mut(){
+                            if *previous!=detail{previous.push_str("\n");previous.push_str(&detail);}
+                        }else{job.encoder_error=Some(detail);}
                         text::en(Msg::ProcessFailed).into()
                     }
                     pipeline::Error::HardwareRouteUnavailable => text::en(Msg::HardwareUnavailable).into(),
@@ -1370,8 +1381,10 @@ mod tests {
         assert_eq!(output_directory(&root,&source,custom,&paths).unwrap(),global);
         assert!(output_directory(&root,&source,custom,&Paths::default()).is_err());
         assert_eq!(output_path(&global,&source,custom),global.join("a.b.mp4"));
-        assert_eq!(output_path(&global,&source.with_extension("mkv"),custom),global.join("a.b.MP4"));
+        assert_eq!(output_path(&global,&source.with_extension("mkv"),custom),global.join("a.b.mkv"));
         assert!(output_path(&global,&source,settings).ends_with("a.b_ARCHIVE_AV1_1920.MP4"));
+        assert!(output_path(&global,&source.with_extension("avi"),settings).ends_with("a.b_ARCHIVE_AV1_1920.MKV"));
+        assert!(output_path(&global,&source.with_extension("mov"),custom).ends_with("a.b.MKV"));
         let ordinary=Settings::new(100,Codec::Av1,1920).unwrap().with_archive_options(ArchiveDirectory::Source,true);
         assert_eq!(output_directory(&root,&source,ordinary,&paths).unwrap(),global);
         assert!(output_path(&global,&source,ordinary).ends_with("a.b_100M_AV1_1920.MP4"));

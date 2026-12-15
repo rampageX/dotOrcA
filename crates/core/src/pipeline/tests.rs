@@ -304,6 +304,30 @@ fn production_special_path_vfr_audio_and_hdr() {
         .args([interlaced.as_os_str()]);
     let fixture = process::run(&fixture, &cancel).unwrap();
     assert!(fixture.status.success(), "{:?}", fixture.stderr);
+    // Exercise the actual archive mux command and lossless remux with a
+    // real subtitle-bearing fixture; CI software route only.
+    {
+        let info=media::probe(&ffprobe,&interlaced,&cancel).unwrap();
+        let plan=budget::archive_plan(&info,256,budget::FrameLimit::Original).unwrap();
+        let mut clock=timeline::Clock::from_stream(plan.source).unwrap();
+        clock.den=clock.den.saturating_mul(2);
+        let mkv=root.0.join("archive fixture.mkv");
+        let fixed=root.0.join("archive remux.mkv");
+        let req=EncodeRequest{source:&interlaced,destination:&mkv,ffmpeg:&ffmpeg,ffprobe:&ffprobe,
+            limit_bytes:plan.limit_bytes,codec:Codec::Av1,max_long_edge:256,frame_limit:budget::FrameLimit::Original,
+            policy:CompressionPolicy::strict(),timeout:Duration::from_secs(60)};
+        let command=encode_command(&req,&info,&plan,clock,true,Route::Software,None,None,plan.video_bps,&mkv);
+        assert!(command.args.windows(2).any(|p|p[0]=="-f"&&p[1]=="matroska"));
+        assert!(!command.args.iter().any(|a|a=="-movflags"||a=="-video_track_timescale"));
+        run_encoder(&command,"archive fixture",&cancel).unwrap();
+        let result=media::probe(&ffprobe,&mkv,&cancel).unwrap();
+        assert_eq!(result.streams[1].codec.as_deref(),Some("subrip"));
+        assert!(crate::archive::valid_output(&info,&result,&plan),"{:?}",crate::archive::output_issue(&info,&result,&plan));
+        remux(&req,&mkv,&fixed,&cancel).unwrap();
+        let result=media::probe(&ffprobe,&fixed,&cancel).unwrap();
+        assert!(crate::archive::valid_output(&info,&result,&plan),"{:?}",crate::archive::output_issue(&info,&result,&plan));
+        fs::remove_file(mkv).unwrap();fs::remove_file(fixed).unwrap();
+    }
     // This hardware-decoder format regression targets the Windows application.
     // The Ubuntu runner's FFmpeg build corrupts its heap in the synthetic
     // interlaced semiplanar swscale graph (runs 45936169358, 45937254105).
@@ -588,6 +612,7 @@ fn encoder_exit_and_diagnostic_classification_is_fail_closed(){
     assert_eq!(finish_encoder(Ok(outcome(0,diag,0,Stop::Exited)),"test",&cancel).unwrap().as_deref(),Some(diag));
     assert!(finish_encoder(Ok(outcome(0,"",99,Stop::Exited)),"test",&cancel).unwrap().unwrap().contains("99 bytes omitted"));
     assert!(matches!(finish_encoder(Ok(outcome(1,diag,0,Stop::Exited)),"test",&cancel),Err(Error::Process(_))));
+    assert!(matches!(finish_encoder(Ok(outcome(1,diag,99,Stop::Exited)),"test",&cancel),Err(Error::Process(s)) if s.contains("99 bytes omitted")&&s.contains("test:")));
     assert!(matches!(finish_encoder(Ok(outcome(0,"No space left on device",0,Stop::Exited)),"test",&cancel),Err(Error::DiskFull)));
     assert!(matches!(finish_encoder(Ok(outcome(0,"",0,Stop::TimedOut)),"test",&cancel),Err(Error::Process(_))));
     cancel.store(true,Ordering::Release);
@@ -638,4 +663,14 @@ fn duration_retry_exception_is_strictly_above_limit_and_first_pass_only() {
     assert!(!accept_oversize(u64::MAX,0,0,limit+1,limit));
     assert!(!accept_oversize(longer,120,0,limit+1,limit));
     assert!(accept_oversize(u64::MAX,u32::MAX,0,limit+1,limit));
+}
+
+#[test]
+fn archive_container_and_stage_retention(){
+    assert_eq!(crate::archive::extension(Path::new("a.mkv"),Some("matroska,webm")),"MKV");
+    assert_eq!(crate::archive::extension(Path::new("a.MP4"),Some("mov,mp4,m4a,3gp,3g2,mj2")),"MP4");
+    assert_eq!(crate::archive::extension(Path::new("a.mp4"),Some("matroska,webm")),"MKV");
+    let root=test_root();let mut stage=Stage::create(&root.0).unwrap();
+    let candidate=stage.0.join("encoded.mkv");fs::write(&candidate,b"candidate").unwrap();stage.1=true;drop(stage);
+    assert_eq!(fs::read(candidate).unwrap(),b"candidate");
 }

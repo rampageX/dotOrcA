@@ -592,7 +592,8 @@ fn diagnostic_preview(error: &str, lang: Language) -> String {
     }
     let first = error.floor_char_boundary(4096);
     let last = error.ceil_char_boundary(error.len() - 12 * 1024);
-    format!("{}\n{}\n{}", &error[..first], text::literal(lang,Msg::DiagnosticShort), &error[last..])
+    let omission=error.lines().find(|l|l.starts_with("[stderr truncated: ")).unwrap_or("");
+    format!("{}\n{}\n{}\n{}", &error[..first], text::literal(lang,Msg::DiagnosticShort),omission, &error[last..])
 }
 
 fn phase_text(phase: Phase, lang: Language) -> &'static str { text::literal(lang, match phase {
@@ -733,6 +734,7 @@ fn detail_section(job: &Job, lang: Language, section: u32) -> String {
         }
         4 => {
             if let Some(reason) = &job.failure { lines.push(localized!(lang,Failure,text::localize(lang,reason))); }
+            for path in &job.retained_outputs{lines.push(format!("{}: {}",if lang==Language::Zh{"保留的待检查成品"}else{"Retained output for review"},path.display()));}
             if let Some(error)=&job.recovery_diagnostic{
                 lines.push(text::literal(lang,Msg::RecoveryDiagnostic).into());
                 lines.push(diagnostic_preview(error,lang));

@@ -8,6 +8,12 @@ pub(crate) fn video(info:&MediaInfo)->Option<&Stream>{
 fn integer(v:&serde_json::Value)->Option<u64>{
     v.as_u64().or_else(||v.as_str()?.parse().ok()).filter(|&n|n>0)
 }
+// Only known AV1-compatible archive containers. QuickTime MOV with AV1
+// is deliberately routed to Matroska, rather than assuming player support.
+pub(crate) fn extension(path:&Path,format:Option<&str>)->&'static str{
+    let mp4=path.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case("mp4"));
+    if mp4 && format.is_none_or(|f|f.split(',').any(|x|x=="mp4")){"MP4"}else{"MKV"}
+}
 fn subtitle(s:&Stream)->bool{
     s.index.is_some()&&matches!(s.codec.as_deref(),Some("subrip"|"ass"|"ssa"|"mov_text"|"webvtt"|"text"))
 }
@@ -51,21 +57,42 @@ pub(crate) fn skip_reason(info:&MediaInfo,max_long_edge:u32,frame_limit:budget::
     Ok(None)
 }
 fn close_duration(a:u64,b:u64)->bool{a.abs_diff(b)<=(a/100).clamp(250_000,1_000_000)}
+// Matroska generally exposes per-stream durations as DURATION tags.
+fn stream_duration(s:&Stream)->Option<u64>{
+    s.duration_us.or_else(||{
+        let tag=s.raw["tags"].as_object()?.iter().find(|(k,_)|k.eq_ignore_ascii_case("duration"))?.1.as_str()?;
+        let mut parts=tag.split(':');
+        let hours=parts.next()?.parse::<u64>().ok()?;
+        let minutes=parts.next()?.parse::<u64>().ok()?;
+        let seconds=parts.next()?.parse::<f64>().ok()?;
+        if parts.next().is_some()||minutes>=60||!seconds.is_finite()||!(0.0..60.0).contains(&seconds){return None;}
+        hours.checked_mul(3600)?.checked_add(minutes*60)?.checked_mul(1_000_000)?.checked_add((seconds*1_000_000.0).round() as u64)
+    })
+}
 fn chapters(info:&MediaInfo)->usize{info.raw["chapters"].as_array().map_or(0,Vec::len)}
-pub(crate) fn valid_output(input:&MediaInfo,output:&MediaInfo,plan:&Plan<'_>)->bool{
-    let Some(v)=video(output) else{return false;};
+pub(crate) fn output_issue(input:&MediaInfo,output:&MediaInfo,plan:&Plan<'_>)->Option<String>{
+    let Some(v)=video(output) else{return Some("Missing video stream".into());};
     let codec=match plan.codec{budget::Codec::Av1=>"av1",budget::Codec::Hevc=>"hevc",budget::Codec::H264=>"h264"};
-    if v.codec.as_deref()!=Some(codec)||v.width!=Some(plan.width)||v.height!=Some(plan.height)
-        ||v.bit_depth!=plan.output_depth()||output.streams.iter().filter(|s|s.kind.as_deref()==Some("video")&&!s.attached_picture).count()!=1{return false;}
-    let Some(duration)=output.duration_us else{return false;};
-    if !close_duration(plan.duration_us,duration){return false;}
-    if let Some((a,b))=plan.source.duration_us.zip(v.duration_us){if !close_duration(a,b){return false;}}
-    let a:Vec<_>=input.streams.iter().filter(|s|s.kind.as_deref()==Some("audio")).collect();
-    let b:Vec<_>=output.streams.iter().filter(|s|s.kind.as_deref()==Some("audio")).collect();
-    a.len()==b.len()&&a.iter().zip(b).all(|(a,b)|a.channels==b.channels&&
-        a.duration_us.zip(b.duration_us).is_none_or(|(x,y)|close_duration(x,y)))&&
-        input.streams.iter().filter(|s|s.kind.as_deref()==Some("subtitle")&&subtitle(s)).count()==
-        output.streams.iter().filter(|s|s.kind.as_deref()==Some("subtitle")).count()&&(!plan.archive||chapters(input)==chapters(output))
+    let count=|m:&MediaInfo,k:&str|m.streams.iter().filter(|s|s.kind.as_deref()==Some(k)).count();
+    if count(output,"video")!=1||v.codec.as_deref()!=Some(codec)||v.width!=Some(plan.width)||v.height!=Some(plan.height)||v.bit_depth!=plan.output_depth(){
+        return Some(format!("Video mismatch: codec={:?}, size={:?}x{:?}, depth={:?}, tracks={}; expected {codec}, {}x{}, {:?}, 1 track",v.codec,v.width,v.height,v.bit_depth,count(output,"video"),plan.width,plan.height,plan.output_depth()));
+    }
+    let Some(duration)=output.duration_us else{return Some("Missing output container duration".into());};
+    if !close_duration(plan.duration_us,duration){return Some(format!("Container duration mismatch: expected {} us, actual {} us",plan.duration_us,duration));}
+    if let Some((x,y))=stream_duration(plan.source).zip(stream_duration(v)){if !close_duration(x,y){return Some(format!("Video duration mismatch: expected {x} us, actual {y} us"));}}
+    let audio=|m:&MediaInfo|m.streams.iter().filter(|s|s.kind.as_deref()==Some("audio")).map(|s|(s.channels,stream_duration(s))).collect::<Vec<_>>();
+    let a=audio(input);let b=audio(output);
+    if a.len()!=b.len(){return Some(format!("Audio track count: expected {}, actual {}",a.len(),b.len()));}
+    for (i,(a,b)) in a.iter().zip(&b).enumerate(){
+        if a.0!=b.0||a.1.zip(b.1).is_some_and(|(x,y)|!close_duration(x,y)){return Some(format!("Audio #{i} mismatch: expected {a:?}, actual {b:?} (channels, duration_us)"));}
+    }
+    let subs=input.streams.iter().filter(|s|s.kind.as_deref()==Some("subtitle")&&subtitle(s)).count();
+    if subs!=count(output,"subtitle"){return Some(format!("Subtitle track count: expected {subs}, actual {}",count(output,"subtitle")));}
+    if plan.archive&&chapters(input)!=chapters(output){return Some(format!("Chapter count: expected {}, actual {}",chapters(input),chapters(output)));}
+    None
+}
+pub(crate) fn valid_output(input:&MediaInfo,output:&MediaInfo,plan:&Plan<'_>)->bool{
+    output_issue(input,output,plan).is_none()
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct Stamp{volume:u32,index:u64,length:u64,created:u64,modified:u64}

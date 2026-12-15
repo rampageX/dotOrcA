@@ -134,6 +134,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                     "kind": "encoding", "encoder": route.encoder(codec), "video_bps": video_bps
                 }),
                 Event::Validating => json!({"kind": "validating"}),
+                Event::Destination(path)=>json!({"kind":"destination","path":path}),
+                Event::Diagnostic(detail)=>json!({"kind":"diagnostic","detail":detail}),
+                Event::Retained(path)=>json!({"kind":"retained","path":path}),
                 Event::RecoverableDiagnostic(detail) => json!({"kind":"recoverable_diagnostic","detail":detail}),
                 Event::RouteFailed { route, detail } => json!({
                     "kind": "route_failed", "encoder": route.encoder(codec), "detail": detail
