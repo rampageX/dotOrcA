@@ -203,11 +203,21 @@ pub struct Job {
     pub skip_reason: Option<&'static str>,
     pub archive_skip_detail: Option<String>,
     archive_receipt: Option<crate::archive::Receipt>,
+    review_receipt: Option<crate::archive::Receipt>,
+    retained_stamps: Vec<(PathBuf,crate::archive::Stamp)>,
+    manual_confirmed: bool,
     pub source_deleted:bool,
     pub archive_delete_error:Option<String>,
 }
 
 impl Job {
+    pub fn manual_confirmed(&self)->bool{self.manual_confirmed}
+    pub fn warning_replace_ready(&self)->bool{
+        self.phase==Phase::Published&&self.recovered_errors&&!self.source_deleted
+            &&self.settings.is_some_and(|s|s.target()==Target::Archive)
+            &&self.output.as_ref().and_then(|p|p.file_stem()).is_some_and(|s|s.to_string_lossy().ends_with("_WARN"))
+            &&self.bytes.zip(self.source_bytes).is_some_and(|(b,a)|b>0&&b<a)
+    }
     pub fn archive_delete_ready(&self)->bool{self.phase==Phase::Published&&!self.recovered_errors&&!self.source_deleted&&self.archive_receipt.is_some()&&self.output.is_some()&&self.settings.is_some_and(|s|s.target()==Target::Archive)}
     fn waiting(id: u32, source: &Path) -> Self {
         Self {
@@ -246,6 +256,9 @@ impl Job {
             skip_reason: None,
             archive_skip_detail:None,
             archive_receipt:None,
+            review_receipt:None,
+            retained_stamps:Vec::new(),
+            manual_confirmed:false,
             source_deleted:false,
             archive_delete_error:None,
         }
@@ -268,6 +281,7 @@ struct State {
     log_sender: Option<mpsc::SyncSender<Arc<Job>>>,
     log_error: Option<String>,
     archive_pending:Option<Vec<Arc<Job>>>,
+    warning_pending:Option<(Arc<Job>,PathBuf)>,
     archive_deleting:bool,
     archive_notice:Option<String>,
 }
@@ -464,6 +478,17 @@ impl Queue {
         self.shared.ready.notify_all();
         Ok(())
     }
+    pub fn confirm_warning(&self,id:u32,ffprobe:PathBuf)->Result<(),&'static str>{
+        let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        if !archive_idle(&state){return Err(text::en(Msg::ArchiveQueueBusy));}
+        let job=state.entries.iter().find(|e|e.view.id==id&&e.view.warning_replace_ready())
+            .map(|e|Arc::clone(&e.view)).ok_or(text::en(Msg::ReviewUnavailable))?;
+        state.archive_deleting=true;
+        state.archive_notice=Some(text::en(Msg::ReviewReplacing).into());
+        state.warning_pending=Some((job,ffprobe));
+        self.shared.ready.notify_all();
+        Ok(())
+    }
     pub fn log_error(&self) -> Option<String> {
         self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).log_error.clone()
     }
@@ -563,6 +588,7 @@ impl Queue {
 /// Versioned JSON review snapshot; never serializes source-deletion credentials.
 pub fn review_snapshot(jobs:&[Arc<Job>])->io::Result<String>{review::encode(jobs)}
 mod review;
+mod manual_review;
 
 fn read_source_metadata(shared: &Shared, root: Option<&Path>) {
     loop {
@@ -708,6 +734,11 @@ fn work(shared: &Shared, mut run: impl FnMut(&Job, &AtomicBool, &Updates<'_>)) {
             loop {
                 if state.closing {
                     return;
+                }
+                if let Some((job,ffprobe))=state.warning_pending.take(){
+                    drop(state);manual_review::replace_warning(shared,job,&ffprobe);
+                    state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
+                    continue;
                 }
                 if let Some(batch)=state.archive_pending.take(){
                     drop(state);delete_archive_batch(shared,batch);
@@ -873,7 +904,10 @@ fn observe(job: &mut Job, event: Event<'_>) {
         }
         Event::Destination(path)=>job.destination=Some(path.to_path_buf()),
         Event::Diagnostic(detail)=>note(job,detail.to_owned()),
-        Event::Retained(path)=>job.retained_outputs.push(path.to_path_buf()),
+        Event::Retained(path)=>{
+            job.retained_outputs.push(path.to_path_buf());
+            if let Ok(stamp)=crate::archive::stamp(path){job.retained_stamps.push((path.to_path_buf(),stamp));}
+        },
         Event::Validating => {
             job.phase = Phase::Validating;
             job.progress_percent = None;
@@ -1047,11 +1081,12 @@ fn encode(
                 job.recovered_errors=out.recovered_errors;
                 if job.recovered_errors{note(job,text::en(Msg::RecoverySaved).into());}
                 job.archive_receipt=out.archive_receipt;
+                job.review_receipt=out.review_receipt;
                 job.source_deleted=out.archive_original_deleted||out.archive_original_replaced;
                 job.archive_delete_error=out.archive_warning;
                 if job.source_deleted{note(job,text::en(Msg::ArchiveSameNameDone).into());}
                 if let Some(warning)=job.archive_delete_error.clone(){note(job,warning);}
-                if job.settings.is_some_and(|s|s.target()==Target::Archive)&&job.archive_receipt.is_none()&&!job.source_deleted&&job.archive_delete_error.is_none(){note(job,text::en(Msg::ArchiveNoReceipt).into());}
+                if job.settings.is_some_and(|s|s.target()==Target::Archive)&&job.archive_receipt.is_none()&&!job.recovered_errors&&!job.source_deleted&&job.archive_delete_error.is_none(){note(job,text::en(Msg::ArchiveNoReceipt).into());}
                 job.output = Some(out.path);
                 job.bytes = Some(out.bytes);
                 job.elapsed = Some(out.elapsed);

@@ -328,6 +328,67 @@ fn production_special_path_vfr_audio_and_hdr() {
         assert!(crate::archive::valid_output(&info,&result,&plan),"{:?}",crate::archive::output_issue(&info,&result,&plan));
         fs::remove_file(mkv).unwrap();fs::remove_file(fixed).unwrap();
     }
+    // Real MP4 cover and chapter reference fixture. Exercise the same
+    // production mapping and validation, not a separate test-only mux path.
+    {
+        let extra=test_root();
+        let base=extra.0.join("base.mp4");let png=extra.0.join("cover.png");
+        let chapters=extra.0.join("chapters.txt");let input=extra.0.join("fixture.mp4");
+        let output=extra.0.join("fixture_WARN.mp4");let fixed=extra.0.join("remux.mp4");
+        run_fixture(&ffmpeg,&["-v","error","-f","lavfi","-i","testsrc2=size=160x96:rate=24:duration=2","-c:v","libx264","-crf","0"],&base);
+        run_fixture(&ffmpeg,&["-v","error","-f","lavfi","-i","color=red:size=32x32","-frames:v","1","-threads","1"],&png);
+        fs::write(&chapters,";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2000\ntitle=Two\n").unwrap();
+        let make=Request::new(&ffmpeg).args(["-v","error","-i"]).args([base.as_os_str()]).args(["-i"]).args([png.as_os_str()]).args(["-i"]).args([chapters.as_os_str()])
+            .args(["-map","0:v","-map","1:v","-map_chapters","2","-c","copy","-disposition:v:1","attached_pic"]).args([input.as_os_str()]);
+        run_encoder(&make,"extra-track fixture",&cancel).unwrap();
+        let info=media::probe(&ffprobe,&input,&cancel).unwrap();
+        assert!(crate::archive::chapter_track(&info).is_some(),"{:?}",info.raw);
+        assert!(crate::archive::unsupported_tracks(&info).next().is_none());
+        let plan=budget::archive_plan(&info,1920,budget::FrameLimit::Original).unwrap();
+        let clock=timeline::Clock::from_stream(plan.source).unwrap();
+        let req=EncodeRequest{source:&input,destination:&output,ffmpeg:&ffmpeg,ffprobe:&ffprobe,limit_bytes:plan.limit_bytes,
+            codec:Codec::Av1,max_long_edge:1920,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(60)};
+        let cmd=encode_command(&req,&info,&plan,clock,false,Route::Software,None,None,plan.video_bps,&output);
+        assert!(cmd.args.windows(2).any(|p|p[0]=="-c:v:1"&&p[1]=="copy"));
+        run_encoder(&cmd,"archive cover fixture",&cancel).unwrap();
+        let out=media::probe(&ffprobe,&output,&cancel).unwrap();
+        assert!(crate::archive::valid_output(&info,&out,&plan),"{:?}",crate::archive::output_issue(&info,&out,&plan));
+        assert!(out.streams.iter().any(crate::archive::cover));
+        remux(&req,&output,&fixed,&cancel).unwrap();
+        let repaired=media::probe(&ffprobe,&fixed,&cancel).unwrap();
+        assert!(crate::archive::valid_output(&info,&repaired,&plan),"{:?}",crate::archive::output_issue(&info,&repaired,&plan));
+        #[cfg(windows)]
+        {
+            // Old persisted rows lack a historical receipt. Confirm only
+            // after comparing both recorded media summaries and exact sizes.
+            let stage=extra.0.join(".dotorca-123-4");fs::create_dir(&stage).unwrap();
+            let partial=stage.join("encoded.mp4");fs::write(&partial,b"old partial").unwrap();
+            let stamp=crate::archive::stamp(&partial).unwrap();
+            assert!(out.size_bytes.unwrap()<info.size_bytes.unwrap());
+            let raw=serde_json::json!({"version":1,"tasks":[{
+                "source":input,"failed":false,"source_bytes":info.size_bytes,
+                "settings":{"target":{"archive":true},"codec":"AV1","edge":1920,"fps":0,"retry":10,"budget":95,"peak":120,"vbv":200,"bpp":true,"recover":true,"same_name":true},
+                "output":output,"bytes":out.size_bytes,"destination":input,"detail":[],"recovered_errors":true,
+                "retained_outputs":[partial],"retained_identities":[[partial,[stamp.volume,stamp.index,stamp.length,stamp.created,stamp.modified]]],
+                "source_info":crate::text::media_summary(&info),"output_info":crate::text::media_summary(&out)
+            }]});
+            let queue=crate::queue::Queue::portable(extra.0.clone()).unwrap();
+            assert_eq!(queue.restore_review(raw.to_string().as_bytes()).unwrap(),1);
+            let job=queue.snapshot().pop().unwrap();
+            assert!(job.warning_replace_ready()&&!job.archive_delete_ready());
+            queue.confirm_warning(job.id,ffprobe.clone()).unwrap();
+            let deadline=Instant::now()+Duration::from_secs(30);
+            while queue.archive_delete_status().1{
+                assert!(Instant::now()<deadline,"Manual review replacement timed out");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let job=queue.snapshot().pop().unwrap();
+            assert!(job.manual_confirmed()&&job.source_deleted&&!job.recovered_errors,"{job:?}");
+            assert!(!output.exists()&&!partial.exists()&&!stage.exists());
+            assert_eq!(fs::metadata(&input).unwrap().len(),out.size_bytes.unwrap());
+            queue.shutdown();
+        }
+    }
     // This hardware-decoder format regression targets the Windows application.
     // The Ubuntu runner's FFmpeg build corrupts its heap in the synthetic
     // interlaced semiplanar swscale graph (runs 45936169358, 45937254105).

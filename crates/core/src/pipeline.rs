@@ -130,6 +130,7 @@ pub struct Published {
     pub(crate) archive_original_replaced:bool,
     pub(crate) archive_warning:Option<String>,
     pub(crate) recovered_errors:bool,
+    pub(crate) review_receipt:Option<crate::archive::Receipt>,
 }
 
 fn warning_destination(path:&Path)->Result<PathBuf,Error>{
@@ -491,6 +492,27 @@ fn encode_command(
         }
     }
     let mkv=path.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case("mkv"));
+    if plan.archive&&!mkv{
+        if let Some(cover)=source.streams.iter().find(|s|crate::archive::cover(s)){
+            // All video encoder, filter and bitstream options must target
+            // the movie only, never the copied single-packet cover.
+            let mut output=false;
+            for arg in &mut cmd.args{
+                if arg=="-map"{output=true;}
+                if !output{continue;}
+                if let Some(x)=arg.to_str(){
+                    let scoped=match x{
+                        "-vf"=>Some("-filter:v:0".to_owned()),"-pix_fmt"=>Some("-pix_fmt:v:0".to_owned()),
+                        "-c:v"|"-fps_mode:v"|"-enc_time_base:v"|"-b:v"|"-maxrate:v"|"-bufsize:v"|"-profile:v"|"-bsf:v"=>Some(format!("{x}:0")),
+                        "-preset"|"-tune"|"-rc"|"-multipass"|"-spatial-aq"|"-bf"|"-b_ref_mode"|"-rc-lookahead"|"-temporal-aq"|"-color_range"|"-colorspace"|"-color_trc"|"-color_primaries"|"-chroma_sample_location"=>Some(format!("{x}:v:0")),
+                        _=>None,
+                    };
+                    if let Some(x)=scoped{*arg=x.into();}
+                }
+            }
+            cmd=cmd.args(["-map",&format!("0:{}",cover.index.expect("cover index")),"-c:v:1","copy","-disposition:v:1","attached_pic"]);
+        }
+    }
     if mkv {
         cmd=cmd.args(["-c:s","copy"]);
         let mut index=0;
@@ -620,7 +642,7 @@ fn validate_output(request:&EncodeRequest<'_>,source:&MediaInfo,plan:&Plan<'_>,p
 }
 fn remux(request:&EncodeRequest<'_>,input:&Path,output:&Path,cancel:&AtomicBool)->Result<(),Error>{
     let mut cmd=Request::new(request.ffmpeg).args(["-hide_banner","-nostdin","-n","-v","error","-xerror","-i"])
-        .args([input.as_os_str()]).args(["-map","0","-c","copy","-map_metadata","0","-map_chapters","0"])
+        .args([input.as_os_str()]).args(["-map","0:v","-map","0:a?","-map","0:s?","-c","copy","-map_metadata","0","-map_chapters","0"])
         .args([output.as_os_str()]);
     cmd.timeout=request.timeout;
     finish_encoder(process::run(&cmd,cancel),"lossless remux",cancel).map(|_|())
@@ -771,7 +793,11 @@ fn encode_inner(
     let ext=destination.extension().and_then(|e|e.to_str()).ok_or(Error::InvalidDestination)?;
     let staged=stage.0.join(format!("encoded.{}",ext.to_ascii_lowercase()));
     let repaired=stage.0.join(format!("repaired.{}",ext.to_ascii_lowercase()));
-    let hybrid=ext.eq_ignore_ascii_case("mp4")&&!budget::short_video(plan.duration_us)&&hybrid_supported(request.ffmpeg,cancel);
+    let attached_cover=plan.archive&&source.streams.iter().any(crate::archive::cover);
+    // FFmpeg hybrid fragmentation can emit a phantom video track for
+    // attached_pic; ordinary MP4 preserves the cover without that risk.
+    let hybrid=ext.eq_ignore_ascii_case("mp4")&&!attached_cover&&!budget::short_video(plan.duration_us)&&hybrid_supported(request.ffmpeg,cancel);
+    if attached_cover{observe(Event::Diagnostic("MP4 muxer: ordinary MP4 for attached cover compatibility"));}
     if hybrid{observe(Event::Diagnostic("MP4 muxer: hybrid_fragmented (recoverable fragments)"));}
     let mut reached_end=false;
     let outcome=(||{
@@ -870,12 +896,13 @@ fn encode_inner(
                 return Ok(Published{path:destination,bytes,route,selection:decision.selection,
                     video_bps:rate,elapsed:start.elapsed(),
                     archive_receipt:if outcome.original_deleted||outcome.original_replaced{None}else{Some(receipt)},
-                    archive_original_deleted:outcome.original_deleted,archive_original_replaced:outcome.original_replaced,archive_warning:outcome.warning,recovered_errors:false});
+                    archive_original_deleted:outcome.original_deleted,archive_original_replaced:outcome.original_replaced,archive_warning:outcome.warning,recovered_errors:false,review_receipt:None});
             }
             publish(&output,&final_destination,cancel)?;
+            let review_receipt=if recovered_errors{source_stamp.zip(crate::archive::stamp(&final_destination).ok()).map(|(source,output)|crate::archive::Receipt{source,output})}else{None};
             return Ok(Published{path:final_destination,bytes,route,selection:decision.selection,
                 video_bps:rate,elapsed:start.elapsed(),archive_receipt,
-                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None,recovered_errors});
+                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None,recovered_errors,review_receipt});
         }
         let overage_allowed=accept_oversize(plan.duration_us,request.policy.retry_limit_minutes,reencodes,bytes,plan.limit_bytes);
         if budget::fits(plan.limit_bytes, Some(bytes)) || overage_allowed {
@@ -893,7 +920,7 @@ fn encode_inner(
                 video_bps: rate,
                 elapsed,
                 archive_receipt:None,
-                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None,recovered_errors,
+                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None,recovered_errors,review_receipt:None,
             });
         }
         let next = (reencodes < MAX_REENCODES && !recovered_errors)

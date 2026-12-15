@@ -65,7 +65,7 @@ typedef struct {
     char all[DETAIL_CAP * 2];
 } detail_state;
 
-enum { CANCEL = 1, CLEAR_FINISHED, CLEAR_ALL, RESET, ARCHIVE_DELETE };
+enum { CANCEL = 1, CLEAR_FINISHED, CLEAR_ALL, RESET, ARCHIVE_DELETE, REVIEW_REPLACE };
 static const uint32_t edges[] = { 3840, 2560, 1920, 1280 };
 
 typedef struct {
@@ -85,6 +85,9 @@ typedef struct {
     int icon_tried;
     bool confirm_clear_all;
     bool confirm_archive_delete;
+    bool confirm_review_replace;
+    uint32_t review_id;
+    char review_name[1024];
     bool clipboard_pending;
     bool advanced_pending;
     cui_app *advanced_app;
@@ -370,6 +373,15 @@ static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect
                 cui_request_redraw(ui);
             }
             button_hit=rect_has(cui_last_rect(ui),mouse);
+            if(job.flags&64u){
+                if(cui_button(ui,orca_label(L_REVIEW_REPLACE),.disabled=orca_archive_delete_count()<0)){
+                    window->review_id=job.id;
+                    snprintf(window->review_name,sizeof(window->review_name),"%s",job.name);
+                    window->confirm_review_replace=true;
+                    cui_request_redraw(ui);
+                }
+                button_hit=button_hit||rect_has(cui_last_rect(ui),mouse);
+            }
             if (job.flags & 2u) {
                 if (cui_button(ui, orca_label(L_RESET), .disabled=(job.flags&8u)!=0)) {
                     if (window->detail && window->detail->id == job.id) close_detail(window);
@@ -888,6 +900,18 @@ static void frame(cui_ctx *ui, void *user) {
             if(window->target_mode==2||delete_count!=0){
                 if(cui_button(ui,orca_label(L_ARCHIVE_DELETE),.disabled=delete_count<=0)){
                     window->confirm_archive_delete=true;cui_request_redraw(ui);
+                }
+            }
+        }
+    }
+    if(window->confirm_review_replace){
+        cui_dialog(ui,orca_label(L_REVIEW_REPLACE),&window->confirm_review_replace,.width=560,.description=orca_label(L_REVIEW_CONFIRM)){
+            cui_text(ui,window->review_name,.width=CUI_FILL);
+            cui_text(ui,orca_label(L_REVIEW_WARNING),.width=CUI_FILL);
+            cui_dialog_footer(ui){
+                if(cui_button(ui,orca_label(L_KEEP))){window->confirm_review_replace=false;cui_request_redraw(ui);}
+                if(cui_button(ui,orca_label(L_REVIEW_REPLACE),.variant=CUI_BUTTON_PRIMARY)){
+                    window->confirm_review_replace=false;action(ui,window,REVIEW_REPLACE,window->review_id);
                 }
             }
         }

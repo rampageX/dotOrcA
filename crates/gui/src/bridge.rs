@@ -494,6 +494,12 @@ pub extern "C" fn orca_action(action: u32, id: u32) -> i32 {
                 }
             },
             5 => if let Err(error)=queue.delete_archived_sources(){app.notice=error.into();return 0;},
+            6 => {
+                let Some((_,ffprobe))=config_dir().ok().and_then(|root|app.paths.resolve_tools(&root))else{
+                    app.notice=text::en(Msg::ReviewUnavailable).into();return 0;
+                };
+                if let Err(error)=queue.confirm_warning(id,ffprobe){app.notice=error.into();return 0;}
+            },
             4 => if let Err(error) = queue.reset(id) {
                 app.notice = error.into();
                 return 0;
@@ -689,7 +695,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         };
         let mut row = Row {
             id: job.id,
-            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3) | (u32::from(job.phase==Phase::Failed)<<4) | (u32::from(job.phase==Phase::Published&&job.recovered_errors)<<5),
+            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3) | (u32::from(job.phase==Phase::Failed)<<4) | (u32::from(job.phase==Phase::Published&&job.recovered_errors)<<5) | (u32::from(job.warning_replace_ready())<<6),
             percent: job.progress_percent.map_or(-1, i32::from),
             video_acceleration: job.video_acceleration as u32,
             name: [0; 1024],
@@ -722,9 +728,10 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         } else if job.phase == Phase::Waiting {
             status.push_str(&format!("  |  {}",text::literal(lang,Msg::SettingsStart)));
         }
-        if job.source_deleted{status.push_str(&format!("  |  {}",text::literal(lang,if job.settings.is_some_and(|s|s.archive_same_name()){Msg::ArchiveSameNameDone}else{Msg::ArchiveDeleted})));}
+        if job.source_deleted{status.push_str(&format!("  |  {}",text::literal(lang,if job.manual_confirmed()||job.settings.is_some_and(|s|s.archive_same_name()){Msg::ArchiveSameNameDone}else{Msg::ArchiveDeleted})));}
         if let Some(error)=&job.archive_delete_error{status.push_str(&format!("  |  {}",text::localize(lang,error)));}
-        else if !job.source_deleted&&job.phase==Phase::Published&&job.settings.is_some_and(|s|s.target()==Target::Archive)&&!job.archive_delete_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ArchiveNoReceipt)));}
+        else if job.warning_replace_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ReviewWaiting)));}
+        else if !job.recovered_errors&&!job.source_deleted&&job.phase==Phase::Published&&job.settings.is_some_and(|s|s.target()==Target::Archive)&&!job.archive_delete_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ArchiveNoReceipt)));}
         if job.retries > 0 { status.push_str(&format!("  |  {}",localized!(lang,RetryStatus,job.retries))); }
         if let Some(encoder) = job.encoder { status.push_str(&format!("  |  {encoder}")); }
         if job.phase==Phase::Encoding {if let Some(speed)=job.speed {status.push_str(&format!("  |  {}",localized!(lang,SpeedStatus,format!("{speed:.2}"))));}if let Some(eta)=job.eta_seconds{status.push_str(&format!("  |  {}",localized!(lang,EtaStatus,eta_text(eta))));}}
@@ -782,7 +789,8 @@ fn detail_section(job: &Job, lang: Language, section: u32) -> String {
             if let Some(p) = job.progress_percent { lines.push(format!("{p}%")); }
             if job.phase==Phase::Encoding {if let Some(speed)=job.speed {lines.push(localized!(lang,SpeedStatus,format!("{speed:.2}")));}if let Some(eta)=job.eta_seconds{lines.push(localized!(lang,EtaStatus,eta_text(eta)));}}
             if job.retries > 0 { lines.push(localized!(lang,RetryStatus,job.retries)); }
-            lines.extend(job.detail.iter().map(|s|text::localize(lang,s)));
+            lines.extend(job.detail.iter().filter(|s|!job.recovered_errors||s.as_str()!=text::en(Msg::ArchiveNoReceipt)).map(|s|text::localize(lang,s)));
+            if job.warning_replace_ready(){lines.push(text::literal(lang,Msg::ReviewWaiting).into());}
         }
         4 => {
             if let Some(reason) = &job.failure { lines.push(localized!(lang,Failure,text::localize(lang,reason))); }

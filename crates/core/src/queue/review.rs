@@ -26,6 +26,14 @@ fn settings(v:&Value)->Option<Settings>{
     if !p.valid(){return None;}
     Some(s.with_frame_limit(fps).with_policy(p).with_archive_options(ArchiveDirectory::Source,v["same_name"].as_bool()?))
 }
+fn stamp_json(s:crate::archive::Stamp)->Value{
+    json!([s.volume,s.index,s.length,s.created,s.modified])
+}
+fn parse_stamp(v:&Value)->Option<crate::archive::Stamp>{
+    let a=v.as_array()?;if a.len()!=5{return None;}
+    let s=crate::archive::Stamp{volume:u32::try_from(a[0].as_u64()?).ok()?,index:a[1].as_u64()?,length:a[2].as_u64()?,created:a[3].as_u64()?,modified:a[4].as_u64()?};
+    (s.volume!=0&&s.index!=0).then_some(s)
+}
 pub(super) fn encode(jobs:&[Arc<Job>])->io::Result<String>{
     let entries:Vec<_>=jobs.iter().filter(|j|eligible(j)).map(|j|json!({
         "source":j.source,"failed":j.phase==Phase::Failed,"source_bytes":j.source_bytes,
@@ -36,7 +44,9 @@ pub(super) fn encode(jobs:&[Arc<Job>])->io::Result<String>{
         "retained_outputs":j.retained_outputs,"recovered_errors":j.recovered_errors,"retries":j.retries,
         "source_info":j.source_info,"target_info":j.target_info,"output_info":j.output_info,
         "failure":j.failure,"destination":j.destination,"source_deleted":j.source_deleted,
-        "archive_delete_error":j.archive_delete_error
+        "archive_delete_error":j.archive_delete_error,
+        "review_identity":j.review_receipt.map(|r|json!([stamp_json(r.source),stamp_json(r.output)])),
+        "retained_identities":j.retained_stamps.iter().map(|(p,s)|json!([p,stamp_json(*s)])).collect::<Vec<_>>()
     })).collect();
     serde_json::to_string(&json!({"version":1,"tasks":entries})).map_err(io::Error::other)
 }
@@ -77,7 +87,22 @@ fn decode_one(v:&Value)->io::Result<Job>{
     j.source_info=string(&v["source_info"]);j.target_info=string(&v["target_info"]);j.output_info=string(&v["output_info"]);
     j.failure=string(&v["failure"]);j.destination=optional_path(&v["destination"])?;
     j.source_deleted=v["source_deleted"].as_bool().unwrap_or(false);j.archive_delete_error=string(&v["archive_delete_error"]);
-    // Never hydrate receipt, selection, active progress, or a cancel token.
+    // A review identity is not an automatic deletion receipt. Older v1
+    // snapshots may lack it; explicit approval re-probes and compares sizes.
+    if !v["review_identity"].is_null(){
+        let a=v["review_identity"].as_array().filter(|a|a.len()==2).ok_or_else(invalid)?;
+        j.review_receipt=Some(crate::archive::Receipt{source:parse_stamp(&a[0]).ok_or_else(invalid)?,output:parse_stamp(&a[1]).ok_or_else(invalid)?});
+    }
+    if let Some(a)=v["retained_identities"].as_array(){
+        if a.len()>8{return Err(invalid());}
+        for x in a{
+            let pair=x.as_array().filter(|a|a.len()==2).ok_or_else(invalid)?;
+            let p=path(&pair[0])?;
+            if !j.retained_outputs.contains(&p){return Err(invalid());}
+            j.retained_stamps.push((p,parse_stamp(&pair[1]).ok_or_else(invalid)?));
+        }
+    }
+    // Never hydrate automatic receipt, selection, active progress, or a cancel token.
     Ok(j)
 }
 pub(super) fn decode(raw:&[u8])->io::Result<Vec<Job>>{
