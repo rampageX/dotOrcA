@@ -560,6 +560,9 @@ pub extern "C" fn orca_taskbar_progress()->i32{
     })
 }
 
+fn eta_text(seconds:u64)->String{
+    format!("{:02}:{:02}:{:02}",seconds/3600,(seconds/60)%60,seconds%60)
+}
 fn readable_size(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = KIB * 1024;
@@ -671,7 +674,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         else if !job.source_deleted&&job.phase==Phase::Published&&job.settings.is_some_and(|s|s.target()==Target::Archive)&&!job.archive_delete_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ArchiveNoReceipt)));}
         if job.retries > 0 { status.push_str(&format!("  |  {}",localized!(lang,RetryStatus,job.retries))); }
         if let Some(encoder) = job.encoder { status.push_str(&format!("  |  {encoder}")); }
-        if job.phase==Phase::Encoding {if let Some(speed)=job.speed {status.push_str(&format!("  |  {}",localized!(lang,SpeedStatus,format!("{speed:.2}"))));}}
+        if job.phase==Phase::Encoding {if let Some(speed)=job.speed {status.push_str(&format!("  |  {}",localized!(lang,SpeedStatus,format!("{speed:.2}"))));}if let Some(eta)=job.eta_seconds{status.push_str(&format!("  |  {}",localized!(lang,EtaStatus,eta_text(eta))));}}
         if let (Some(bytes),Some(elapsed)) = (job.bytes,job.elapsed) {
             status.push_str(&format!("  |  {}",localized!(lang,OutputStatus,readable_size(bytes),format!("{:.1}",elapsed.as_secs_f64()))));
             if let Some(limit)=job.target_bytes.filter(|&n|n>0 && bytes>n) {
@@ -724,7 +727,7 @@ fn detail_section(job: &Job, lang: Language, section: u32) -> String {
             if let Some(reason) = job.skip_reason { lines.push(localized!(lang,SkipDetail,text::localize(lang,reason))); }
             if let Some(encoder) = job.encoder { lines.push(encoder.into()); }
             if let Some(p) = job.progress_percent { lines.push(format!("{p}%")); }
-            if job.phase==Phase::Encoding {if let Some(speed)=job.speed {lines.push(localized!(lang,SpeedStatus,format!("{speed:.2}")));}}
+            if job.phase==Phase::Encoding {if let Some(speed)=job.speed {lines.push(localized!(lang,SpeedStatus,format!("{speed:.2}")));}if let Some(eta)=job.eta_seconds{lines.push(localized!(lang,EtaStatus,eta_text(eta)));}}
             if job.retries > 0 { lines.push(localized!(lang,RetryStatus,job.retries)); }
             lines.extend(job.detail.iter().map(|s|text::localize(lang,s)));
         }
@@ -762,6 +765,12 @@ pub unsafe extern "C" fn orca_detail(id: u32, section: u32, out: *mut c_char, ca
 mod tests {
     use super::*;
 
+    #[test]
+    fn eta_format_preserves_long_hours(){
+        assert_eq!(eta_text(1),"00:00:01");
+        assert_eq!(eta_text(3661),"01:01:01");
+        assert_eq!(eta_text(360001),"100:00:01");
+    }
     #[test]
     fn summary_categories_are_exclusive_and_filter_does_not_mutate_snapshot(){
         use Phase::*;

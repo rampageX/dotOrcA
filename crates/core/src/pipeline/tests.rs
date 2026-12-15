@@ -554,6 +554,20 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
 }
 
 #[test]
+fn eta_uses_measured_media_time_and_does_not_guess_during_warmup(){
+    assert_eq!(pass_eta(7_200_000_000,1_800_000_000,Duration::from_secs(180)),Some(540));
+    assert_eq!(pass_eta(60_000_000,20_000_000,Duration::from_secs(3)),Some(6));
+    assert_eq!(pass_eta(60_000_000,59_900_000,Duration::from_secs(10)),Some(1));
+    assert_eq!(pass_eta(60_000_000,20_000_000,Duration::from_secs(2)),None);
+    assert_eq!(pass_eta(60_000_000,0,Duration::from_secs(10)),None);
+    assert_eq!(pass_eta(60_000_000,60_000_000,Duration::from_secs(10)),None);
+    assert_eq!(pass_eta(60_000_000,61_000_000,Duration::from_secs(10)),None);
+    assert_eq!(pass_eta(0,1,Duration::from_secs(10)),None);
+    let mut samples=std::cell::RefCell::new(Vec::new());
+    read_progress(&b"out_time_us=N/A\nout_time_us=-1\nout_time_us=10000\nout_time_us=20000\nout_time_us=10000\nout_time_us=1000000\n"[..],100_000_000,&|p,_,eta|samples.borrow_mut().push((p,eta)));
+    assert_eq!(*samples.get_mut(),vec![(0,None),(0,None),(1,None)]);
+}
+#[test]
 fn encoder_exit_and_diagnostic_classification_is_fail_closed(){
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;

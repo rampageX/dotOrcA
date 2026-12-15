@@ -182,6 +182,7 @@ pub struct Job {
     pub progress_percent: Option<u8>,
     pub video_acceleration: VideoAcceleration,
     pub speed: Option<f64>,
+    pub eta_seconds: Option<u64>,
     pub output: Option<PathBuf>,
     pub bytes: Option<u64>,
     pub elapsed: Option<Duration>,
@@ -222,6 +223,7 @@ impl Job {
             progress_percent: None,
             video_acceleration: VideoAcceleration::Unknown,
             speed: None,
+            eta_seconds:None,
             output: None,
             bytes: None,
             elapsed: None,
@@ -615,6 +617,7 @@ fn cancel_entry(entry: &mut Entry) {
         view.detail.push(text::en(Msg::CancelBefore).into());
     } else {
         view.phase = Phase::Cancelling;
+        view.eta_seconds=None;
     }
 }
 
@@ -834,10 +837,12 @@ fn observe(job: &mut Job, event: Event<'_>) {
             job.encoder = Some(route.encoder(job.settings.expect("started job").codec));
             job.progress_percent = Some(0);
             job.speed=None;
+            job.eta_seconds=None;
         }
         Event::Validating => {
             job.phase = Phase::Validating;
             job.progress_percent = None;
+            job.eta_seconds=None;
         }
         Event::RecoverableDiagnostic(detail)=>{
             // Retain the first diagnostic even across capacity retries.
@@ -857,6 +862,7 @@ fn observe(job: &mut Job, event: Event<'_>) {
         } => {
             job.phase = Phase::Retrying;
             job.progress_percent = None;
+            job.eta_seconds=None;
             if next_video_bps.is_some() {
                 job.retries += 1;
             }
@@ -972,8 +978,8 @@ fn encode(
                 timeout: Duration::from_secs(86_400),
         };
         let observer = |event: Event<'_>| { update.modify(|job| observe(job, event)); };
-        let report = |percent,speed| { update.modify(|job| {
-            if job.phase == Phase::Encoding { job.progress_percent = Some(percent);job.speed=Some(speed); }
+        let report = |percent,speed,eta| { update.modify(|job| {
+            if job.phase == Phase::Encoding { job.progress_percent = Some(percent);job.speed=Some(speed);job.eta_seconds=eta; }
         }); };
         let publication=if archive {pipeline::encode_archive_with_progress(&request,detector,cancel,observer,Some(&report),settings.archive_same_name())}
             else {pipeline::encode_with_progress(&request,detector,cancel,observer,Some(&report))}?;
@@ -989,6 +995,7 @@ fn encode(
         let job = &mut completed;
         job.progress_percent = None;
         job.speed=None;
+        job.eta_seconds=None;
         match result {
             Ok(None) => {
                 if cancel.load(Ordering::Acquire) {

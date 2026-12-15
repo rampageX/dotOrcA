@@ -554,12 +554,21 @@ fn finish_encoder(
 
 /// FFmpeg progress records are line oriented. Keep a fixed-size line buffer
 /// and discard long fields while continuing to drain the pipe.
-fn read_progress(mut input: impl Read, total: u64, report: &dyn Fn(u8,f64)) {
+// Estimate only the current pass, from measured media time and wall time.
+// The first three seconds are warm-up; no prediction of queued files,
+// future retries, or final mux/validation overhead.
+fn pass_eta(total:u64,processed:u64,elapsed:Duration)->Option<u64>{
+    if elapsed<Duration::from_secs(3)||processed==0||processed>=total{return None;}
+    let remaining=u128::from(total-processed);
+    let micros=remaining.saturating_mul(elapsed.as_micros()).div_ceil(u128::from(processed));
+    u64::try_from(micros.div_ceil(1_000_000)).ok()
+}
+fn read_progress(mut input: impl Read, total: u64, report: &dyn Fn(u8,f64,Option<u64>)) {
     let start=Instant::now();
     let mut chunk = [0; 4096];
     let mut line = [0; 64];
     let mut len = 0;
-    let mut last = 0;
+    let mut last_timestamp = 0;
     while let Ok(n @ 1..) = input.read(&mut chunk) {
         for &byte in &chunk[..n] {
             if byte == b'\n' {
@@ -571,10 +580,11 @@ fn read_progress(mut input: impl Read, total: u64, report: &dyn Fn(u8,f64)) {
                     if let Some(timestamp) = timestamp {
                         let percent =
                             (100 * u128::from(timestamp) / u128::from(total)).min(99) as u8;
-                        if percent > last {
-                            last = percent;
-                            let speed=timestamp as f64/1_000_000.0/start.elapsed().as_secs_f64().max(0.001);
-                            report(percent,speed);
+                        if timestamp > last_timestamp {
+                            last_timestamp = timestamp;
+                            let elapsed=start.elapsed();
+                            let speed=timestamp as f64/1_000_000.0/elapsed.as_secs_f64().max(0.001);
+                            report(percent,speed,pass_eta(total,timestamp,elapsed));
                         }
                     }
                 }
@@ -614,14 +624,14 @@ pub fn encode_with_progress(
     detector: &mut Detector,
     cancel: &AtomicBool,
     observe: impl FnMut(Event<'_>),
-    progress: Option<&(dyn Fn(u8,f64) + Sync)>,
+    progress: Option<&(dyn Fn(u8,f64,Option<u64>) + Sync)>,
 ) -> Result<Published, Error> {
     encode_inner(request, detector, cancel, observe, progress, false,false)
 }
 
 pub(crate) fn encode_archive_with_progress(
     request:&EncodeRequest<'_>,detector:&mut Detector,cancel:&AtomicBool,
-    observe:impl FnMut(Event<'_>),progress:Option<&(dyn Fn(u8,f64)+Sync)>,same_name:bool,
+    observe:impl FnMut(Event<'_>),progress:Option<&(dyn Fn(u8,f64,Option<u64>)+Sync)>,same_name:bool,
 )->Result<Published,Error>{
     encode_inner(request,detector,cancel,observe,progress,true,same_name)
 }
@@ -636,7 +646,7 @@ fn encode_inner(
     detector: &mut Detector,
     cancel: &AtomicBool,
     mut observe: impl FnMut(Event<'_>),
-    progress: Option<&(dyn Fn(u8,f64) + Sync)>,
+    progress: Option<&(dyn Fn(u8,f64,Option<u64>) + Sync)>,
     archive: bool,
     same_name:bool,
 ) -> Result<Published, Error> {
@@ -756,9 +766,16 @@ fn encode_inner(
             observe(Event::RouteFailed { route, detail });
         }
         if let Some(detail)=result?{
-            observe(Event::RecoverableDiagnostic(&detail));
-            if !request.policy.skip_recoverable_errors{return Err(Error::Process(detail));}
-            recovered_errors=true;
+            if request.policy.skip_recoverable_errors{
+                observe(Event::RecoverableDiagnostic(&detail));
+                recovered_errors=true;
+            }else if archive{
+                // Never authorize original removal after unexpected stderr,
+                // even when strict FFmpeg happens to exit successfully.
+                return Err(Error::Process(detail));
+            }
+            // Ordinary strict mode retains its original -xerror/exit-status
+            // contract. Native libraries may emit independent info messages.
         }
         observe(Event::Validating);
         let bytes = fs::metadata(&output)
