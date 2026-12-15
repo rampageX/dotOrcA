@@ -180,6 +180,7 @@ pub struct Job {
     pub phase: Phase,
     pub encoder: Option<&'static str>,
     pub progress_percent: Option<u8>,
+    pub repairing: bool,
     pub video_acceleration: VideoAcceleration,
     pub speed: Option<f64>,
     pub eta_seconds: Option<u64>,
@@ -234,6 +235,7 @@ impl Job {
             phase: Phase::Waiting,
             encoder: None,
             progress_percent: None,
+            repairing:false,
             video_acceleration: VideoAcceleration::Unknown,
             speed: None,
             eta_seconds:None,
@@ -908,7 +910,15 @@ fn observe(job: &mut Job, event: Event<'_>) {
             job.retained_outputs.push(path.to_path_buf());
             if let Ok(stamp)=crate::archive::stamp(path){job.retained_stamps.push((path.to_path_buf(),stamp));}
         },
+        Event::Repairing => {
+            job.phase=Phase::Validating;
+            job.repairing=true;
+            job.progress_percent=None;
+            job.eta_seconds=None;
+            note(job,text::en(Msg::RepairingOutput).into());
+        }
         Event::Validating => {
+            job.repairing=false;
             job.phase = Phase::Validating;
             job.progress_percent = None;
             job.eta_seconds=None;
@@ -1063,6 +1073,7 @@ fn encode(
     if let Some(mut completed) = update.modify(|current| current.clone()) {
         let job = &mut completed;
         job.progress_percent = None;
+        job.repairing=false;
         job.speed=None;
         job.eta_seconds=None;
         match result {

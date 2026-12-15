@@ -102,6 +102,7 @@ pub enum Event<'a> {
         video_bps: u64,
     },
     Validating,
+    Repairing,
     RecoverableDiagnostic(&'a str),
     Diagnostic(&'a str),
     Destination(&'a Path),
@@ -370,7 +371,10 @@ fn encode_command(
     let (num,den)=encoder_time_base(plan,clock);
     let enc_time_base=format!("{num}:{den}");
     let video_rate = rate.to_string();
-    let movie_timescale = clock.movie_timescale().to_string();
+    // QT chapter packets inherit movie_timescale on affected FFmpeg builds.
+    // Long chapters overflow signed 32-bit packet durations at MHz clocks.
+    // Keep video/encoder clocks intact; only the movie/chapters use 1 ms.
+    let movie_timescale = if plan.archive&&source.raw["chapters"].as_array().is_some_and(|a|!a.is_empty()){1000}else{clock.movie_timescale()}.to_string();
     let mut cmd = Request::new(request.ffmpeg)
         .args([
             "-hide_banner",
@@ -640,10 +644,15 @@ fn validate_output(request:&EncodeRequest<'_>,source:&MediaInfo,plan:&Plan<'_>,p
     let info=media::probe(request.ffprobe,path,cancel).map_err(|e|format!("FFprobe: {e}"))?;
     crate::archive::output_issue(source,&info,plan).map_or(Ok(()),Err)
 }
-fn remux(request:&EncodeRequest<'_>,input:&Path,output:&Path,cancel:&AtomicBool)->Result<(),Error>{
+fn remux(request:&EncodeRequest<'_>,input:&Path,output:&Path,cancel:&AtomicBool,original_chapters:bool)->Result<(),Error>{
     let mut cmd=Request::new(request.ffmpeg).args(["-hide_banner","-nostdin","-n","-v","error","-xerror","-i"])
-        .args([input.as_os_str()]).args(["-map","0:v","-map","0:a?","-map","0:s?","-c","copy","-map_metadata","0","-map_chapters","0"])
-        .args([output.as_os_str()]);
+        .args([input.as_os_str()]);
+    if original_chapters{cmd=cmd.args(["-i"]).args([request.source.as_os_str()]);}
+    cmd=cmd.args(["-map","0:v","-map","0:a?","-map","0:s?","-c","copy","-map_metadata","0","-map_chapters",if original_chapters{"1"}else{"0"}]);
+    if original_chapters&&output.extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("mp4")){
+        cmd=cmd.args(["-movie_timescale","1000"]);
+    }
+    cmd=cmd.args([output.as_os_str()]);
     cmd.timeout=request.timeout;
     finish_encoder(process::run(&cmd,cancel),"lossless remux",cancel).map(|_|())
 }
@@ -861,8 +870,10 @@ fn encode_inner(
                 check_cancel(cancel)?;
                 // Preserve the encoded original even if stream-copy or its
                 // validation fails. Never invoke another encoder for repair.
-                match remux(request,&output,&repaired,cancel){
-                    Ok(())=>match validate_output(request,&source,&plan,&repaired,cancel){
+                let original_chapters=archive&&source.raw["chapters"].as_array().is_some_and(|a|!a.is_empty());
+                observe(Event::Repairing);
+                match remux(request,&output,&repaired,cancel,original_chapters){
+                    Ok(())=>{observe(Event::Validating);match validate_output(request,&source,&plan,&repaired,cancel){
                         Ok(())=>{
                             output=repaired.clone();
                             bytes=fs::metadata(&output).map_err(|e|io_error(e,cancel))?.len();
@@ -870,7 +881,7 @@ fn encode_inner(
                             observe(Event::Diagnostic("Lossless remux passed metadata validation; source retained"));
                         }
                         Err(e)=>return Err(Error::Process(format!("Output validation: {issue}; remux validation: {e}"))),
-                    },
+                    }},
                     Err(Error::Cancelled)=>return Err(Error::Cancelled),
                     Err(e)=>return Err(Error::Process(format!("Output validation: {issue}; remux failed: {e:?}"))),
                 }

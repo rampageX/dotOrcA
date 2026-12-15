@@ -323,7 +323,7 @@ fn production_special_path_vfr_audio_and_hdr() {
         let result=media::probe(&ffprobe,&mkv,&cancel).unwrap();
         assert_eq!(result.streams[1].codec.as_deref(),Some("subrip"));
         assert!(crate::archive::valid_output(&info,&result,&plan),"{:?}",crate::archive::output_issue(&info,&result,&plan));
-        remux(&req,&mkv,&fixed,&cancel).unwrap();
+        remux(&req,&mkv,&fixed,&cancel,false).unwrap();
         let result=media::probe(&ffprobe,&fixed,&cancel).unwrap();
         assert!(crate::archive::valid_output(&info,&result,&plan),"{:?}",crate::archive::output_issue(&info,&result,&plan));
         fs::remove_file(mkv).unwrap();fs::remove_file(fixed).unwrap();
@@ -349,12 +349,13 @@ fn production_special_path_vfr_audio_and_hdr() {
         let req=EncodeRequest{source:&input,destination:&output,ffmpeg:&ffmpeg,ffprobe:&ffprobe,limit_bytes:plan.limit_bytes,
             codec:Codec::Av1,max_long_edge:1920,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(60)};
         let cmd=encode_command(&req,&info,&plan,clock,false,Route::Software,None,None,plan.video_bps,&output);
+        assert!(cmd.args.windows(2).any(|p|p[0]=="-movie_timescale"&&p[1]=="1000"));
         assert!(cmd.args.windows(2).any(|p|p[0]=="-c:v:1"&&p[1]=="copy"));
         run_encoder(&cmd,"archive cover fixture",&cancel).unwrap();
         let out=media::probe(&ffprobe,&output,&cancel).unwrap();
         assert!(crate::archive::valid_output(&info,&out,&plan),"{:?}",crate::archive::output_issue(&info,&out,&plan));
         assert!(out.streams.iter().any(crate::archive::cover));
-        remux(&req,&output,&fixed,&cancel).unwrap();
+        remux(&req,&output,&fixed,&cancel,true).unwrap();
         let repaired=media::probe(&ffprobe,&fixed,&cancel).unwrap();
         assert!(crate::archive::valid_output(&info,&repaired,&plan),"{:?}",crate::archive::output_issue(&info,&repaired,&plan));
         #[cfg(windows)]
@@ -388,6 +389,30 @@ fn production_special_path_vfr_audio_and_hdr() {
             assert_eq!(fs::metadata(&input).unwrap().len(),out.size_bytes.unwrap());
             queue.shutdown();
         }
+    }
+    // Real long chapter regression: sparse media avoids hours of frames.
+    // A 1100-second chapter exceeds INT_MAX at a 10 MHz movie timescale.
+    // Rebuild chapters from the original, never from corrupted output.
+    {
+        let dir=test_root();
+        let base=dir.0.join("base.mp4");let meta=dir.0.join("chapter.txt");let original=dir.0.join("original.mp4");
+        let broken=dir.0.join("chapterless.mp4");let repaired=dir.0.join("repaired.mp4");
+        run_fixture(&ffmpeg,&["-v","error","-f","lavfi","-i","testsrc2=size=64x64:rate=1:duration=2","-c:v","libx264","-crf","0"],&base);
+        fs::write(&meta,";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1100000\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1100000\nEND=2200000\ntitle=Two\n").unwrap();
+        let make=Request::new(&ffmpeg).args(["-v","error","-i"]).args([base.as_os_str()]).args(["-i"]).args([meta.as_os_str()])
+            .args(["-map","0:v","-map_chapters","1","-c","copy","-movie_timescale","1000"]).args([original.as_os_str()]);
+        run_encoder(&make,"long chapters fixture",&cancel).unwrap();
+        let make=Request::new(&ffmpeg).args(["-v","error","-i"]).args([original.as_os_str()])
+            .args(["-map","0:v","-map_chapters","-1","-c","copy"]).args([broken.as_os_str()]);
+        run_encoder(&make,"chapterless fixture",&cancel).unwrap();
+        let info=media::probe(&ffprobe,&original,&cancel).unwrap();
+        let req=EncodeRequest{source:&original,destination:&repaired,ffmpeg:&ffmpeg,ffprobe:&ffprobe,limit_bytes:100_000_000,
+            codec:Codec::Av1,max_long_edge:1920,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(60)};
+        remux(&req,&broken,&repaired,&cancel,true).unwrap();
+        let out=media::probe(&ffprobe,&repaired,&cancel).unwrap();
+        let signature=|m:&MediaInfo|m.raw["chapters"].as_array().unwrap().iter().map(|c|(c["start_time"].clone(),c["end_time"].clone(),c["tags"]["title"].clone())).collect::<Vec<_>>();
+        assert_eq!(signature(&info),signature(&out));
+        assert_eq!(out.raw["chapters"][1]["end_time"].as_str(),Some("2200.000000"));
     }
     // This hardware-decoder format regression targets the Windows application.
     // The Ubuntu runner's FFmpeg build corrupts its heap in the synthetic

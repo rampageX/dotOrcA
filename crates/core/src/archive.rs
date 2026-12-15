@@ -149,9 +149,9 @@ pub(crate) fn output_issue(input:&MediaInfo,output:&MediaInfo,plan:&Plan<'_>)->O
         if chapters(input)!=chapters(output){return Some(format!("Chapter count: expected {}, actual {}",chapters(input),chapters(output)));}
         if let Some(a)=input.raw["chapters"].as_array(){
             if let Some(b)=output.raw["chapters"].as_array(){
-                for (x,y) in a.iter().zip(b){
+                for (i,(x,y)) in a.iter().zip(b).enumerate(){
                     let same_time=|key:&str|x[key].as_str().and_then(|s|s.parse::<f64>().ok()).zip(y[key].as_str().and_then(|s|s.parse::<f64>().ok())).is_some_and(|(a,b)|(a-b).abs()<=0.1);
-                    if x["tags"]["title"]!=y["tags"]["title"]||!same_time("start_time")||!same_time("end_time"){return Some("Chapter title or time mismatch".into());}
+                    if x["tags"]["title"]!=y["tags"]["title"]||!same_time("start_time")||!same_time("end_time"){return Some(format!("Chapter #{} mismatch: expected {}..{} title={}, actual {}..{} title={}",i+1,x["start_time"],x["end_time"],x["tags"]["title"],y["start_time"],y["end_time"],y["tags"]["title"]));}
                 }
             }
         }

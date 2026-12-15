@@ -708,7 +708,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
             .unwrap_or(job.source.as_os_str())
             .to_string_lossy();
         let lang = app.language;
-        let phase = phase_text(job.phase,lang);
+        let phase = if job.phase==Phase::Validating&&job.repairing{text::literal(lang,Msg::RepairingOutput)}else{phase_text(job.phase,lang)};
         let phase = if let Some(reason) = job.failure.as_deref().or(job.skip_reason) {
             let mut result=format!("{phase}: {}",text::localize(lang,reason));
             if job.phase==Phase::Skipped&&reason==text::en(Msg::ArchiveExtraStreams){
