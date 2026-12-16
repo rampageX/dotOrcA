@@ -687,11 +687,19 @@ pub struct Row {
 // Resolve the actual path from the stable task ID, not the displayed
 // (possibly truncated) name or an inferred destination.
 fn task_open_path(job: &Job, kind: u32) -> Option<&Path> {
-    let file = if job.source_deleted { job.output.as_deref()? } else { job.source.as_path() };
+    let output = if job.phase == Phase::Published { job.output.as_deref() } else { None };
+    // A replaced/deleted source is never exposed as the original, even
+    // if a new file appears at its old path. Equal paths are one file.
+    let source = if job.source_deleted || output == Some(job.source.as_path()) {
+        None
+    } else {
+        Some(job.source.as_path())
+    };
     match kind {
-        1 => Some(file),
-        2 => file.parent(),
-        3 if job.phase == Phase::Published && job.recovered_errors => job.output.as_deref(),
+        1 => source,
+        2 => source.and_then(Path::parent),
+        3 => output,
+        4 => output.and_then(Path::parent),
         _ => None,
     }
 }
@@ -858,7 +866,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn context_paths_use_stable_id_and_actual_warning_output() {
+    fn context_paths_use_stable_id_and_actual_published_output() {
         let source=std::env::temp_dir().join("小K 的鹅腿坟场 & (黑洞) ^ % ! 🎬.avi");
         let target=std::env::temp_dir().join("actual_WARN.mkv");
         let name=source.to_str().unwrap();
@@ -882,16 +890,29 @@ mod tests {
             job.recovered_errors=true;
             job.output=Some(target.clone());
         });
+        read(1,&source);
+        read(2,source.parent().unwrap());
+        read(3,&target);
+        read(4,target.parent().unwrap());
+        APP.with_borrow_mut(|app|{
+            Arc::make_mut(&mut app.snapshot[0]).recovered_errors=false;
+        });
+        read(1,&source);
         read(3,&target);
         APP.with_borrow_mut(|app|{
-            let job=Arc::make_mut(&mut app.snapshot[0]);
-            job.recovered_errors=false;
-            job.source_deleted=true;
+            Arc::make_mut(&mut app.snapshot[0]).source_deleted=true;
         });
-        read(1,&target);
-        read(2,target.parent().unwrap());
-        assert_eq!(unsafe{orca_open_path(id,3,wide.as_mut_ptr(),wide.len())},0);
-        assert_eq!(unsafe{orca_open_path(id,1,wide.as_mut_ptr(),1)},0);
+        read(3,&target);
+        read(4,target.parent().unwrap());
+        APP.with_borrow_mut(|app|{
+            let job=Arc::make_mut(&mut app.snapshot[0]);
+            job.source_deleted=false;
+            job.output=Some(source.clone());
+        });
+        read(3,&source);
+        assert_eq!(unsafe{orca_open_path(id,1,wide.as_mut_ptr(),wide.len())},0);
+        assert_eq!(unsafe{orca_open_path(id,2,wide.as_mut_ptr(),wide.len())},0);
+        assert_eq!(unsafe{orca_open_path(id,3,wide.as_mut_ptr(),1)},0);
         assert_eq!(unsafe{orca_open_path(0,1,wide.as_mut_ptr(),wide.len())},0);
         shutdown();
     }

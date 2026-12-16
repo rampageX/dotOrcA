@@ -289,6 +289,9 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"Open file location",c"打开文件所在目录"),
     (c"Open target file",c"打开目标文件"),
     (c"Unable to open the file or directory. It may no longer exist, or no associated application is available.",c"无法打开文件或目录，可能已不存在，或没有关联的应用程序。"),
+    (c"Open original file",c"打开原文件"),
+    (c"Open original file location",c"打开原文件所在目录"),
+    (c"Open target file location",c"打开目标文件所在目录"),
 ];
 pub fn label(lang: Language, id: u32) -> &'static CStr { let pair = LABELS.get(id as usize).copied().unwrap_or((c"", c"")); if lang == Language::Zh { pair.1 } else { pair.0 } }
 pub fn literal(lang: Language, key: Msg) -> &'static str { let p = MESSAGES[key as usize]; if lang == Language::Zh { p.1 } else { p.0 } }

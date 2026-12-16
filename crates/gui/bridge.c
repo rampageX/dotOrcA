@@ -93,7 +93,6 @@ typedef struct {
     bool clipboard_pending;
     bool context_pending;
     uint32_t context_id;
-    bool context_warning;
     POINT context_pos;
     bool advanced_pending;
     cui_app *advanced_app;
@@ -362,27 +361,57 @@ static void result_filter_button(cui_ctx *ui,window_state *w,uint32_t filter,con
 static bool context_allowed(const window_state *w) {
     return !w->confirm_clear_all && !w->confirm_archive_delete && !w->confirm_review_replace;
 }
-static void context_request(window_state *w, uint32_t id, bool warning) {
+static void context_request(window_state *w, uint32_t id) {
     if (!context_allowed(w) || !GetCursorPos(&w->context_pos)) return;
     w->context_pending=true;
     w->context_id=id;
-    w->context_warning=warning;
 }
-enum { MENU_OPEN_FILE=1, MENU_OPEN_DIR, MENU_OPEN_OUTPUT, MENU_IMPORT };
+enum { MENU_OPEN_FILE=1, MENU_OPEN_DIR, MENU_OPEN_OUTPUT, MENU_OPEN_OUTPUT_DIR, MENU_IMPORT };
+enum { CONTEXT_SOURCE=1, CONTEXT_OUTPUT=2 };
 static BOOL context_append(HMENU menu, UINT command, uint32_t label) {
     wchar_t title[128]={0};
     if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,orca_label(label),-1,title,128)) return FALSE;
     return AppendMenuW(menu,MF_STRING,command,title);
 }
-static HMENU context_menu(uint32_t id, bool warning) {
+static HMENU context_menu(uint32_t id, unsigned files) {
     HMENU menu=CreatePopupMenu();
     if (!menu) return NULL;
-    BOOL ok=id ? context_append(menu,MENU_OPEN_FILE,L_OPEN_FILE) &&
-        context_append(menu,MENU_OPEN_DIR,L_OPEN_FILE_DIR) &&
-        (!warning || context_append(menu,MENU_OPEN_OUTPUT,L_OPEN_TARGET))
-        : context_append(menu,MENU_IMPORT,L_CLIPBOARD_IMPORT);
+    BOOL ok;
+    if (!id) ok=context_append(menu,MENU_IMPORT,L_CLIPBOARD_IMPORT);
+    else if (files==(CONTEXT_SOURCE|CONTEXT_OUTPUT)) {
+        ok=context_append(menu,MENU_OPEN_FILE,L_OPEN_SOURCE) &&
+            context_append(menu,MENU_OPEN_OUTPUT,L_OPEN_TARGET) &&
+            AppendMenuW(menu,MF_SEPARATOR,0,NULL) &&
+            context_append(menu,MENU_OPEN_DIR,L_OPEN_SOURCE_DIR) &&
+            context_append(menu,MENU_OPEN_OUTPUT_DIR,L_OPEN_TARGET_DIR);
+    } else {
+        bool output=(files&CONTEXT_OUTPUT)!=0;
+        UINT file=output?MENU_OPEN_OUTPUT:MENU_OPEN_FILE;
+        UINT dir=output?MENU_OPEN_OUTPUT_DIR:MENU_OPEN_DIR;
+        ok=context_append(menu,file,L_OPEN_FILE) && context_append(menu,dir,L_OPEN_FILE_DIR);
+        if (ok && !files) {
+            EnableMenuItem(menu,file,MF_BYCOMMAND|MF_GRAYED);
+            EnableMenuItem(menu,dir,MF_BYCOMMAND|MF_GRAYED);
+        }
+    }
     if (!ok) { DestroyMenu(menu); return NULL; }
     return menu;
+}
+static bool context_existing_path(uint32_t id, UINT command, wchar_t *path) {
+    if (orca_open_path(id,command,(uint16_t*)path,32768)!=1) return false;
+    DWORD attr=GetFileAttributesW(path);
+    bool directory=command==MENU_OPEN_DIR||command==MENU_OPEN_OUTPUT_DIR;
+    return attr!=INVALID_FILE_ATTRIBUTES && directory==((attr&FILE_ATTRIBUTE_DIRECTORY)!=0);
+}
+static unsigned context_files(uint32_t id) {
+    if (!id) return 0;
+    wchar_t *path=(wchar_t*)calloc(32768,sizeof(wchar_t));
+    if (!path) return 0;
+    unsigned files=0;
+    if (context_existing_path(id,MENU_OPEN_FILE,path)) files|=CONTEXT_SOURCE;
+    if (context_existing_path(id,MENU_OPEN_OUTPUT,path)) files|=CONTEXT_OUTPUT;
+    free(path);
+    return files;
 }
 static void context_error(HWND hwnd) {
     wchar_t message[256]={0};
@@ -396,7 +425,7 @@ static void tick_context(window_state *w) {
     w->context_pending=false;
     if (!context_allowed(w)) return;
     HWND hwnd=(HWND)cui_app_native_window(w->main_app);
-    HMENU menu=context_menu(w->context_id,w->context_warning);
+    HMENU menu=context_menu(w->context_id,context_files(w->context_id));
     if (!menu) { context_error(hwnd); return; }
     UINT cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,
         w->context_pos.x,w->context_pos.y,0,hwnd,NULL);
@@ -405,15 +434,11 @@ static void tick_context(window_state *w) {
         w->clipboard_pending=true;
         cui_request_redraw(cui_app_ui(w->main_app));
         PostMessageW(hwnd,WM_NULL,0,0);
-    } else if (cmd>=MENU_OPEN_FILE && cmd<=MENU_OPEN_OUTPUT) {
+    } else if (cmd>=MENU_OPEN_FILE && cmd<=MENU_OPEN_OUTPUT_DIR) {
         wchar_t *path=(wchar_t*)calloc(32768,sizeof(wchar_t));
         bool ok=false;
-        if (path && orca_open_path(w->context_id,cmd,(uint16_t*)path,32768)==1) {
-            DWORD attr=GetFileAttributesW(path);
-            if (attr!=INVALID_FILE_ATTRIBUTES &&
-                ((cmd==MENU_OPEN_DIR)==((attr&FILE_ATTRIBUTE_DIRECTORY)!=0))) {
-                ok=(INT_PTR)ShellExecuteW(hwnd,L"open",path,NULL,NULL,SW_SHOWNORMAL)>32;
-            }
+        if (path && context_existing_path(w->context_id,cmd,path)) {
+            ok=(INT_PTR)ShellExecuteW(hwnd,L"open",path,NULL,NULL,SW_SHOWNORMAL)>32;
         }
         free(path);
         if (!ok) context_error(hwnd);
@@ -480,7 +505,7 @@ static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect
         cui_mouse_clicked(ui,CUI_MOUSE_LEFT) && rect_has(viewport,mouse) && rect_has(bounds,mouse))
         row_click(ui,window,job.id);
     if (cui_mouse_clicked(ui,CUI_MOUSE_RIGHT) && rect_has(viewport,mouse) && rect_has(bounds,mouse))
-        context_request(window,job.id,(job.flags&32u)!=0);
+        context_request(window,job.id);
     cui_pop_id(ui);
 }
 
@@ -925,7 +950,7 @@ static void frame(cui_ctx *ui, void *user) {
             if(window->result_filter&&!visible)cui_secondary(ui,orca_label(L_FILTER_EMPTY));
         }
         if(cui_mouse_clicked(ui,CUI_MOUSE_RIGHT) && !window->context_pending &&
-            rect_has(viewport,cui_mouse_pos(ui))) context_request(window,0,false);
+            rect_has(viewport,cui_mouse_pos(ui))) context_request(window,0);
         if(cui_mouse_clicked(ui,CUI_MOUSE_LEFT) && !window->row_click_seen) window->last_row_click=0;
         if(busy<0||window->callback_error)cui_text(ui,orca_label(L_QUEUE_ERROR),.width=CUI_FILL,.color=CUI_COLOR_DANGER);
         else{
@@ -1213,12 +1238,18 @@ int orca_cui_self_test(void) {
     /* Validate row and blank-area native menu contracts without opening a
        popup or launching a user's associated application in CI. */
     {
-        HMENU normal=context_menu(1,false), warning=context_menu(1,true), blank=context_menu(0,false);
-        bool menus_ok=normal&&warning&&blank&&GetMenuItemCount(normal)==2&&
-            GetMenuItemCount(warning)==3&&GetMenuItemCount(blank)==1&&
-            GetMenuItemID(normal,0)==MENU_OPEN_FILE&&GetMenuItemID(normal,1)==MENU_OPEN_DIR&&
-            GetMenuItemID(warning,2)==MENU_OPEN_OUTPUT&&GetMenuItemID(blank,0)==MENU_IMPORT;
-        if(normal)DestroyMenu(normal);if(warning)DestroyMenu(warning);if(blank)DestroyMenu(blank);
+        HMENU source=context_menu(1,CONTEXT_SOURCE), output=context_menu(1,CONTEXT_OUTPUT),
+            both=context_menu(1,CONTEXT_SOURCE|CONTEXT_OUTPUT), missing=context_menu(1,0), blank=context_menu(0,0);
+        bool menus_ok=source&&output&&both&&missing&&blank&&GetMenuItemCount(source)==2&&
+            GetMenuItemCount(output)==2&&GetMenuItemCount(both)==5&&GetMenuItemCount(missing)==2&&GetMenuItemCount(blank)==1&&
+            GetMenuItemID(source,0)==MENU_OPEN_FILE&&GetMenuItemID(source,1)==MENU_OPEN_DIR&&
+            GetMenuItemID(output,0)==MENU_OPEN_OUTPUT&&GetMenuItemID(output,1)==MENU_OPEN_OUTPUT_DIR&&
+            GetMenuItemID(both,0)==MENU_OPEN_FILE&&GetMenuItemID(both,1)==MENU_OPEN_OUTPUT&&
+            GetMenuItemID(both,3)==MENU_OPEN_DIR&&GetMenuItemID(both,4)==MENU_OPEN_OUTPUT_DIR&&
+            (GetMenuState(missing,MENU_OPEN_FILE,MF_BYCOMMAND)&MF_GRAYED)!=0&&
+            (GetMenuState(missing,MENU_OPEN_DIR,MF_BYCOMMAND)&MF_GRAYED)!=0&&GetMenuItemID(blank,0)==MENU_IMPORT;
+        if(source)DestroyMenu(source);if(output)DestroyMenu(output);if(both)DestroyMenu(both);
+        if(missing)DestroyMenu(missing);if(blank)DestroyMenu(blank);
         if(!menus_ok)goto done;
     }
     if (GetMenuState(GetSystemMenu(shell_hwnd,FALSE),ORCA_CLIPBOARD,MF_BYCOMMAND)==(UINT)-1) goto done;
