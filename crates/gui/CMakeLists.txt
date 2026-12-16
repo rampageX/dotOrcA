@@ -23,6 +23,11 @@ FetchContent_Declare(cui
   GIT_TAG f9597a30d3bba4f7ef3e0f918e31c28bdcd4d2a3
 )
 FetchContent_MakeAvailable(cui)
+if(WIN32)
+  # Keep the audited upstream revision; fix only its Win32 cursor ownership.
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/fix_cui_win32_cursor.cmake")
+  orca_fix_cui_win32_cursor("${cui_SOURCE_DIR}/src/platform/cui_app_win32.c")
+endif()
 add_library(cui_bridge STATIC bridge.c)
 target_compile_features(cui_bridge PRIVATE c_std_99)
 target_compile_definitions(cui_bridge PRIVATE DOTORCA_VERSION="${DOTORCA_VERSION}")
