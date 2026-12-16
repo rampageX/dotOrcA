@@ -418,6 +418,25 @@ static void context_error(HWND hwnd) {
     MultiByteToWideChar(CP_UTF8,0,orca_label(L_OPEN_ERROR),-1,message,256);
     MessageBoxW(hwnd,message,L"dotOrcA",MB_OK|MB_ICONWARNING);
 }
+static UINT context_file_command(UINT command) {
+    if (command==MENU_OPEN_DIR) return MENU_OPEN_FILE;
+    if (command==MENU_OPEN_OUTPUT_DIR) return MENU_OPEN_OUTPUT;
+    return command;
+}
+/* The absolute item PIDL and cidl=0 tell Explorer to open its parent
+   folder and select the item itself, not just open the directory. */
+static bool context_select_file(const wchar_t *path) {
+    HRESULT init=CoInitializeEx(NULL,COINIT_APARTMENTTHREADED);
+    if (FAILED(init) && init!=RPC_E_CHANGED_MODE) return false;
+    PIDLIST_ABSOLUTE item=NULL;
+    HRESULT hr=SHParseDisplayName(path,NULL,&item,0,NULL);
+    if (SUCCEEDED(hr)) {
+        hr=item?SHOpenFolderAndSelectItems(item,0,NULL,0):E_FAIL;
+    }
+    if (item) CoTaskMemFree(item);
+    if (SUCCEEDED(init)) CoUninitialize();
+    return SUCCEEDED(hr);
+}
 /* Native menu and shell operations run only after CUI has ended its frame.
    No command interpreter, no constructed command line, no filesystem polling. */
 static void tick_context(window_state *w) {
@@ -437,8 +456,10 @@ static void tick_context(window_state *w) {
     } else if (cmd>=MENU_OPEN_FILE && cmd<=MENU_OPEN_OUTPUT_DIR) {
         wchar_t *path=(wchar_t*)calloc(32768,sizeof(wchar_t));
         bool ok=false;
-        if (path && context_existing_path(w->context_id,cmd,path)) {
-            ok=(INT_PTR)ShellExecuteW(hwnd,L"open",path,NULL,NULL,SW_SHOWNORMAL)>32;
+        UINT file_cmd=context_file_command(cmd);
+        if (path && context_existing_path(w->context_id,file_cmd,path)) {
+            if (file_cmd!=cmd) ok=context_select_file(path);
+            else ok=(INT_PTR)ShellExecuteW(hwnd,L"open",path,NULL,NULL,SW_SHOWNORMAL)>32;
         }
         free(path);
         if (!ok) context_error(hwnd);
@@ -1250,7 +1271,11 @@ int orca_cui_self_test(void) {
             (GetMenuState(missing,MENU_OPEN_DIR,MF_BYCOMMAND)&MF_GRAYED)!=0&&GetMenuItemID(blank,0)==MENU_IMPORT;
         if(source)DestroyMenu(source);if(output)DestroyMenu(output);if(both)DestroyMenu(both);
         if(missing)DestroyMenu(missing);if(blank)DestroyMenu(blank);
-        if(!menus_ok)goto done;
+        if(!menus_ok ||
+            context_file_command(MENU_OPEN_DIR)!=MENU_OPEN_FILE ||
+            context_file_command(MENU_OPEN_OUTPUT_DIR)!=MENU_OPEN_OUTPUT ||
+            context_file_command(MENU_OPEN_FILE)!=MENU_OPEN_FILE ||
+            context_file_command(MENU_OPEN_OUTPUT)!=MENU_OPEN_OUTPUT)goto done;
     }
     if (GetMenuState(GetSystemMenu(shell_hwnd,FALSE),ORCA_CLIPBOARD,MF_BYCOMMAND)==(UINT)-1) goto done;
     SendMessageW(shell_hwnd, WM_SYSCOMMAND, ORCA_CLIPBOARD, 0);
