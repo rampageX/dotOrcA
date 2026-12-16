@@ -533,13 +533,36 @@ fn result_counts(rows:impl IntoIterator<Item=(Phase,bool)>)->[u32;6]{
     for (phase,warn) in rows{counts[result_category(phase,warn) as usize]+=1;}
     counts
 }
+// Only published, smaller archive outputs with frozen same-name settings
+// contribute. A replaced path is not proof that its recovery backup was
+// deleted: archive_delete_error must also be clear.
+fn archive_space(job:&Job)->(u64,u64){
+    if job.phase!=Phase::Published || job.output.is_none() ||
+        !job.settings.is_some_and(|s|s.archive_same_name()){
+        return (0,0);
+    }
+    let Some((source,output))=job.source_bytes.zip(job.bytes) else{return (0,0);};
+    if output==0||output>=source{return (0,0);}
+    let delta=source-output;
+    if job.source_deleted{
+        if !job.recovered_errors&&job.archive_delete_error.is_none(){(delta,0)}else{(0,0)}
+    }else if job.recovered_errors{
+        (0,delta)
+    }else{(0,0)}
+}
 #[repr(C)]
 pub struct QueueSummary{
     total:u32,finished:u32,slots:u32,saved:u32,warnings:u32,skipped:u32,failed:u32,cancelled:u32,
+    released_bytes:u64,pending_bytes:u64,archive_same_name:u32,
 }
 fn queue_summary(app:&Gui)->QueueSummary{
     let c=result_counts(app.snapshot.iter().map(|j|(j.phase,j.recovered_errors)));
-    QueueSummary{total:c.iter().sum(),finished:c[1..].iter().sum(),slots:app.frame_slots,saved:c[1],warnings:c[2],skipped:c[3],failed:c[4],cancelled:c[5]}
+    let (released_bytes,pending_bytes)=if app.archive.same_name{
+        app.snapshot.iter().map(|j|archive_space(j)).fold((0u64,0u64),|(a,b),(x,y)|
+            (a.saturating_add(x),b.saturating_add(y)))
+    }else{(0,0)};
+    QueueSummary{total:c.iter().sum(),finished:c[1..].iter().sum(),slots:app.frame_slots,saved:c[1],warnings:c[2],skipped:c[3],failed:c[4],cancelled:c[5],
+        released_bytes,pending_bytes,archive_same_name:u32::from(app.archive.same_name)}
 }
 #[no_mangle]
 pub unsafe extern "C" fn orca_summary(out:*mut QueueSummary,capacity:usize,notice:*mut c_char,notice_capacity:usize)->i32{
@@ -923,6 +946,75 @@ mod tests {
         assert_eq!(eta_text(3661),"01:01:01");
         assert_eq!(eta_text(360001),"100:00:01");
     }
+    #[test]
+    fn archive_space_counts_only_confirmed_deletions_and_pending_warnings(){
+        let source=std::env::temp_dir().join("archive-space-summary.mp4");
+        let path=source.to_str().unwrap();
+        let mut status=[0;768];let mut count=0;
+        unsafe{
+            assert_eq!(orca_add_path(path.as_ptr().cast(),path.len()),1);
+            assert!(orca_frame(status.as_mut_ptr(),status.len(),&mut count)>=0);
+        }
+        APP.with_borrow_mut(|app|{
+            let archive=Settings::archive(1920).unwrap().with_archive_options(ArchiveDirectory::Source,true);
+            let mut job=(*app.snapshot[0]).clone();
+            job.phase=Phase::Published;
+            job.settings=Some(archive);
+            job.source_bytes=Some(10u64<<30);
+            job.bytes=Some(4u64<<30);
+            job.output=Some(source.with_extension("mkv"));
+            assert_eq!(archive_space(&job),(0,0));
+            job.recovered_errors=true;
+            job.restored=true;
+            assert_eq!(archive_space(&job),(0,6u64<<30));
+            let warning=job.clone();
+            job.recovered_errors=false;
+            job.source_deleted=true;
+            assert_eq!(archive_space(&job),(6u64<<30,0));
+            let saved=job.clone();
+            job.archive_delete_error=Some("Recovery backup retained".into());
+            assert_eq!(archive_space(&job),(0,0));
+            job.archive_delete_error=None;
+            job.recovered_errors=true;
+            assert_eq!(archive_space(&job),(0,0));
+            job.recovered_errors=false;
+            job.settings=Some(Settings::archive(1920).unwrap());
+            assert_eq!(archive_space(&job),(0,0));
+            job.settings=Some(Settings::new(100,Codec::Hevc,1920).unwrap());
+            assert_eq!(archive_space(&job),(0,0));
+            job.settings=Some(archive);
+            job.phase=Phase::Failed;
+            assert_eq!(archive_space(&job),(0,0));
+            job.phase=Phase::Skipped;
+            assert_eq!(archive_space(&job),(0,0));
+            job.phase=Phase::Cancelled;
+            assert_eq!(archive_space(&job),(0,0));
+            job.phase=Phase::Published;
+            job.bytes=Some(0);
+            assert_eq!(archive_space(&job),(0,0));
+            job.bytes=Some(11u64<<30);
+            assert_eq!(archive_space(&job),(0,0));
+            job.bytes=None;
+            assert_eq!(archive_space(&job),(0,0));
+            app.archive.same_name=true;
+            app.snapshot=vec![Arc::new(saved.clone()),Arc::new(warning.clone())];
+            let q=queue_summary(app);
+            assert_eq!((q.released_bytes,q.pending_bytes,q.archive_same_name),(6u64<<30,6u64<<30,1));
+            // Same warning row transitions to confirmed: no double count.
+            app.snapshot[1]=Arc::new(saved);
+            let q=queue_summary(app);
+            assert_eq!((q.released_bytes,q.pending_bytes),(12u64<<30,0));
+            app.archive.same_name=false;
+            let q=queue_summary(app);
+            assert_eq!((q.released_bytes,q.pending_bytes,q.archive_same_name),(0,0,0));
+            app.archive.same_name=true;
+            app.snapshot.clear();
+            let q=queue_summary(app);
+            assert_eq!((q.released_bytes,q.pending_bytes),(0,0));
+        });
+        shutdown();
+    }
+
     #[test]
     fn summary_categories_are_exclusive_and_filter_does_not_mutate_snapshot(){
         use Phase::*;
