@@ -2,6 +2,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <shlobj.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <cui/cui.h>
 #include <cui/cui_app.h>
@@ -32,6 +33,7 @@ extern int32_t orca_archive_delete_count(void);
 extern int32_t orca_frame(char *out, size_t capacity, uint32_t *count);
 extern int32_t orca_taskbar_progress(void);
 extern int32_t orca_row(uint32_t index, orca_job_row *out, size_t capacity);
+extern int32_t orca_open_path(uint32_t id, uint32_t kind, uint16_t *out, size_t capacity);
 typedef struct { uint32_t total,finished,slots,saved,warnings,skipped,failed,cancelled; } orca_queue_summary;
 extern int32_t orca_summary(orca_queue_summary *out,size_t capacity,char *notice,size_t notice_capacity);
 extern int32_t orca_row_matches(uint32_t index,uint32_t filter);
@@ -89,6 +91,10 @@ typedef struct {
     uint32_t review_id;
     char review_name[1024];
     bool clipboard_pending;
+    bool context_pending;
+    uint32_t context_id;
+    bool context_warning;
+    POINT context_pos;
     bool advanced_pending;
     cui_app *advanced_app;
     int advanced_language;
@@ -353,6 +359,67 @@ static void result_filter_button(cui_ctx *ui,window_state *w,uint32_t filter,con
     }
     cui_pop_id(ui);
 }
+static bool context_allowed(const window_state *w) {
+    return !w->confirm_clear_all && !w->confirm_archive_delete && !w->confirm_review_replace;
+}
+static void context_request(window_state *w, uint32_t id, bool warning) {
+    if (!context_allowed(w) || !GetCursorPos(&w->context_pos)) return;
+    w->context_pending=true;
+    w->context_id=id;
+    w->context_warning=warning;
+}
+enum { MENU_OPEN_FILE=1, MENU_OPEN_DIR, MENU_OPEN_OUTPUT, MENU_IMPORT };
+static BOOL context_append(HMENU menu, UINT command, uint32_t label) {
+    wchar_t title[128]={0};
+    if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,orca_label(label),-1,title,128)) return FALSE;
+    return AppendMenuW(menu,MF_STRING,command,title);
+}
+static HMENU context_menu(uint32_t id, bool warning) {
+    HMENU menu=CreatePopupMenu();
+    if (!menu) return NULL;
+    BOOL ok=id ? context_append(menu,MENU_OPEN_FILE,L_OPEN_FILE) &&
+        context_append(menu,MENU_OPEN_DIR,L_OPEN_FILE_DIR) &&
+        (!warning || context_append(menu,MENU_OPEN_OUTPUT,L_OPEN_TARGET))
+        : context_append(menu,MENU_IMPORT,L_CLIPBOARD_IMPORT);
+    if (!ok) { DestroyMenu(menu); return NULL; }
+    return menu;
+}
+static void context_error(HWND hwnd) {
+    wchar_t message[256]={0};
+    MultiByteToWideChar(CP_UTF8,0,orca_label(L_OPEN_ERROR),-1,message,256);
+    MessageBoxW(hwnd,message,L"dotOrcA",MB_OK|MB_ICONWARNING);
+}
+/* Native menu and shell operations run only after CUI has ended its frame.
+   No command interpreter, no constructed command line, no filesystem polling. */
+static void tick_context(window_state *w) {
+    if (!w->context_pending) return;
+    w->context_pending=false;
+    if (!context_allowed(w)) return;
+    HWND hwnd=(HWND)cui_app_native_window(w->main_app);
+    HMENU menu=context_menu(w->context_id,w->context_warning);
+    if (!menu) { context_error(hwnd); return; }
+    UINT cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,
+        w->context_pos.x,w->context_pos.y,0,hwnd,NULL);
+    DestroyMenu(menu);
+    if (cmd==MENU_IMPORT) {
+        w->clipboard_pending=true;
+        cui_request_redraw(cui_app_ui(w->main_app));
+        PostMessageW(hwnd,WM_NULL,0,0);
+    } else if (cmd>=MENU_OPEN_FILE && cmd<=MENU_OPEN_OUTPUT) {
+        wchar_t *path=(wchar_t*)calloc(32768,sizeof(wchar_t));
+        bool ok=false;
+        if (path && orca_open_path(w->context_id,cmd,(uint16_t*)path,32768)==1) {
+            DWORD attr=GetFileAttributesW(path);
+            if (attr!=INVALID_FILE_ATTRIBUTES &&
+                ((cmd==MENU_OPEN_DIR)==((attr&FILE_ATTRIBUTE_DIRECTORY)!=0))) {
+                ok=(INT_PTR)ShellExecuteW(hwnd,L"open",path,NULL,NULL,SW_SHOWNORMAL)>32;
+            }
+        }
+        free(path);
+        if (!ok) context_error(hwnd);
+    }
+    cui_request_redraw(cui_app_ui(w->main_app));
+}
 static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect viewport) {
     orca_job_row job;
     if (orca_row(index, &job, sizeof(job)) != 1) {
@@ -412,6 +479,8 @@ static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect
     if (!button_hit && !window->confirm_clear_all &&
         cui_mouse_clicked(ui,CUI_MOUSE_LEFT) && rect_has(viewport,mouse) && rect_has(bounds,mouse))
         row_click(ui,window,job.id);
+    if (cui_mouse_clicked(ui,CUI_MOUSE_RIGHT) && rect_has(viewport,mouse) && rect_has(bounds,mouse))
+        context_request(window,job.id,(job.flags&32u)!=0);
     cui_pop_id(ui);
 }
 
@@ -855,6 +924,8 @@ static void frame(cui_ctx *ui, void *user) {
             }
             if(window->result_filter&&!visible)cui_secondary(ui,orca_label(L_FILTER_EMPTY));
         }
+        if(cui_mouse_clicked(ui,CUI_MOUSE_RIGHT) && !window->context_pending &&
+            rect_has(viewport,cui_mouse_pos(ui))) context_request(window,0,false);
         if(cui_mouse_clicked(ui,CUI_MOUSE_LEFT) && !window->row_click_seen) window->last_row_click=0;
         if(busy<0||window->callback_error)cui_text(ui,orca_label(L_QUEUE_ERROR),.width=CUI_FILL,.color=CUI_COLOR_DANGER);
         else{
@@ -1001,6 +1072,7 @@ int orca_cui_run(void) {
     while (cui_app_frame(window.main_app)) {
         frame(cui_app_ui(window.main_app),&window);
         cui_end_frame(cui_app_ui(window.main_app));
+        tick_context(&window);
         tick_detail(&window);
         tick_advanced(&window);
     }
@@ -1138,6 +1210,17 @@ int orca_cui_self_test(void) {
     /* Exercise the native menu command and UTF-16 conversion with a synthetic
        clipboard payload; do not overwrite the user's real clipboard. */
     result = 23;
+    /* Validate row and blank-area native menu contracts without opening a
+       popup or launching a user's associated application in CI. */
+    {
+        HMENU normal=context_menu(1,false), warning=context_menu(1,true), blank=context_menu(0,false);
+        bool menus_ok=normal&&warning&&blank&&GetMenuItemCount(normal)==2&&
+            GetMenuItemCount(warning)==3&&GetMenuItemCount(blank)==1&&
+            GetMenuItemID(normal,0)==MENU_OPEN_FILE&&GetMenuItemID(normal,1)==MENU_OPEN_DIR&&
+            GetMenuItemID(warning,2)==MENU_OPEN_OUTPUT&&GetMenuItemID(blank,0)==MENU_IMPORT;
+        if(normal)DestroyMenu(normal);if(warning)DestroyMenu(warning);if(blank)DestroyMenu(blank);
+        if(!menus_ok)goto done;
+    }
     if (GetMenuState(GetSystemMenu(shell_hwnd,FALSE),ORCA_CLIPBOARD,MF_BYCOMMAND)==(UINT)-1) goto done;
     SendMessageW(shell_hwnd, WM_SYSCOMMAND, ORCA_CLIPBOARD, 0);
     if (!window.clipboard_pending) goto done;

@@ -684,6 +684,36 @@ pub struct Row {
     video: [c_char; 512],
 }
 
+// Resolve the actual path from the stable task ID, not the displayed
+// (possibly truncated) name or an inferred destination.
+fn task_open_path(job: &Job, kind: u32) -> Option<&Path> {
+    let file = if job.source_deleted { job.output.as_deref()? } else { job.source.as_path() };
+    match kind {
+        1 => Some(file),
+        2 => file.parent(),
+        3 if job.phase == Phase::Published && job.recovered_errors => job.output.as_deref(),
+        _ => None,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn orca_open_path(id: u32, kind: u32, out: *mut u16, capacity: usize) -> i32 {
+    if out.is_null() || !out.is_aligned() || capacity == 0 || capacity > 32768 { return -1; }
+    boundary(|app| {
+        let Some(job) = app.snapshot.iter().find(|job| job.id == id) else { return 0; };
+        let Some(path) = task_open_path(job, kind).filter(|p| p.is_absolute()) else { return 0; };
+        let Some(value) = path.to_str() else { return 0; };
+        let wide: Vec<u16> = value.encode_utf16().collect();
+        if wide.contains(&0) || wide.len() >= capacity { return 0; }
+        // SAFETY: C provides a writable, aligned caller-owned UTF-16 buffer.
+        unsafe {
+            ptr::copy_nonoverlapping(wide.as_ptr(), out, wide.len());
+            out.add(wide.len()).write(0);
+        }
+        1
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) -> i32 {
     if out.is_null() || capacity != std::mem::size_of::<Row>() || !out.is_aligned() {
@@ -826,6 +856,45 @@ pub unsafe extern "C" fn orca_detail(id: u32, section: u32, out: *mut c_char, ca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_paths_use_stable_id_and_actual_warning_output() {
+        let source=std::env::temp_dir().join("小K 的鹅腿坟场 & (黑洞) ^ % ! 🎬.avi");
+        let target=std::env::temp_dir().join("actual_WARN.mkv");
+        let name=source.to_str().unwrap();
+        let mut status=[0;768];let mut count=0;
+        unsafe {
+            assert_eq!(orca_add_path(name.as_ptr().cast(),name.len()),1);
+            assert!(orca_frame(status.as_mut_ptr(),status.len(),&mut count)>=0);
+        }
+        let id=APP.with_borrow(|app|app.snapshot[0].id);
+        let mut wide=[0u16;32768];
+        let mut read=|kind,expected:&Path| {
+            assert_eq!(unsafe{orca_open_path(id,kind,wide.as_mut_ptr(),wide.len())},1);
+            let end=wide.iter().position(|&v|v==0).unwrap();
+            assert_eq!(String::from_utf16(&wide[..end]).unwrap(),expected.to_str().unwrap());
+        };
+        read(1,&source);
+        read(2,source.parent().unwrap());
+        APP.with_borrow_mut(|app|{
+            let job=Arc::make_mut(&mut app.snapshot[0]);
+            job.phase=Phase::Published;
+            job.recovered_errors=true;
+            job.output=Some(target.clone());
+        });
+        read(3,&target);
+        APP.with_borrow_mut(|app|{
+            let job=Arc::make_mut(&mut app.snapshot[0]);
+            job.recovered_errors=false;
+            job.source_deleted=true;
+        });
+        read(1,&target);
+        read(2,target.parent().unwrap());
+        assert_eq!(unsafe{orca_open_path(id,3,wide.as_mut_ptr(),wide.len())},0);
+        assert_eq!(unsafe{orca_open_path(id,1,wide.as_mut_ptr(),1)},0);
+        assert_eq!(unsafe{orca_open_path(0,1,wide.as_mut_ptr(),wide.len())},0);
+        shutdown();
+    }
 
     #[test]
     fn eta_format_preserves_long_hours(){

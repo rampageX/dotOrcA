@@ -285,6 +285,10 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"Confirm replacement",c"确认替换"),
     (c"Replace the original with this manually reviewed archive?",c"已人工检查该警告成品，确认替换源文件？"),
     (c"The original will be permanently removed after safe publication. Old records have no historical file identity; the current pair will be checked again. Verify the file and playback first.",c"安全发布后永久移除源文件。旧任务没有历史文件身份，将重新校验当前文件；请先确认文件对应关系及播放正常。"),
+    (c"Open file",c"打开文件"),
+    (c"Open file location",c"打开文件所在目录"),
+    (c"Open target file",c"打开目标文件"),
+    (c"Unable to open the file or directory. It may no longer exist, or no associated application is available.",c"无法打开文件或目录，可能已不存在，或没有关联的应用程序。"),
 ];
 pub fn label(lang: Language, id: u32) -> &'static CStr { let pair = LABELS.get(id as usize).copied().unwrap_or((c"", c"")); if lang == Language::Zh { pair.1 } else { pair.0 } }
 pub fn literal(lang: Language, key: Msg) -> &'static str { let p = MESSAGES[key as usize]; if lang == Language::Zh { p.1 } else { p.0 } }
