@@ -189,6 +189,10 @@ static void action(cui_ctx *ui, window_state *window, uint32_t command, uint32_t
 
 
 static int apply_window_icon(HWND hwnd);
+static void frame(cui_ctx *ui,void *user);
+static void detail_frame(cui_ctx *ui,void *user);
+static void advanced_frame(cui_ctx *ui,void *user);
+static void nvenc_frame(cui_ctx *ui,void *user);
 static void close_detail(window_state *window) {
     detail_state *d = window->detail;
     if (!d) return;
@@ -197,6 +201,7 @@ static void close_detail(window_state *window) {
         orca_placement saved = {p.x,p.y,p.width,p.height,p.state == CUI_WINDOW_MAXIMIZED,p.has_position};
         orca_save_placement(1,&saved);
     }
+    cui_app_set_live_frame(d->app,NULL,NULL);
     cui_app_destroy(d->app);
     free(d);
     window->detail = NULL;
@@ -234,6 +239,7 @@ static int open_detail(window_state *window, uint32_t id) {
     apply_window_icon(hwnd);
     d->font_ok=load_system_cjk(cui_app_ui(d->app));
     window->detail=d;
+    cui_app_set_live_frame(d->app,detail_frame,window);
     return 1;
 }
 /* Both app contexts are pumped on the GUI thread. No nested modal loop.
@@ -286,11 +292,19 @@ static void tick_detail(window_state *window) {
         close_detail(window);
         return;
     }
+    detail_frame(cui_app_ui(d->app),window);
+    /* End input before pumping messages for another HWND. */
+    cui_end_frame(cui_app_ui(d->app));
+}
+static void detail_frame(cui_ctx *ui,void *user) {
+    window_state *window=user;
+    detail_state *d=window->detail;
+    if(!d)return;
+    cui_app_set_live_frame_blocked(true);
     if (d->language != window->language) {
         d->language=window->language;
         cui_app_set_title(d->app,orca_label(L_DETAILS));
     }
-    cui_ctx *ui=cui_app_ui(d->app);
     const uint32_t titles[]={L_SOURCE,L_TARGET,L_OUTPUT,L_PROCESS,L_ERRORS};
 
     cui_column(ui,.width=CUI_FILL,.height=CUI_FILL,.pad=16,.gap=10,.bg=CUI_COLOR_BACKGROUND) {
@@ -335,9 +349,7 @@ static void tick_detail(window_state *window) {
     }
     /* Do not block the main loop waiting for detail-window input. */
     cui_request_wakeup(ui,0.001f);
-    /* Finish before the other HWND pumps messages. CUI clears input at end_frame;
-       leaving a frame open across another window's pump drops click/keyboard edges. */
-    cui_end_frame(ui);
+    cui_app_set_live_frame_blocked(false);
 }
 
 static bool rect_has(cui_rect r, cui_vec2 p) {
@@ -572,6 +584,7 @@ static void close_advanced(window_state *w) {
         orca_placement saved={p.x,p.y,p.width,p.height,p.state==CUI_WINDOW_MAXIMIZED,p.has_position};
         orca_save_placement(2,&saved);
     }
+    cui_app_set_live_frame(w->advanced_app,NULL,NULL);
     cui_app_destroy(w->advanced_app);
     w->advanced_app=NULL;
     cui_request_redraw(cui_app_ui(w->main_app));
@@ -610,6 +623,7 @@ static int open_advanced(window_state *w) {
     apply_window_icon(hwnd);
     w->advanced_language=w->language;
     w->advanced_font_ok=load_system_cjk(cui_app_ui(w->advanced_app));
+    cui_app_set_live_frame(w->advanced_app,advanced_frame,w);
     cui_request_redraw(cui_app_ui(w->main_app));
     return 1;
 }
@@ -620,6 +634,7 @@ static void close_nvenc(window_state *w){
         orca_placement saved={p.x,p.y,p.width,p.height,p.state==CUI_WINDOW_MAXIMIZED,p.has_position};
         orca_save_placement(3,&saved);
     }
+    cui_app_set_live_frame(w->nvenc_app,NULL,NULL);
     cui_app_destroy(w->nvenc_app);w->nvenc_app=NULL;
     cui_request_redraw(cui_app_ui(w->main_app));
 }
@@ -651,6 +666,7 @@ static int open_nvenc(window_state *w){
     DragAcceptFiles(hwnd,FALSE);apply_window_icon(hwnd);
     w->nvenc_language=w->language;
     w->nvenc_font_ok=load_system_cjk(cui_app_ui(w->nvenc_app));
+    cui_app_set_live_frame(w->nvenc_app,nvenc_frame,w);
     cui_request_redraw(cui_app_ui(w->main_app));return 1;
 }
 /* Read only on an explicit menu action, on the UI thread. Copy the
@@ -855,11 +871,16 @@ static void tick_advanced(window_state *window) {
     if(!cui_app_frame(window->advanced_app)){
         close_advanced(window);return;
     }
+    advanced_frame(cui_app_ui(window->advanced_app),window);
+    cui_end_frame(cui_app_ui(window->advanced_app));
+}
+static void advanced_frame(cui_ctx *ui,void *user){
+    window_state *window=user;
+    cui_app_set_live_frame_blocked(true);
     if(window->advanced_language!=window->language){
         window->advanced_language=window->language;
         cui_app_set_title(window->advanced_app,orca_label(L_ADVANCED));
     }
-    cui_ctx *ui=cui_app_ui(window->advanced_app);
     cui_column(ui,.width=CUI_FILL,.height=CUI_FILL,.pad=16,.gap=10,.bg=CUI_COLOR_BACKGROUND){
         cui_heading(ui,orca_label(L_ADVANCED),1);
         if(!window->advanced_font_ok)cui_secondary(ui,orca_label(L_FONT_ERROR));
@@ -937,7 +958,7 @@ static void tick_advanced(window_state *window) {
         }
     }
     cui_request_wakeup(ui,0.001f);
-    cui_end_frame(ui);
+    cui_app_set_live_frame_blocked(false);
 }
 
 static bool nvenc_collect(window_state *w,orca_nvenc out[3]){
@@ -954,8 +975,13 @@ static void tick_nvenc(window_state *w){
     if(w->nvenc_pending){w->nvenc_pending=false;if(!open_nvenc(w))w->callback_error=1;}
     if(!w->nvenc_app)return;
     if(!cui_app_frame(w->nvenc_app)){close_nvenc(w);return;}
+    nvenc_frame(cui_app_ui(w->nvenc_app),w);
+    cui_end_frame(cui_app_ui(w->nvenc_app));
+}
+static void nvenc_frame(cui_ctx *ui,void *user){
+    window_state *w=user;
+    cui_app_set_live_frame_blocked(true);
     if(w->nvenc_language!=w->language){w->nvenc_language=w->language;cui_app_set_title(w->nvenc_app,orca_label(L_NVENC_ADVANCED));}
-    cui_ctx *ui=cui_app_ui(w->nvenc_app);
     const char *auto_text=orca_label(L_NVENC_AUTO),*off=orca_label(L_NVENC_OFF);
     const char *multipass[]={orca_label(L_NVENC_QUARTER),off,orca_label(L_NVENC_FULL)};
     const char *b_frames[]={auto_text,"0","1","2","3","4"};
@@ -1008,10 +1034,11 @@ static void tick_nvenc(window_state *w){
         }
     }
     cui_request_wakeup(ui,0.001f);
-    cui_end_frame(ui);
+    cui_app_set_live_frame_blocked(false);
 }
 
 static void frame(cui_ctx *ui, void *user) {
+    cui_app_set_live_frame_blocked(true);
     const char *modes[] = { orca_label(L_FIXED), orca_label(L_PERCENT), orca_label(L_ARCHIVE) };
     const char *languages[] = { orca_label(L_ENGLISH), orca_label(L_CHINESE) };
     static const char *codecs[] = { "H264", "HEVC", "AV1" };
@@ -1209,6 +1236,7 @@ static void frame(cui_ctx *ui, void *user) {
     }
     if(window->advanced_app||window->advanced_pending||window->nvenc_app||window->nvenc_pending)cui_request_wakeup(ui,0.02f);
     else if (busy > 0 || window->detail || (!window->taskbar_timer&&window->taskbar_dirty&&window->taskbar_last>=0)) cui_request_wakeup(ui, 0.1f);
+    cui_app_set_live_frame_blocked(false);
 }
 
 static cui_app_desc description(void) {
@@ -1258,6 +1286,7 @@ int orca_cui_run(void) {
         cui_app_destroy(window.main_app);
         shell_stop(); shell_error(); return 1;
     }
+    cui_app_set_live_frame(window.main_app,frame,&window);
     while (cui_app_frame(window.main_app)) {
         frame(cui_app_ui(window.main_app),&window);
         cui_end_frame(cui_app_ui(window.main_app));
@@ -1283,6 +1312,7 @@ int orca_cui_run(void) {
     HWND hwnd=(HWND)cui_app_native_window(window.main_app);
     if(window.old_proc)SetWindowLongPtrW(hwnd,GWLP_WNDPROC,(LONG_PTR)window.old_proc);
     RemovePropW(hwnd,L"dotOrcA.window");
+    cui_app_set_live_frame(window.main_app,NULL,NULL);
     cui_app_destroy(window.main_app);
     return 0;
 }
@@ -1310,6 +1340,27 @@ static int post_test_drop(HWND hwnd) {
     return 1;
 }
 
+static int test_live_resize(cui_app *app){
+    HWND hwnd=(HWND)cui_app_native_window(app);
+    RECT outer,client;
+    if(!GetWindowRect(hwnd,&outer)||!GetClientRect(hwnd,&client))return 0;
+    const int width=outer.right-outer.left,height=outer.bottom-outer.top;
+    SendMessageW(hwnd,WM_ENTERSIZEMOVE,0,0);
+    BOOL resized=SetWindowPos(hwnd,NULL,0,0,width+64,height+48,
+        SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+    RECT grown;
+    const cui_draw_data *dd=cui_get_draw_data(cui_app_ui(app));
+    bool ok=resized&&GetClientRect(hwnd,&grown)&&grown.right>client.right&&grown.bottom>client.bottom&&
+        dd->width_px==grown.right&&dd->height_px==grown.bottom;
+    BOOL restored=SetWindowPos(hwnd,NULL,0,0,width,height,
+        SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+    RECT final;
+    dd=cui_get_draw_data(cui_app_ui(app));
+    ok=ok&&restored&&GetClientRect(hwnd,&final)&&dd->width_px==final.right&&dd->height_px==final.bottom;
+    SendMessageW(hwnd,WM_EXITSIZEMOVE,0,0);
+    return ok;
+}
+
 int orca_cui_self_test(void) {
     cui_app_desc desc = description();
     desc.hidden = true;
@@ -1329,9 +1380,14 @@ int orca_cui_self_test(void) {
     result = 11;
     window_state window = { .mib = "100", .percent = "50", .codec = 1, .font_pending = 1, .font_tried = 1, .icon_tried = 1 };
     window.main_app=app;
+    cui_app_set_live_frame(app,frame,&window);
     if (!cui_app_is_software(app) || !cui_app_frame(app)) goto done;
     cui_ctx *ui = cui_app_ui(app);
     frame(ui, &window);
+    cui_end_frame(ui);
+    result=28;
+    if(!test_live_resize(app))goto done;
+    result=11;
     if (!post_test_drop((HWND)cui_app_native_window(app)) || !cui_app_frame(app)) goto done;
     frame(ui, &window);
     char status[768];
@@ -1346,6 +1402,8 @@ int orca_cui_self_test(void) {
     if (!open_detail(&window,a.id)) goto done;
     tick_detail(&window);
     if (!window.detail || !cui_app_is_software(window.detail->app)) goto done;
+    result=29;
+    if(!test_live_resize(window.detail->app))goto done;
     close_detail(&window);
     result = 13;
     if (orca_action(CANCEL, b.id) != 1 || orca_frame(status, sizeof(status), &count) < 0 ||
@@ -1458,6 +1516,9 @@ int orca_cui_self_test(void) {
     if(!window.advanced_app||!cui_app_is_software(window.advanced_app))goto done;
     HWND settings_hwnd=(HWND)cui_app_native_window(window.advanced_app);
     if(!settings_hwnd||settings_hwnd==shell_hwnd||(GetWindowLongPtrW(settings_hwnd,GWL_STYLE)&WS_CHILD))goto done;
+    result=30;
+    if(!test_live_resize(window.advanced_app))goto done;
+    result=24;
     window.archive_mode=2;
     window.archive_same_name=1;
     SendMessageW(shell_hwnd,WM_SYSCOMMAND,ORCA_ADVANCED,0);
@@ -1476,6 +1537,9 @@ int orca_cui_self_test(void) {
     if(!window.nvenc_app||!cui_app_is_software(window.nvenc_app))goto done;
     HWND nvenc_hwnd=(HWND)cui_app_native_window(window.nvenc_app);
     if(!nvenc_hwnd||nvenc_hwnd==shell_hwnd||(GetWindowLongPtrW(nvenc_hwnd,GWL_STYLE)&WS_CHILD))goto done;
+    result=31;
+    if(!test_live_resize(window.nvenc_app))goto done;
+    result=27;
     window.nvenc[0].multipass=2;window.nvenc[1].spatial_aq=15;
     SendMessageW(shell_hwnd,WM_SYSCOMMAND,ORCA_NVENC,0);
     tick_nvenc(&window);
@@ -1522,6 +1586,7 @@ done:
     close_advanced(&window);
     close_detail(&window);
     taskbar_close(&window);
+    cui_app_set_live_frame(app,NULL,NULL);
     cui_app_destroy(app);
     return result;
 }

@@ -24,9 +24,11 @@ FetchContent_Declare(cui
 )
 FetchContent_MakeAvailable(cui)
 if(WIN32)
-  # Keep the audited upstream revision; fix only its Win32 cursor ownership.
+  # Keep the audited upstream revision and apply narrow Win32 GUI fixes.
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/fix_cui_win32_cursor.cmake")
   orca_fix_cui_win32_cursor("${cui_SOURCE_DIR}/src/platform/cui_app_win32.c")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/fix_cui_live_resize.cmake")
+  orca_fix_cui_live_resize("${cui_SOURCE_DIR}")
 endif()
 add_library(cui_bridge STATIC bridge.c)
 target_compile_features(cui_bridge PRIVATE c_std_99)
