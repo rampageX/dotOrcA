@@ -566,14 +566,49 @@ fn production_special_path_vfr_audio_and_hdr() {
 #[test]
 fn nvenc_quality_requires_positive_caps(){
     let has=|a:&[&str],key:&str,value:&str|a.windows(2).any(|w|w==[key,value]);
-    let unknown=nvenc_quality(None);
+    let unknown=nvenc_quality(None,NvencProfile::default());
     assert!(has(&unknown,"-bf","0"));
     assert!(!unknown.contains(&"-b_ref_mode")&&!unknown.contains(&"-rc-lookahead")&&!unknown.contains(&"-temporal-aq"));
-    let t600=nvenc_quality(Some(NvencCaps{max_b_frames:0,middle_ref:false,lookahead:true,temporal_aq:true,ten_bit:true}));
+    let t600=nvenc_quality(Some(NvencCaps{max_b_frames:0,middle_ref:false,lookahead:true,temporal_aq:true,ten_bit:true}),NvencProfile::default());
     assert!(has(&t600,"-bf","0")&&has(&t600,"-rc-lookahead","16")&&has(&t600,"-temporal-aq","1"));
     assert!(!t600.contains(&"-b_ref_mode"));
-    let full=nvenc_quality(Some(NvencCaps{max_b_frames:4,middle_ref:true,lookahead:true,temporal_aq:true,ten_bit:true}));
+    let full=nvenc_quality(Some(NvencCaps{max_b_frames:4,middle_ref:true,lookahead:true,temporal_aq:true,ten_bit:true}),NvencProfile::default());
     assert!(has(&full,"-bf","3")&&has(&full,"-b_ref_mode","middle")&&has(&full,"-temporal-aq","1"));
+}
+
+#[test]
+fn nvenc_codec_profiles_and_vbr_cap_reach_real_command(){
+    let info=media::parse("input.mp4".into(),br#"{"format":{"duration":"30","size":"100000000"},"streams":[{"codec_type":"video","width":1920,"height":1080,"pix_fmt":"yuv420p","avg_frame_rate":"30000/1001","time_base":"1/90000"}]}"#).unwrap();
+    let source=Path::new("input.mp4");let destination=Path::new("output.mp4");
+    let mut policy=CompressionPolicy::default();
+    policy.nvenc.0[0]=NvencProfile{multipass:2,b_frames:3,b_reference:1,lookahead:2,spatial_aq:12,temporal_aq:1,limit_enabled:1,limit_mbps:1};
+    policy.nvenc.0[1]=NvencProfile{multipass:1,spatial_aq:0,..NvencProfile::default()};
+    let caps=Some(NvencCaps{max_b_frames:4,middle_ref:true,lookahead:true,temporal_aq:true,ten_bit:true});
+    for codec in [Codec::Av1,Codec::Hevc,Codec::H264] {
+        let plan=budget::plan(&info,100_000_000,codec,1920).unwrap();
+        let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1920,frame_limit:budget::FrameLimit::Original,policy,timeout:Duration::from_secs(30)};
+        let rate=initial_bitrate(&plan,Route::Nvenc,policy);
+        let cmd=encode_command(&request,&info,&plan,timeline::Clock::from_stream(plan.source).unwrap(),false,Route::Nvenc,caps,Some(true),rate,destination);
+        let arg=|key:&str|cmd.args.windows(2).find(|p|p[0].to_str()==Some(key)).map(|p|p[1].to_string_lossy().into_owned());
+        assert_eq!(arg("-rc").as_deref(),Some("vbr"));
+        match codec{
+            Codec::Av1=>{
+                assert_eq!(rate,1_000_000);
+                assert_eq!(arg("-b:v").as_deref(),Some("1000000"));
+                assert_eq!(arg("-maxrate:v").as_deref(),Some("1000000"));
+                assert_eq!(arg("-multipass").as_deref(),Some("fullres"));
+                assert_eq!(arg("-bf").as_deref(),Some("2"));
+                assert_eq!(arg("-b_ref_mode").as_deref(),Some("disabled"));
+                assert_eq!(arg("-rc-lookahead").as_deref(),Some("8"));
+                assert_eq!(arg("-aq-strength").as_deref(),Some("12"));
+                assert_eq!(arg("-temporal-aq").as_deref(),Some("0"));
+            }
+            Codec::Hevc=>{assert_eq!(arg("-multipass").as_deref(),Some("disabled"));assert_eq!(arg("-spatial-aq").as_deref(),Some("0"));assert!(rate>1_000_000);}
+            Codec::H264=>{assert_eq!(arg("-multipass").as_deref(),Some("qres"));assert_eq!(arg("-bf").as_deref(),Some("3"));assert!(rate>1_000_000);}
+        }
+    }
+    let plan=budget::archive_plan(&info,1920,budget::FrameLimit::Original).unwrap();
+    assert_eq!(initial_bitrate(&plan,Route::Nvenc,policy),plan.video_bps.min(1_000_000));
 }
 
 #[test]

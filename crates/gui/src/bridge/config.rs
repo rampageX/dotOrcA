@@ -6,13 +6,14 @@ use std::{fs, io, path::Path};
 
 const DOCUMENT: &str = "settings.json";
 const LANGUAGE: &str = "ui-language.txt";
-const LEGACY: [(&str, &str); 6] = [
+const LEGACY: [(&str, &str); 7] = [
     (LANGUAGE, "language"),
     ("settings.txt", "encoding"),
     ("directories.txt", "directories"),
     ("main-placement.txt", "main_window"),
     ("details-placement.txt", "details_window"),
     ("advanced-placement.txt", "advanced_window"),
+    ("nvenc-placement.txt", "nvenc_window"),
 ];
 
 fn invalid(name: &str) -> io::Error {
@@ -176,7 +177,7 @@ pub(super) fn save(root: &Path, name: &str, value: &str) -> io::Result<()> {
     write_document(root,&doc)
 }
 
-use orca_core::pipeline::CompressionPolicy;
+use orca_core::pipeline::{CompressionPolicy,NvencProfile,NvencProfiles};
 pub(super) fn policy(root:&Path)->io::Result<CompressionPolicy> {
     let doc=document(root)?;
     let mut p=CompressionPolicy::default();
@@ -190,8 +191,45 @@ pub(super) fn policy(root:&Path)->io::Result<CompressionPolicy> {
     p.vbv_percent=number("vbv_percent",p.vbv_percent)?;
     if let Some(v)=doc.get("allow_bpp_downscale") {p.allow_bpp_downscale=v.as_bool().ok_or_else(||invalid("allow_bpp_downscale"))?;}
     if let Some(v)=doc.get("skip_recoverable_errors"){p.skip_recoverable_errors=v.as_bool().ok_or_else(||invalid("skip_recoverable_errors"))?;}
+    p.nvenc=read_nvenc(&doc)?;
     if !p.valid(){return Err(invalid("compression policy"));}
     Ok(p)
+}
+const NVENC_KEYS:[&str;3]=["av1","hevc","h264"];
+fn read_nvenc(doc:&Map<String,Value>)->io::Result<NvencProfiles>{
+    let mut profiles=NvencProfiles::default();
+    let Some(group)=doc.get("nvenc") else{return Ok(profiles);};
+    if !group.is_object(){return Err(invalid("nvenc"));}
+    for (index,key) in NVENC_KEYS.iter().enumerate(){
+        let Some(v)=group.get(*key)else{continue;};
+        if !v.is_object(){return Err(invalid(key));}
+        let p=profiles.0[index];
+        let number=|field:&str,default:i32|match v.get(field){
+            None=>Ok(default),Some(n)=>n.as_i64().and_then(|n|i32::try_from(n).ok()).ok_or_else(||invalid(field)),
+        };
+        profiles.0[index]=NvencProfile{multipass:number("multipass",p.multipass)?,b_frames:number("b_frames",p.b_frames)?,
+            b_reference:number("b_reference",p.b_reference)?,lookahead:number("lookahead",p.lookahead)?,
+            spatial_aq:number("spatial_aq",p.spatial_aq)?,temporal_aq:number("temporal_aq",p.temporal_aq)?,
+            limit_enabled:number("limit_enabled",p.limit_enabled)?,limit_mbps:number("limit_mbps",p.limit_mbps)?};
+    }
+    if !profiles.valid(){return Err(invalid("nvenc"));}
+    Ok(profiles)
+}
+pub(super) fn save_nvenc(root:&Path,profiles:NvencProfiles)->io::Result<()>{
+    if !profiles.valid(){return Err(invalid("nvenc"));}
+    let mut doc=document(root)?;
+    let mut group=doc.get("nvenc").and_then(Value::as_object).cloned().unwrap_or_default();
+    for (key,p) in NVENC_KEYS.iter().zip(profiles.0){
+        let mut fields=group.get(*key).and_then(Value::as_object).cloned().unwrap_or_default();
+        for (field,value) in [("multipass",p.multipass),("b_frames",p.b_frames),("b_reference",p.b_reference),
+            ("lookahead",p.lookahead),("spatial_aq",p.spatial_aq),("temporal_aq",p.temporal_aq),
+            ("limit_enabled",p.limit_enabled),("limit_mbps",p.limit_mbps)]{
+            fields.insert(field.into(),json!(value));
+        }
+        group.insert((*key).into(),Value::Object(fields));
+    }
+    doc.insert("nvenc".into(),Value::Object(group));
+    write_document(root,&doc)
 }
 pub(super) fn archive(root:&Path)->io::Result<super::ArchiveOptions>{
     let doc=document(root)?;
@@ -275,6 +313,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nvenc_profiles_round_trip_independently_of_general_settings(){
+        let dir=std::env::temp_dir().join(format!("orca-nvenc-config-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);
+        assert_eq!(policy(&dir).unwrap().nvenc,NvencProfiles::default());
+        let mut profiles=NvencProfiles::default();
+        profiles.0[0].multipass=2;
+        profiles.0[1].lookahead=4;
+        profiles.0[2].limit_enabled=1;
+        profiles.0[2].limit_mbps=33;
+        save_nvenc(&dir,profiles).unwrap();
+        save_advanced(&dir,"\n\n",CompressionPolicy::strict()).unwrap();
+        save(&dir,"nvenc-placement.txt","-90 130 720 820 0 1\n").unwrap();
+        assert_eq!(policy(&dir).unwrap().nvenc,profiles);
+        assert_eq!(policy(&dir).unwrap().retry_limit_minutes,0);
+        assert_eq!(read(&dir,"nvenc-placement.txt").unwrap().as_deref(),Some("-90 130 720 820 0 1\n"));
+        let old=fs::read_to_string(dir.join(DOCUMENT)).unwrap();
+        profiles.0[2].limit_mbps=0;
+        assert!(save_nvenc(&dir,profiles).is_err());
+        assert_eq!(fs::read_to_string(dir.join(DOCUMENT)).unwrap(),old);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn archive_options_round_trip_and_safe_default(){
         let dir=std::env::temp_dir().join(format!("orca-archive-config-{}",std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -345,7 +405,7 @@ mod tests {
         assert_eq!(policy(&dir).unwrap().retry_limit_minutes,0);
         save_advanced(&dir,&dirs,CompressionPolicy{retry_limit_minutes:120,..CompressionPolicy::default()}).unwrap();
         assert_eq!(policy(&dir).unwrap().retry_limit_minutes,120);
-        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:90,peak_percent:110,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false};
+        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:90,peak_percent:110,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false,..CompressionPolicy::default()};
         save_advanced(&dir,&dirs,custom).unwrap();
         assert_eq!(policy(&dir).unwrap(),custom);
         save_advanced(&dir,&dirs,CompressionPolicy::default()).unwrap();

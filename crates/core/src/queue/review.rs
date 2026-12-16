@@ -10,7 +10,8 @@ fn settings_json(s:Settings)->Value{
     let p=s.policy;
     json!({"target":target,"codec":s.codec.label(),"edge":s.max_long_edge,"fps":s.frame_limit.fps().unwrap_or(0),
         "retry":p.retry_limit_minutes,"budget":p.video_budget_percent,"peak":p.peak_percent,"vbv":p.vbv_percent,
-        "bpp":p.allow_bpp_downscale,"recover":p.skip_recoverable_errors,"same_name":s.archive_same_name})
+        "bpp":p.allow_bpp_downscale,"recover":p.skip_recoverable_errors,"same_name":s.archive_same_name,
+        "nvenc":p.nvenc.0.map(|n|[n.multipass,n.b_frames,n.b_reference,n.lookahead,n.spatial_aq,n.temporal_aq,n.limit_enabled,n.limit_mbps])})
 }
 fn settings(v:&Value)->Option<Settings>{
     let codec=match v["codec"].as_str()?{"H264"=>Codec::H264,"HEVC"=>Codec::Hevc,"AV1"=>Codec::Av1,_=>return None};
@@ -21,8 +22,18 @@ fn settings(v:&Value)->Option<Settings>{
         else{Settings::percentage(target["percent"].as_u64()?,codec,edge).ok()?};
     let fps=match v["fps"].as_u64()?{0=>FrameLimit::Original,60=>FrameLimit::Fps60,30=>FrameLimit::Fps30,24=>FrameLimit::Fps24,_=>return None};
     let number=|key:&str|u32::try_from(v[key].as_u64()?).ok();
-    let p=pipeline::CompressionPolicy{retry_limit_minutes:number("retry")?,video_budget_percent:number("budget")?,
-        peak_percent:number("peak")?,vbv_percent:number("vbv")?,allow_bpp_downscale:v["bpp"].as_bool()?,skip_recoverable_errors:v["recover"].as_bool()?};
+    let mut p=pipeline::CompressionPolicy{retry_limit_minutes:number("retry")?,video_budget_percent:number("budget")?,
+        peak_percent:number("peak")?,vbv_percent:number("vbv")?,allow_bpp_downscale:v["bpp"].as_bool()?,skip_recoverable_errors:v["recover"].as_bool()?,..pipeline::CompressionPolicy::default()};
+    // Old review records have no profile; they remain readable and cannot
+    // resume encoding. New records retain the original task's frozen settings.
+    if let Some(value)=v.get("nvenc"){
+        let rows=value.as_array().filter(|a|a.len()==3)?;
+        for (i,row) in rows.iter().enumerate(){
+            let a=row.as_array().filter(|a|a.len()==8)?;
+            let n=|j:usize|i32::try_from(a[j].as_i64()?).ok();
+            p.nvenc.0[i]=pipeline::NvencProfile{multipass:n(0)?,b_frames:n(1)?,b_reference:n(2)?,lookahead:n(3)?,spatial_aq:n(4)?,temporal_aq:n(5)?,limit_enabled:n(6)?,limit_mbps:n(7)?};
+        }
+    }
     if !p.valid(){return None;}
     Some(s.with_frame_limit(fps).with_policy(p).with_archive_options(ArchiveDirectory::Source,v["same_name"].as_bool()?))
 }
@@ -114,6 +125,16 @@ pub(super) fn decode(raw:&[u8])->io::Result<Vec<Job>>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn nvenc_frozen_settings_roundtrip_and_legacy_compatibility(){
+        let mut p=pipeline::CompressionPolicy::default();
+        p.nvenc.0[0].spatial_aq=12;
+        p.nvenc.0[1].lookahead=5;
+        let mut raw=settings_json(Settings::archive(1920).unwrap().with_policy(p));
+        assert_eq!(settings(&raw).unwrap().policy,p);
+        raw.as_object_mut().unwrap().remove("nvenc");
+        assert_eq!(settings(&raw).unwrap().policy.nvenc,pipeline::NvencProfiles::default());
+    }
     #[test]
     fn failed_and_warning_review_roundtrip_no_requeue_or_delete(){
         let src=std::env::temp_dir().join("小K & ( ) ^ % ! 🎬.mkv");
