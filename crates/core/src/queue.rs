@@ -1399,6 +1399,50 @@ mod tests {
     }
 
     #[test]
+    fn confirm_warning_admission_allows_active_queue_but_not_owned_row(){
+        let (started,rx)=mpsc::channel();
+        let (release,wait)=mpsc::channel();
+        let queue=Queue::spawn(move|shared|work(shared,|job,_,update|{
+            started.send(job.id).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            update.modify(|j|j.phase=Phase::Cancelled);
+        })).unwrap();
+        let root=std::env::temp_dir();
+        let path=root.join(format!("orca-missing-review-{}.mp4",std::process::id()));
+        let id=queue.add(&path).unwrap();
+        {
+            let mut state=queue.shared.state.lock().unwrap();
+            let j=Arc::make_mut(&mut state.entries[0].view);
+            j.phase=Phase::Published;j.settings=Some(Settings::archive(1920).unwrap());
+            j.recovered_errors=true;j.source_bytes=Some(100);j.bytes=Some(50);
+            j.source_size_pending=false;j.source_meta_pending=false;
+            j.output=Some(path.with_file_name(format!("orca-missing-review-{}_WARN.mp4",std::process::id())));
+            state.active.push((id,"review".into()));
+        }
+        assert_eq!(queue.confirm_warning(id,root.join("ffprobe")),Err(text::en(Msg::ReviewConflict)));
+        {
+            let mut state=queue.shared.state.lock().unwrap();
+            state.active.clear();
+        }
+        let active=queue.add(&root.join("other-review-test.mp4")).unwrap();
+        queue.start(settings()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),active);
+        assert_eq!(queue.confirm_warning(id,root.join("ffprobe")),Ok(()));
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while queue.archive_delete_status().1{
+            assert!(Instant::now()<deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let rows=queue.snapshot();
+        assert!(rows[0].warning_replace_ready()&&rows[0].archive_delete_error.is_some());
+        assert_eq!(rows[1].phase,Phase::Inspecting);
+        assert!(!rows[0].source_deleted);
+        assert_eq!(queue.delete_archived_sources(),Err(text::en(Msg::ArchiveQueueBusy)));
+        release.send(()).unwrap();
+        queue.shutdown();
+    }
+
+    #[test]
     fn review_runs_while_both_encoders_active_and_holds_new_dispatch(){
         let shared=Arc::new(Shared::default());
         let root=std::env::temp_dir();
@@ -1417,9 +1461,19 @@ mod tests {
         thread::scope(|scope|{
             let (start_tx,start_rx)=mpsc::channel();
             let (release_tx,release_rx)=mpsc::channel::<()>();
-            let release_rx=Mutex::new(release_rx);
+            let release_rx=Arc::new(Mutex::new(release_rx));
+            // On a failing assertion, wake all scoped workers so the test
+            // reports a failure rather than hanging at scope exit.
+            struct StopReviewTest<'a>(&'a Shared);
+            impl Drop for StopReviewTest<'_>{
+                fn drop(&mut self){
+                    let mut state=self.0.state.lock().unwrap_or_else(|e|e.into_inner());
+                    state.closing=true;self.0.ready.notify_all();
+                }
+            }
+            let _stop=StopReviewTest(&shared);
             for _ in 0..2{
-                let tx=start_tx.clone();let rx=&release_rx;let shared=&shared;
+                let tx=start_tx.clone();let rx=Arc::clone(&release_rx);let shared=&shared;
                 scope.spawn(move||work(shared,|job,_,update|{
                     tx.send(job.id).unwrap();
                     if job.id!=4{rx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();}

@@ -76,7 +76,7 @@ fn path_key(path:&Path)->io::Result<(PathBuf,Option<archive::Stamp>)>{
     }
 }
 fn paths_overlap(a:&(PathBuf,Option<archive::Stamp>),b:&(PathBuf,Option<archive::Stamp>))->bool{
-    let names_match=if cfg!(windows){a.0.to_string_lossy().eq_ignore_ascii_case(&b.0.to_string_lossy())}
+    let names_match=if cfg!(windows){a.0.to_string_lossy().to_lowercase()==b.0.to_string_lossy().to_lowercase()}
         else{a.0==b.0};
     names_match||a.1.zip(b.1).is_some_and(|(a,b)|(a.volume,a.index)==(b.volume,b.index))
 }
@@ -84,7 +84,8 @@ fn protected_paths(job:&Job,source:&Path,output:&Path,destination:&Path)->io::Re
     let mut keys=Vec::new();
     for path in [source,output,destination].into_iter().chain(job.retained_outputs.iter().map(PathBuf::as_path)){
         // Missing obsolete staging files cannot be deleted by cleanup.
-        if job.retained_outputs.iter().any(|p|p==path)&&!path.exists(){continue;}
+        if job.retained_outputs.iter().any(|p|p==path)&&
+            fs::symlink_metadata(path).is_err_and(|e|e.kind()==io::ErrorKind::NotFound){continue;}
         keys.push(path_key(path)?);
     }
     Ok(keys)
