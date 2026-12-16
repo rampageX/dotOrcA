@@ -34,7 +34,11 @@ extern int32_t orca_frame(char *out, size_t capacity, uint32_t *count);
 extern int32_t orca_taskbar_progress(void);
 extern int32_t orca_row(uint32_t index, orca_job_row *out, size_t capacity);
 extern int32_t orca_open_path(uint32_t id, uint32_t kind, uint16_t *out, size_t capacity);
-typedef struct { uint32_t total,finished,slots,saved,warnings,skipped,failed,cancelled; } orca_queue_summary;
+typedef struct {
+    uint32_t total,finished,slots,saved,warnings,skipped,failed,cancelled;
+    uint64_t released_bytes,pending_bytes;
+    uint32_t archive_same_name;
+} orca_queue_summary;
 extern int32_t orca_summary(orca_queue_summary *out,size_t capacity,char *notice,size_t notice_capacity);
 extern int32_t orca_row_matches(uint32_t index,uint32_t filter);
 extern int32_t orca_detail(uint32_t id, uint32_t section, char *out, size_t capacity);
@@ -344,6 +348,13 @@ static void row_click(cui_ctx *ui, window_state *w, uint32_t id) {
     } else {
         w->last_row_click=id;w->last_row_click_time=now;w->last_row_click_pos=p;
     }
+}
+static bool archive_space_label(int target_mode,const orca_queue_summary *summary,char *out,size_t cap){
+    if(target_mode!=2||!summary->archive_same_name)return false;
+    const double gib=1073741824.0;
+    snprintf(out,cap,orca_label(L_SPACE_RELEASED),
+        (double)summary->released_bytes/gib,(double)summary->pending_bytes/gib);
+    return true;
 }
 static void result_filter_button(cui_ctx *ui,window_state *w,uint32_t filter,const char *label,cui_color color){
     cui_push_id_int(ui,(int)filter);
@@ -991,6 +1002,9 @@ static void frame(cui_ctx *ui, void *user) {
                 result_filter_button(ui,window,4,label,CUI_COLOR_DANGER);
                 snprintf(label,sizeof(label),orca_label(L_FILTER_CANCELLED),summary.cancelled);
                 result_filter_button(ui,window,5,label,CUI_COLOR_TEXT_MUTED);
+                char space[128];
+                if(archive_space_label(window->target_mode,&summary,space,sizeof(space)))
+                    cui_text(ui,space,.width=CUI_FILL,.align=CUI_TEXT_RIGHT,.nowrap=true,.tabular=true,.color=CUI_COLOR_TEXT_SECONDARY);
             }
             if(notice[0])cui_text(ui,notice,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
         }
@@ -1207,6 +1221,18 @@ int orca_cui_self_test(void) {
         !strstr(status, "1 cancelled") || orca_row(1,&b,sizeof(b)) != 1 || !(b.flags & 4u)) goto done;
     orca_queue_summary test_summary={0};char test_notice[768]={0};
     if(orca_summary(&test_summary,sizeof(test_summary),test_notice,sizeof(test_notice))!=1||test_summary.total!=2||test_summary.cancelled!=1||test_summary.finished!=1||orca_row_matches(0,5)!=0||orca_row_matches(1,5)!=1||orca_row_matches(0,0)!=1)goto done;
+    {
+        orca_queue_summary sample={0};char space[128]={0};
+        sample.archive_same_name=1;
+        sample.released_bytes=UINT64_C(12884901888);
+        sample.pending_bytes=UINT64_C(1610612736);
+        if(!archive_space_label(2,&sample,space,sizeof(space))||
+            !strstr(space,"12.00 + 1.50 GiB")||
+            archive_space_label(0,&sample,space,sizeof(space))||
+            archive_space_label(1,&sample,space,sizeof(space)))goto done;
+        sample.archive_same_name=0;
+        if(archive_space_label(2,&sample,space,sizeof(space)))goto done;
+    }
     window.result_filter=5;
     if(!cui_app_frame(app))goto done;
     frame(ui,&window);

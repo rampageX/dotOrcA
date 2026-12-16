@@ -292,6 +292,7 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"Open original file",c"打开原文件"),
     (c"Open original file location",c"打开原文件所在目录"),
     (c"Open target file location",c"打开目标文件所在目录"),
+    (c"Released %.2f + %.2f GiB",c"已释放 %.2f + %.2f GiB"),
 ];
 pub fn label(lang: Language, id: u32) -> &'static CStr { let pair = LABELS.get(id as usize).copied().unwrap_or((c"", c"")); if lang == Language::Zh { pair.1 } else { pair.0 } }
 pub fn literal(lang: Language, key: Msg) -> &'static str { let p = MESSAGES[key as usize]; if lang == Language::Zh { p.1 } else { p.0 } }
