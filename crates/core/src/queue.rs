@@ -298,6 +298,7 @@ struct Shared {
 pub struct Queue {
     shared: Arc<Shared>,
     worker: JoinHandle<()>,
+    reviewer: Option<JoinHandle<()>>,
     logger: Option<JoinHandle<()>>,
 }
 
@@ -351,6 +352,7 @@ impl Queue {
                     let mut state = background.state.lock().unwrap_or_else(|e| e.into_inner());
                     state.closing = true;
                     background.size_ready.notify_one();
+                    background.ready.notify_all();
                     if state.clearing {
                         state.entries.clear();
                         state.clearing = false;
@@ -372,6 +374,15 @@ impl Queue {
                 return Err(error);
             }
         };
+        let review_shared=Arc::clone(&shared);
+        let reviewer=match thread::Builder::new().name("dotOrcA manual review".into())
+            .spawn(move || review_work(&review_shared,manual_review::replace_warning)) {
+            Ok(handle)=>Some(handle),
+            Err(error)=>{
+                Self{shared,worker,reviewer:None,logger}.shutdown();
+                return Err(error);
+            }
+        };
         // A separate bounded metadata worker also services queued files while
         // encoding is active. It holds no lock during filesystem access.
         let sizes = Arc::clone(&shared);
@@ -379,10 +390,10 @@ impl Queue {
             .name("dotOrcA source metadata".into())
             .spawn(move || read_source_metadata(&sizes, preview_root.as_deref()))
         {
-            Self { shared, worker, logger }.shutdown();
+            Self { shared, worker, reviewer, logger }.shutdown();
             return Err(error);
         }
-        Ok(Self { shared, worker, logger })
+        Ok(Self { shared, worker, reviewer, logger })
     }
 
     pub fn add(&self, source: &Path) -> Result<u32, &'static str> {
@@ -482,7 +493,10 @@ impl Queue {
     }
     pub fn confirm_warning(&self,id:u32,ffprobe:PathBuf)->Result<(),&'static str>{
         let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
-        if !archive_idle(&state){return Err(text::en(Msg::ArchiveQueueBusy));}
+        if state.closing||state.clearing||state.archive_deleting{return Err(text::en(Msg::ArchiveQueueBusy));}
+        // A terminal view can become visible just before its encoder returns.
+        // Never review that row while its encoder still owns it.
+        if state.active.iter().any(|(active,_)|*active==id){return Err(text::en(Msg::ReviewConflict));}
         let job=state.entries.iter().find(|e|e.view.id==id&&e.view.warning_replace_ready())
             .map(|e|Arc::clone(&e.view)).ok_or(text::en(Msg::ReviewUnavailable))?;
         state.archive_deleting=true;
@@ -560,6 +574,7 @@ impl Queue {
         // Do not join a metadata call that may be blocked by an offline UNC
         // share. The detached reader owns only Shared and exits on closing.
         let _ = self.worker.join();
+        if let Some(reviewer)=self.reviewer {let _=reviewer.join();}
         // The preview worker is detached, so explicitly close the sender.
         // Drain the bounded session log queue after all encoders have exited.
         self.shared.state.lock().unwrap_or_else(|e|e.into_inner()).log_sender.take();
@@ -573,7 +588,7 @@ impl Queue {
     pub fn restore_review(&self,raw:&[u8])->io::Result<usize>{
         let jobs=review::decode(raw)?;
         let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
-        if state.closing||state.clearing||state.entries.len()+jobs.len()>CAPACITY{
+        if state.closing||state.clearing||state.archive_deleting||state.entries.len()+jobs.len()>CAPACITY{
             return Err(io::Error::other("Cannot restore review queue"));
         }
         let count=jobs.len();
@@ -729,6 +744,34 @@ fn delete_archive_batch(shared:&Shared,batch:Vec<Arc<Job>>){
     state.archive_notice=Some(message!(ArchiveDeleteSummary,deleted,failed));
     shared.ready.notify_all();
 }
+// Separate from the two encoder workers. No queue mutex is held during
+// probing, conflict discovery or the file transaction. While a review is
+// outstanding, structural operations and NEW dispatches are held; active
+// encoders still report progress, finish and release their slots normally.
+fn review_work(shared:&Shared,mut replace:impl FnMut(&Shared,Arc<Job>,&Path)){
+    loop{
+        let (job,ffprobe)={
+            let mut state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
+            loop{
+                if state.closing{return;}
+                if let Some(pair)=state.warning_pending.take(){break pair;}
+                state=shared.ready.wait(state).unwrap_or_else(|e|e.into_inner());
+            }
+        };
+        let outcome=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||replace(shared,Arc::clone(&job),&ffprobe)));
+        if outcome.is_err(){
+            let mut state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
+            let warning=message!(ReviewReplaceFailed,text::en(Msg::WorkerStopped));
+            if let Some(entry)=state.entries.iter_mut().find(|e|e.view.id==job.id){
+                let view=Arc::make_mut(&mut entry.view);
+                view.archive_delete_error=Some(warning.clone());note(view,warning.clone());
+                let record=Arc::clone(&entry.view);enqueue_log(&mut state,record);
+            }
+            state.archive_deleting=false;state.archive_notice=Some(warning);
+            shared.ready.notify_all();
+        }
+    }
+}
 fn work(shared: &Shared, mut run: impl FnMut(&Job, &AtomicBool, &Updates<'_>)) {
     loop {
         let (job, cancel) = {
@@ -737,18 +780,13 @@ fn work(shared: &Shared, mut run: impl FnMut(&Job, &AtomicBool, &Updates<'_>)) {
                 if state.closing {
                     return;
                 }
-                if let Some((job,ffprobe))=state.warning_pending.take(){
-                    drop(state);manual_review::replace_warning(shared,job,&ffprobe);
-                    state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
-                    continue;
-                }
                 if let Some(batch)=state.archive_pending.take(){
                     drop(state);delete_archive_batch(shared,batch);
                     state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
                     continue;
                 }
                 if let Some(index) = state.entries.iter().position(|e| {
-                    e.view.phase == Phase::Ready && !state.active.iter()
+                    !state.archive_deleting && e.view.phase == Phase::Ready && !state.active.iter()
                         .any(|(_, name)| *name == output_key(&e.view.source))
                 }) {
                     let entry = &mut state.entries[index];
@@ -1358,6 +1396,65 @@ mod tests {
             assert!(Instant::now() < deadline, "{jobs:?}");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn review_runs_while_both_encoders_active_and_holds_new_dispatch(){
+        let shared=Arc::new(Shared::default());
+        let root=std::env::temp_dir();
+        let mut warning=Job::waiting(1,&root.join("warning.mp4"));
+        warning.phase=Phase::Published;warning.recovered_errors=true;
+        warning.settings=Some(Settings::archive(1920).unwrap());
+        warning.source_bytes=Some(100);warning.bytes=Some(50);
+        warning.output=Some(root.join("warning_WARN.mp4"));
+        {
+            let mut state=shared.state.lock().unwrap();
+            for job in [warning,Job::waiting(2,&root.join("a.mp4")),Job::waiting(3,&root.join("b.mp4")),Job::waiting(4,&root.join("c.mp4"))]{
+                state.entries.push(Entry{view:Arc::new(job),cancel:Arc::new(AtomicBool::new(false))});
+            }
+            for e in &mut state.entries[1..]{let j=Arc::make_mut(&mut e.view);j.phase=Phase::Ready;j.settings=Some(settings());}
+        }
+        thread::scope(|scope|{
+            let (start_tx,start_rx)=mpsc::channel();
+            let (release_tx,release_rx)=mpsc::channel::<()>();
+            let release_rx=Mutex::new(release_rx);
+            for _ in 0..2{
+                let tx=start_tx.clone();let rx=&release_rx;let shared=&shared;
+                scope.spawn(move||work(shared,|job,_,update|{
+                    tx.send(job.id).unwrap();
+                    if job.id!=4{rx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();}
+                    update.modify(|j|j.phase=Phase::Published);
+                }));
+            }
+            let mut ids=[start_rx.recv_timeout(Duration::from_secs(5)).unwrap(),start_rx.recv_timeout(Duration::from_secs(5)).unwrap()];
+            ids.sort();assert_eq!(ids,[2,3]);
+            let (review_tx,review_rx)=mpsc::channel();
+            let (done_tx,done_rx)=mpsc::channel();
+            let shared_ref=&shared;
+            scope.spawn(move||review_work(shared_ref,|shared,job,_|{
+                review_tx.send(job.id).unwrap();
+                done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let mut state=shared.state.lock().unwrap();
+                state.archive_deleting=false;shared.ready.notify_all();
+            }));
+            {
+                let mut state=shared.state.lock().unwrap();
+                state.archive_deleting=true;
+                state.warning_pending=Some((Arc::clone(&state.entries[0].view),root.join("ffprobe")));
+                shared.ready.notify_all();
+            }
+            assert_eq!(review_rx.recv_timeout(Duration::from_secs(5)).unwrap(),1);
+            release_tx.send(()).unwrap();release_tx.send(()).unwrap();
+            let deadline=Instant::now()+Duration::from_secs(5);
+            loop{
+                let state=shared.state.lock().unwrap();
+                if state.active.is_empty(){assert_eq!(state.entries[3].view.phase,Phase::Ready);break;}
+                drop(state);assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(5));
+            }
+            done_tx.send(()).unwrap();
+            assert_eq!(start_rx.recv_timeout(Duration::from_secs(5)).unwrap(),4);
+            let mut state=shared.state.lock().unwrap();state.closing=true;shared.ready.notify_all();
+        });
     }
 
     #[test]

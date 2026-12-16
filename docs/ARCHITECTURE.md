@@ -41,3 +41,5 @@ NVENC 时间戳兼容：CUDA 滤镜末端使用与编码器相同的时基，set
 高级编码选项：settings.json nvenc 保存 AV1/HEVC/H264 参数，nvenc_window 保存独立 HWND 位置/大小；高级设置保存不覆盖编码配置，反之亦然。CompressionPolicy 在 Start 按值冻结，NVENC 实际命令按 codec 读取配置并按 Caps 限制可选增强；VBR 上限启用后仅向下限制目标和峰值，非 CQ；不影响其他硬件路线。
 
 实时缩放：保留固定 CUI 上游版本和软件渲染；构建时最小回移 loop-style live frame 注册，四个 HWND 使用各自常规内容构建函数，原生 WM_SIZE/WM_PAINT 直接触发新 viewport 渲染；UI 线程绘制期间禁止嵌套 live frame。正常多窗口消息循环及后台工作线程保持不变。
+
+单条人工替换：独立 review worker 与编码 worker 并行，复用 archive_deleting 事务门禁保护队列结构，期间暂停新调度而非暂停已运行编码。锁外验证与路径/身份冲突检查，原文件事务不变。批量删除继续整队列终态门禁。
