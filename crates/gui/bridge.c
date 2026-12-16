@@ -1340,24 +1340,47 @@ static int post_test_drop(HWND hwnd) {
     return 1;
 }
 
+/* Use a known normal-sized client area: hosted Windows desktops may
+   cap an initially tall detail/settings window at the monitor's work area.
+   Do not depend on the saved placement or an increase past that limit. */
+static bool test_resize_step(cui_app *app,HWND hwnd,int width,int height,
+    const char *phase,RECT *actual){
+    RECT before={0},after={0};
+    if(!GetClientRect(hwnd,&before))return false;
+    BOOL resized=SetWindowPos(hwnd,NULL,0,0,width,height,
+        SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+    BOOL read=GetClientRect(hwnd,&after);
+    const cui_draw_data *dd=cui_get_draw_data(cui_app_ui(app));
+    bool ok=resized&&read&&(after.right!=before.right||after.bottom!=before.bottom)&&
+        dd->width_px==after.right&&dd->height_px==after.bottom;
+    fprintf(stderr,"live resize %s: requested outer=%dx%d before=%ldx%ld after=%ldx%ld draw=%dx%d SetWindowPos=%d read=%d result=%s\n",
+        phase,width,height,before.right,before.bottom,after.right,after.bottom,
+        dd->width_px,dd->height_px,(int)resized,(int)read,ok?"PASS":"FAIL");
+    if(actual)*actual=after;
+    return ok;
+}
 static int test_live_resize(cui_app *app){
     HWND hwnd=(HWND)cui_app_native_window(app);
     RECT outer,client;
     if(!GetWindowRect(hwnd,&outer)||!GetClientRect(hwnd,&client))return 0;
-    const int width=outer.right-outer.left,height=outer.bottom-outer.top;
+    const int original_width=outer.right-outer.left,original_height=outer.bottom-outer.top;
+    /* Pick an area below the initial window size and above all four
+       minimum sizes (logical pixels). Convert using the window DPI. */
+    UINT dpi=GetDpiForWindow(hwnd);
+    if(!dpi)dpi=96;
+    int width=MulDiv(640,(int)dpi,96)+(original_width-client.right);
+    int height=MulDiv(440,(int)dpi,96)+(original_height-client.bottom);
+    if(!SetWindowPos(hwnd,NULL,0,0,width,height,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE))return 0;
+    if(!GetWindowRect(hwnd,&outer)||!GetClientRect(hwnd,&client))return 0;
+    width=outer.right-outer.left;height=outer.bottom-outer.top;
     SendMessageW(hwnd,WM_ENTERSIZEMOVE,0,0);
-    BOOL resized=SetWindowPos(hwnd,NULL,0,0,width+64,height+48,
-        SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
-    RECT grown;
-    const cui_draw_data *dd=cui_get_draw_data(cui_app_ui(app));
-    bool ok=resized&&GetClientRect(hwnd,&grown)&&grown.right>client.right&&grown.bottom>client.bottom&&
-        dd->width_px==grown.right&&dd->height_px==grown.bottom;
-    BOOL restored=SetWindowPos(hwnd,NULL,0,0,width,height,
-        SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
-    RECT final;
-    dd=cui_get_draw_data(cui_app_ui(app));
-    ok=ok&&restored&&GetClientRect(hwnd,&final)&&dd->width_px==final.right&&dd->height_px==final.bottom;
+    RECT grown={0},restored={0};
+    bool grow_ok=test_resize_step(app,hwnd,width+32,height+24,"grow",&grown);
+    bool shrink_ok=test_resize_step(app,hwnd,width,height,"shrink",&restored);
+    bool ok=grow_ok&&shrink_ok&&grown.right>=client.right&&grown.bottom>=client.bottom&&
+        restored.right==client.right&&restored.bottom==client.bottom;
     SendMessageW(hwnd,WM_EXITSIZEMOVE,0,0);
+    SetWindowPos(hwnd,NULL,0,0,original_width,original_height,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
     return ok;
 }
 
@@ -1390,6 +1413,7 @@ int orca_cui_self_test(void) {
     result=11;
     if (!post_test_drop((HWND)cui_app_native_window(app)) || !cui_app_frame(app)) goto done;
     frame(ui, &window);
+    cui_end_frame(ui);
     char status[768];
     uint32_t count = 0;
     orca_job_row a, b;
