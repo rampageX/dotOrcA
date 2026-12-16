@@ -78,3 +78,5 @@
 - 多窗口鼠标修复候选：用户报告空闲（无压缩任务）时详情/高级设置鼠标闪烁、窗口边缘缩放光标难定位。当前固定 CUI Win32 后端每帧 set_cursor 仅判断几何客户区，遮挡窗口也可能 SetCursor；保留上游 commit，在 CMake 构建时精确、可重复地补丁该函数，要求 WindowFromPoint 对应真实 HWND 且当前 GetClientRect/PtInRect 命中，尊重原生非客户区。未改任务栏进度、唤醒调度、队列、编码及删除逻辑。构建检查补丁契约；实际光标/重叠/缩放待 Windows 实机验收，不宣称根因已经实证。
 
 - 高级编码选项候选：标题栏系统菜单打开独立非模态 CUI 窗口，AV1/HEVC/H264 分区、各自恢复默认，保存才提交，独立位置和大小。settings.json nvenc/ nvenc_window，Start 冻结三套参数。默认维持 P5/HQ/VBR、qres、能力门禁 B≤3/Middle/Lookahead16/Temporal AQ、Spatial AQ8；可选 B 0–4（能力截断）、Middle/关闭、Lookahead 0/8/16/24/32、Spatial AQ 0–15、Temporal AQ 自动/关闭/开启。仅 NVENC 生效；可选 VBR 上限默认关闭且只降低平均目标与峰值，不引入 CQ、不绕过容量、存档 BPP 准入、成品验证或文件保护。日志记录实际参数，封面轨编码选项隔离，配置/命令/原生窗口回归；实机待验收。
+
+- v1.7.0：PR #26 最终候选 fcc0c66，CI 49824316574 五项适用作业通过，用户确认 OK 并授权发行。旧失败/警告快照缺少 NVENC 配置时兼容默认值，新快照保留冻结参数；不恢复编码或自动删除资格。未逐项记录所有显卡和参数组合实测。正式发行仍须完整 CI 门禁。
