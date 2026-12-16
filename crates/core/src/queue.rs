@@ -807,8 +807,12 @@ fn observe(job: &mut Job, event: Event<'_>) {
     }
     match event {
         Event::NvencOptions{caps,enabled} => if enabled {
-            if let Some(c)=caps { note(job,message!(NvencOptions,c.max_b_frames.min(3),if c.middle_ref&&c.max_b_frames>=2{"Middle"}else{"Off"},if c.lookahead{16}else{0},if c.temporal_aq{"On"}else{"Off"})); }
-            else {note(job,text::en(Msg::NvencUnknown).into());}
+            if caps.is_none(){note(job,text::en(Msg::NvencUnknown).into());}
+            if let Some(settings)=job.settings {
+                let profile=settings.policy.nvenc.for_codec(settings.codec);
+                note(job,message!(NvencEffective,pipeline::nvenc_quality(caps,profile).join(" "),
+                    if profile.limit_enabled==1 {format!("{} Mbps",profile.limit_mbps)}else{text::en(Msg::Disabled).into()}));
+            }
         },
         Event::VideoPipeline{route,cuda,nvdec_supported,filter} => {
             job.video_acceleration=VideoAcceleration::for_route(route,nvdec_supported);

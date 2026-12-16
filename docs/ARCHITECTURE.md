@@ -37,3 +37,5 @@ v1.4.1 Shell 导入：Windows Unicode argv 在发送者侧转绝对路径；同�
 任务栏进度（v1.5.1）：主 HWND 原生 ITaskbarList3 使用 SDK 标准 CLSID/IID，UI 线程 200ms 定时器读取已启动队列快照并等权聚合，终态计完成份额；全部结束清除并停止定时器。任务栏重建重新创建 COM 接口，不改变编码流水线。
 
 NVENC 时间戳兼容：CUDA 滤镜末端使用与编码器相同的时基，setpts 仅对重复/倒退 PTS 取前一输出 PTS+1 tick；正常时间戳及 VFR 间隔保留，不下载像素，不强制 CFR，保留 B 帧与严格错误策略。CUDA 硬解输入使用 threads:v=1、extra_hw_frames=8，CPU 解码上传不限制线程。实机证据见 ROADMAP；全片及其他设备待验收。
+
+高级编码选项：settings.json nvenc 保存 AV1/HEVC/H264 参数，nvenc_window 保存独立 HWND 位置/大小；高级设置保存不覆盖编码配置，反之亦然。CompressionPolicy 在 Start 按值冻结，NVENC 实际命令按 codec 读取配置并按 Caps 限制可选增强；VBR 上限启用后仅向下限制目标和峰值，非 CQ；不影响其他硬件路线。

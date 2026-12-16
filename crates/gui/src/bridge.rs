@@ -2,7 +2,7 @@
 //! one immutable snapshot per frame. No worker calls back into C.
 use orca_core::{
     budget::Codec,
-    pipeline::CompressionPolicy,
+    pipeline::{CompressionPolicy,NvencProfile,NvencProfiles},
     localized, message,
     text::{self, Language, Msg},
     queue::{ArchiveDirectory, Job, Paths, Phase, Queue, Settings, Target},
@@ -182,7 +182,7 @@ impl Placement {
 pub unsafe extern "C" fn orca_load_placement(kind: i32, out: *mut Placement) -> i32 {
     if out.is_null() || !out.is_aligned() { return -1; }
     boundary(|app| {
-        match read_config(match kind {0=>"main-placement.txt",1=>"details-placement.txt",2=>"advanced-placement.txt",_=>return 0}) {
+        match read_config(match kind {0=>"main-placement.txt",1=>"details-placement.txt",2=>"advanced-placement.txt",3=>"nvenc-placement.txt",_=>return 0}) {
             Ok(Some(s)) => {
                 let Ok(values) = s.split_whitespace().map(str::parse::<i32>).collect::<Result<Vec<_>,_>>() else { return 0; };
                 let [x,y,width,height,state,has_position] = values.as_slice() else { return 0; };
@@ -202,7 +202,7 @@ pub unsafe extern "C" fn orca_save_placement(kind: i32, value: *const Placement)
     boundary(|app| {
         let p = unsafe { value.read() };
         if !p.valid() { return 0; }
-        match save_config(match kind {0=>"main-placement.txt",1=>"details-placement.txt",2=>"advanced-placement.txt",_=>return 0}, &format!("{} {} {} {} {} {}\n",p.x,p.y,p.width,p.height,p.state,p.has_position)) {
+        match save_config(match kind {0=>"main-placement.txt",1=>"details-placement.txt",2=>"advanced-placement.txt",3=>"nvenc-placement.txt",_=>return 0}, &format!("{} {} {} {} {} {}\n",p.x,p.y,p.width,p.height,p.state,p.has_position)) {
             Ok(()) => 1,
             Err(e) => { app.notice = message!(ConfigError,e); 0 }
         }
@@ -289,7 +289,7 @@ impl UiPolicy {
         };
         if !(0..=1).contains(&self.bpp)||!(0..=1).contains(&self.recover){return None;}
         let p=CompressionPolicy{retry_limit_minutes:number(&self.retry)?,video_budget_percent:number(&self.budget)?,
-            peak_percent:number(&self.peak)?,vbv_percent:number(&self.vbv)?,allow_bpp_downscale:self.bpp==1,skip_recoverable_errors:self.recover==1};
+            peak_percent:number(&self.peak)?,vbv_percent:number(&self.vbv)?,allow_bpp_downscale:self.bpp==1,skip_recoverable_errors:self.recover==1,..CompressionPolicy::default()};
         p.valid().then_some(p)
     }
 }
@@ -306,6 +306,28 @@ pub unsafe extern "C" fn orca_get_archive(mode:*mut i32,same_name:*mut i32)->i32
     if mode.is_null()||same_name.is_null()||!mode.is_aligned()||!same_name.is_aligned(){return -1;}
     boundary(|app|{unsafe{mode.write(app.archive.mode());same_name.write(i32::from(app.archive.same_name));}1})
 }
+// Exactly three repr(C) profiles, ordered AV1 / HEVC / H264. The C
+// window edits a private draft; saved settings and running jobs stay intact.
+#[no_mangle]
+pub unsafe extern "C" fn orca_get_nvenc(codec:i32,out:*mut NvencProfile,defaults:i32)->i32{
+    if out.is_null()||!out.is_aligned()||!(0..=2).contains(&codec){return -1;}
+    boundary(|app|{
+        unsafe{out.write(if defaults!=0{NvencProfile::default()}else{app.policy.nvenc.0[codec as usize]});}
+        1
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn orca_set_nvenc(profiles:*const NvencProfile,count:usize)->i32{
+    if profiles.is_null()||!profiles.is_aligned()||count!=3{return -1;}
+    boundary(|app|{
+        let values=NvencProfiles(unsafe{[profiles.read(),profiles.add(1).read(),profiles.add(2).read()]});
+        if !values.valid(){return 0;}
+        match config_dir().and_then(|root|config::save_nvenc(&root,values)){
+            Ok(())=>{app.policy.nvenc=values;app.notice.clear();1}
+            Err(e)=>{app.notice=message!(ConfigError,e);2}
+        }
+    })
+}
 #[no_mangle]
 pub extern "C" fn orca_get_retain_review()->i32{boundary(|app|i32::from(app.retain_review))}
 #[no_mangle]
@@ -317,7 +339,8 @@ pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*
         let tool=if tn==0 {""} else {match unsafe{utf8(tools,tn,131072)}{Ok(v)=>v,Err(_)=>return 0}};
         let Ok(paths)=parse_paths(out,tool) else{return 0;};
         if paths.tools.is_some() && paths.resolve_tools(Path::new("")).is_none(){return 0;}
-        let Some(policy)=(unsafe{value.read()}).parse() else{return 2;};
+        let Some(mut policy)=(unsafe{value.read()}).parse() else{return 2;};
+        policy.nvenc=app.policy.nvenc;
         let custom=if archive_len==0{""}else{match unsafe{utf8(archive_path,archive_len,131072)}{Ok(v)=>v,Err(_)=>return 0}};
         let Some(archive)=ArchiveOptions::parse(archive_mode,custom,same_name)else{return 0;};
         if !(0..=1).contains(&retain_review){return 2;}
@@ -1106,7 +1129,7 @@ mod tests {
     fn config_values_and_paths_are_validated() {
         let default=CompressionPolicy::default();
         assert_eq!(UiPolicy::from_policy(default).parse(),Some(default));
-        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:88,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false};
+        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:88,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false,..CompressionPolicy::default()};
         assert_eq!(UiPolicy::from_policy(custom).parse(),Some(custom));
         assert!(UiPolicy::from_policy(CompressionPolicy{peak_percent:99,..default}).parse().is_none());
         assert!(settings_valid("100","50",1,2,3));

@@ -15,6 +15,8 @@ use std::{
 };
 
 mod timeline;
+mod nvenc;
+pub use nvenc::{NvencProfile,NvencProfiles};
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
@@ -32,16 +34,17 @@ pub struct CompressionPolicy {
     pub vbv_percent: u32,
     pub allow_bpp_downscale: bool,
     pub skip_recoverable_errors: bool,
+    pub nvenc:NvencProfiles,
 }
 impl Default for CompressionPolicy {
     fn default()->Self {
         Self { retry_limit_minutes:DEFAULT_RETRY_LIMIT_MINUTES, video_budget_percent:95,
-            peak_percent:120, vbv_percent:200, allow_bpp_downscale:true, skip_recoverable_errors:true }
+            peak_percent:120, vbv_percent:200, allow_bpp_downscale:true, skip_recoverable_errors:true, nvenc:NvencProfiles::default() }
     }
 }
 impl CompressionPolicy {
     pub fn valid(self)->bool {
-        (1..=100).contains(&self.video_budget_percent) &&
+        self.nvenc.valid() && (1..=100).contains(&self.video_budget_percent) &&
         (100..=400).contains(&self.peak_percent) &&
         (100..=1000).contains(&self.vbv_percent)
     }
@@ -250,22 +253,20 @@ fn retry_bitrate(plan: &Plan<'_>, current: u64, measured: u64) -> Option<u64> {
 
 const NVDEC_EXTRA_HW_FRAMES:&str="8";
 const NVDEC_THREADS:&str="1";
-fn nvenc_quality(caps:Option<NvencCaps>)->Vec<&'static str>{
-    let caps=caps.unwrap_or_default();
-    let mut args=vec!["-preset","p5","-tune","hq","-rc","vbr","-multipass","qres","-spatial-aq","1"];
-    args.extend(["-bf",match caps.max_b_frames{0=>"0",1=>"1",2=>"2",_=>"3"}]);
-    if caps.max_b_frames>=2&&caps.middle_ref{args.extend(["-b_ref_mode","middle"]);}
-    if caps.lookahead{args.extend(["-rc-lookahead","16"]);}
-    if caps.temporal_aq{args.extend(["-temporal-aq","1"]);}
-    args
+pub(crate) fn nvenc_quality(caps:Option<NvencCaps>,profile:NvencProfile)->Vec<&'static str>{
+    profile.args(caps)
+}
+
+fn rate_limit(rate:u64,route:Route,codec:Codec,policy:CompressionPolicy)->u64{
+    if route==Route::Nvenc {policy.nvenc.for_codec(codec).limit(rate)}else{rate}
 }
 
 // Reserve part of the video budget for rate-control variation, particularly
 // on short clips. The mux/audio reserves and final hard cap are unchanged.
 fn initial_bitrate(plan: &Plan<'_>, route: Route, policy:CompressionPolicy) -> u64 {
-    if plan.archive || route == Route::Software { return plan.video_bps; }
-    // Conservative fixed reserve, not a content-dependent prediction.
-    percent_rate(plan.video_bps,policy.video_budget_percent)
+    let rate=if plan.archive || route == Route::Software {plan.video_bps}
+        else {percent_rate(plan.video_bps,policy.video_budget_percent)};
+    rate_limit(rate,route,plan.codec,policy)
 }
 
 // select alone leaves the original nominal rate on its filter link; NVENC
@@ -370,6 +371,7 @@ fn encode_command(
     let timescale = clock.den.to_string();
     let (num,den)=encoder_time_base(plan,clock);
     let enc_time_base=format!("{num}:{den}");
+    let rate=rate_limit(rate,route,plan.codec,request.policy);
     let video_rate = rate.to_string();
     // QT chapter packets inherit movie_timescale on affected FFmpeg builds.
     // Long chapters overflow signed 32-bit packet durations at MHz clocks.
@@ -423,6 +425,7 @@ fn encode_command(
         } else {
             rate
         };
+        let ceiling=rate_limit(ceiling,route,plan.codec,request.policy);
         cmd = cmd.args([
             "-maxrate:v",
             &ceiling.to_string(),
@@ -431,7 +434,7 @@ fn encode_command(
         ]);
     }
     match route {
-        Route::Nvenc => cmd = cmd.args(nvenc_quality(nvenc_caps)),
+        Route::Nvenc => cmd = cmd.args(nvenc_quality(nvenc_caps,request.policy.nvenc.for_codec(plan.codec))),
         Route::Amf => cmd = cmd.args(["-rc", "vbr_peak"]),
         Route::Software => {
             cmd = match plan.codec {
@@ -508,7 +511,7 @@ fn encode_command(
                     let scoped=match x{
                         "-vf"=>Some("-filter:v:0".to_owned()),"-pix_fmt"=>Some("-pix_fmt:v:0".to_owned()),
                         "-c:v"|"-fps_mode:v"|"-enc_time_base:v"|"-b:v"|"-maxrate:v"|"-bufsize:v"|"-profile:v"|"-bsf:v"=>Some(format!("{x}:0")),
-                        "-preset"|"-tune"|"-rc"|"-multipass"|"-spatial-aq"|"-bf"|"-b_ref_mode"|"-rc-lookahead"|"-temporal-aq"|"-color_range"|"-colorspace"|"-color_trc"|"-color_primaries"|"-chroma_sample_location"=>Some(format!("{x}:v:0")),
+                        "-preset"|"-tune"|"-rc"|"-multipass"|"-spatial-aq"|"-aq-strength"|"-bf"|"-b_ref_mode"|"-rc-lookahead"|"-temporal-aq"|"-color_range"|"-colorspace"|"-color_trc"|"-color_primaries"|"-chroma_sample_location"=>Some(format!("{x}:v:0")),
                         _=>None,
                     };
                     if let Some(x)=scoped{*arg=x.into();}

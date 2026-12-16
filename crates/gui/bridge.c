@@ -53,12 +53,16 @@ extern int32_t orca_save_settings(const orca_settings *value);
 extern int32_t orca_get_directory(int32_t kind,char *out,size_t cap);
 typedef struct { char retry[12],budget[12],peak[12],vbv[12]; int32_t bpp,recover; } orca_policy;
 extern int32_t orca_get_policy(orca_policy *out,int32_t defaults);
+typedef struct { int32_t multipass,b_frames,b_reference,lookahead,spatial_aq,temporal_aq,limit_enabled,limit_mbps; } orca_nvenc;
+extern int32_t orca_get_nvenc(int32_t codec,orca_nvenc *out,int32_t defaults);
+extern int32_t orca_set_nvenc(const orca_nvenc *profiles,size_t count);
 extern int32_t orca_get_archive(int32_t *mode,int32_t *same_name);
 extern int32_t orca_get_retain_review(void);
 extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy,int32_t archive_mode,const char *archive_path,size_t archive_len,int32_t same_name,int32_t retain_review);
 #define DIR_CAP 131072
 #define ORCA_ADVANCED 0x1ff0
 #define ORCA_CLIPBOARD 0x1fe0
+#define ORCA_NVENC 0x1fd0
 #define ORCA_TASKBAR_TIMER 0x4f52
 #define DETAIL_CAP 131072
 typedef struct {
@@ -103,6 +107,11 @@ typedef struct {
     int advanced_language;
     int advanced_font_ok;
     int advanced_error;
+    bool nvenc_pending;
+    cui_app *nvenc_app;
+    int nvenc_language,nvenc_font_ok,nvenc_error;
+    orca_nvenc nvenc[3];
+    char nvenc_limit[3][12];
     orca_policy policy;
     char output_dir[DIR_CAP],tools_dir[DIR_CAP],archive_dir[DIR_CAP];
     int32_t archive_mode,archive_same_name,retain_review;
@@ -604,6 +613,46 @@ static int open_advanced(window_state *w) {
     cui_request_redraw(cui_app_ui(w->main_app));
     return 1;
 }
+static void close_nvenc(window_state *w){
+    if(!w->nvenc_app)return;
+    cui_window_placement p;
+    if(cui_app_placement(w->nvenc_app,&p)){
+        orca_placement saved={p.x,p.y,p.width,p.height,p.state==CUI_WINDOW_MAXIMIZED,p.has_position};
+        orca_save_placement(3,&saved);
+    }
+    cui_app_destroy(w->nvenc_app);w->nvenc_app=NULL;
+    cui_request_redraw(cui_app_ui(w->main_app));
+}
+static bool nvenc_draft(window_state *w,int i,int defaults){
+    if(orca_get_nvenc(i,&w->nvenc[i],defaults)!=1)return false;
+    snprintf(w->nvenc_limit[i],sizeof(w->nvenc_limit[i]),"%d",(int)w->nvenc[i].limit_mbps);
+    return true;
+}
+static int open_nvenc(window_state *w){
+    if(w->nvenc_app){
+        HWND hwnd=(HWND)cui_app_native_window(w->nvenc_app);
+        if(IsIconic(hwnd))ShowWindow(hwnd,SW_RESTORE);
+        SetForegroundWindow(hwnd);return 1;
+    }
+    for(int i=0;i<3;i++)if(!nvenc_draft(w,i,0))return 0;
+    w->nvenc_error=0;
+    orca_placement saved;
+    cui_window_placement p={0};
+    if(orca_load_placement(3,&saved)==1){
+        p.x=saved.x;p.y=saved.y;p.width=saved.width;p.height=saved.height;
+        p.state=saved.state?CUI_WINDOW_MAXIMIZED:CUI_WINDOW_NORMAL;p.has_position=saved.has_position!=0;
+    }
+    cui_app_desc desc={.title=orca_label(L_NVENC_ADVANCED),.width=760,.height=860,
+        .min_width=560,.min_height=340,.theme=CUI_THEME_DARK,.renderer=CUI_RENDERER_SOFTWARE,
+        .continuous=false,.placement=p.width?&p:NULL};
+    w->nvenc_app=cui_app_create(&desc);
+    if(!w->nvenc_app)return 0;
+    HWND hwnd=(HWND)cui_app_native_window(w->nvenc_app);
+    DragAcceptFiles(hwnd,FALSE);apply_window_icon(hwnd);
+    w->nvenc_language=w->language;
+    w->nvenc_font_ok=load_system_cjk(cui_app_ui(w->nvenc_app));
+    cui_request_redraw(cui_app_ui(w->main_app));return 1;
+}
 /* Read only on an explicit menu action, on the UI thread. Copy the
    bounded UTF-16 text and release the clipboard before calling Rust. */
 static int clipboard_submit(const wchar_t *text, size_t units) {
@@ -748,6 +797,11 @@ static LRESULT CALLBACK main_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         PostMessageW(hwnd, WM_NULL, 0, 0);
         return 0;
     }
+    if(w&&msg==WM_SYSCOMMAND&&(wp&0xfff0)==ORCA_NVENC){
+        w->nvenc_pending=true;
+        cui_request_redraw(cui_app_ui(w->main_app));
+        PostMessageW(hwnd,WM_NULL,0,0);return 0;
+    }
     if(w && msg==WM_SYSCOMMAND && (wp&0xfff0)==ORCA_ADVANCED) {
         // Open only after the main frame finishes, not inside WndProc.
         w->advanced_pending=true;
@@ -767,6 +821,8 @@ static void install_advanced(window_state *w) {
     wchar_t title[128];
     MultiByteToWideChar(CP_UTF8,0,orca_label(L_ADVANCED),-1,title,128);
     InsertMenuW(menu,SC_CLOSE,MF_BYCOMMAND|MF_STRING,ORCA_ADVANCED,title);
+    MultiByteToWideChar(CP_UTF8,0,orca_label(L_NVENC_ADVANCED),-1,title,128);
+    InsertMenuW(menu,SC_CLOSE,MF_BYCOMMAND|MF_STRING,ORCA_NVENC,title);
     MultiByteToWideChar(CP_UTF8,0,orca_label(L_CLIPBOARD_IMPORT),-1,title,128);
     InsertMenuW(menu,SC_CLOSE,MF_BYCOMMAND|MF_STRING,ORCA_CLIPBOARD,title);
 }
@@ -775,6 +831,8 @@ static void update_advanced_menu(window_state *w) {
     wchar_t title[128];
     MultiByteToWideChar(CP_UTF8,0,orca_label(L_ADVANCED),-1,title,128);
     ModifyMenuW(GetSystemMenu(hwnd,FALSE),ORCA_ADVANCED,MF_BYCOMMAND|MF_STRING,ORCA_ADVANCED,title);
+    MultiByteToWideChar(CP_UTF8,0,orca_label(L_NVENC_ADVANCED),-1,title,128);
+    ModifyMenuW(GetSystemMenu(hwnd,FALSE),ORCA_NVENC,MF_BYCOMMAND|MF_STRING,ORCA_NVENC,title);
     MultiByteToWideChar(CP_UTF8,0,orca_label(L_CLIPBOARD_IMPORT),-1,title,128);
     ModifyMenuW(GetSystemMenu(hwnd,FALSE),ORCA_CLIPBOARD,MF_BYCOMMAND|MF_STRING,ORCA_CLIPBOARD,title);
 }
@@ -876,6 +934,77 @@ static void tick_advanced(window_state *window) {
                     if(result==1){cui_request_redraw(cui_app_ui(window->main_app));cui_app_quit(window->advanced_app);}
                     else window->advanced_error=result==2?2:result==3?3:1;
                 }
+        }
+    }
+    cui_request_wakeup(ui,0.001f);
+    cui_end_frame(ui);
+}
+
+static bool nvenc_collect(window_state *w,orca_nvenc out[3]){
+    for(int i=0;i<3;i++){
+        const char *s=w->nvenc_limit[i];
+        if(!*s||strspn(s,"0123456789")!=strlen(s)||strlen(s)>5)return false;
+        long n=strtol(s,NULL,10);
+        if(n<1||n>10000)return false;
+        out[i]=w->nvenc[i];out[i].limit_mbps=(int32_t)n;
+    }
+    return true;
+}
+static void tick_nvenc(window_state *w){
+    if(w->nvenc_pending){w->nvenc_pending=false;if(!open_nvenc(w))w->callback_error=1;}
+    if(!w->nvenc_app)return;
+    if(!cui_app_frame(w->nvenc_app)){close_nvenc(w);return;}
+    if(w->nvenc_language!=w->language){w->nvenc_language=w->language;cui_app_set_title(w->nvenc_app,orca_label(L_NVENC_ADVANCED));}
+    cui_ctx *ui=cui_app_ui(w->nvenc_app);
+    const char *auto_text=orca_label(L_NVENC_AUTO),*off=orca_label(L_NVENC_OFF);
+    const char *multipass[]={orca_label(L_NVENC_QUARTER),off,orca_label(L_NVENC_FULL)};
+    const char *b_frames[]={auto_text,"0","1","2","3","4"};
+    const char *b_ref[]={auto_text,off,orca_label(L_NVENC_MIDDLE)};
+    const char *lookahead[]={auto_text,off,"8","16","24","32"};
+    const char *spatial[]={off,"1","2","3","4","5","6","7","8","9","10","11","12","13","14","15"};
+    const char *temporal[]={auto_text,off,orca_label(L_NVENC_ON)};
+    static const char *codecs[]={"AV1 · NVENC","HEVC · NVENC","H264 · NVENC"};
+    cui_column(ui,.width=CUI_FILL,.height=CUI_FILL,.pad=16,.gap=10,.bg=CUI_COLOR_BACKGROUND){
+        cui_heading(ui,orca_label(L_NVENC_ADVANCED),1);
+        if(!w->nvenc_font_ok)cui_secondary(ui,orca_label(L_FONT_ERROR));
+        cui_scroll(ui,.id="nvenc-scroll",.width=CUI_FILL,.height=CUI_FILL,.gap=12){
+            for(int i=0;i<3;i++){
+                cui_push_id_int(ui,i);
+                orca_nvenc *p=&w->nvenc[i];
+                cui_row(ui,.width=CUI_FILL,.gap=8){
+                    cui_text(ui,codecs[i],.width=CUI_FILL,.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
+                    if(cui_button(ui,orca_label(L_DEFAULTS))){nvenc_draft(w,i,1);w->nvenc_error=0;}
+                }
+                cui_row(ui,.width=CUI_FILL,.gap=12){
+                    cui_select(ui,"multipass",multipass,3,&p->multipass,.label=orca_label(L_NVENC_MULTIPASS),.width=CUI_FILL);
+                    cui_select(ui,"bframes",b_frames,6,&p->b_frames,.label=orca_label(L_NVENC_BFRAMES),.width=CUI_FILL);
+                }
+                cui_row(ui,.width=CUI_FILL,.gap=12){
+                    cui_select(ui,"bref",b_ref,3,&p->b_reference,.label=orca_label(L_NVENC_BREF),.width=CUI_FILL);
+                    cui_select(ui,"lookahead",lookahead,6,&p->lookahead,.label=orca_label(L_NVENC_LOOKAHEAD),.width=CUI_FILL);
+                }
+                cui_row(ui,.width=CUI_FILL,.gap=12){
+                    cui_select(ui,"spatial",spatial,16,&p->spatial_aq,.label=orca_label(L_NVENC_SAQ),.width=CUI_FILL);
+                    cui_select(ui,"temporal",temporal,3,&p->temporal_aq,.label=orca_label(L_NVENC_TAQ),.width=CUI_FILL);
+                }
+                cui_row(ui,.width=CUI_FILL,.gap=12){
+                    bool limit=p->limit_enabled!=0;
+                    if(cui_checkbox(ui,orca_label(L_NVENC_CAP),&limit))p->limit_enabled=limit?1:0;
+                    cui_input(ui,"limit",w->nvenc_limit[i],sizeof(w->nvenc_limit[i]),.width=CUI_FILL,.suffix="Mbps");
+                }
+                if(i!=2)cui_separator(ui);
+                cui_pop_id(ui);
+            }
+            cui_secondary(ui,orca_label(L_NVENC_HELP));
+        }
+        if(w->nvenc_error)cui_text(ui,orca_label(w->nvenc_error==2?L_SAVE_ERROR:L_NVENC_INVALID),.color=CUI_COLOR_DANGER,.width=CUI_FILL);
+        cui_row(ui,.width=CUI_FILL,.gap=8){
+            if(cui_button(ui,orca_label(L_CANCEL)))cui_app_quit(w->nvenc_app);
+            if(cui_button(ui,orca_label(L_SAVE),.variant=CUI_BUTTON_PRIMARY)){
+                orca_nvenc profiles[3];
+                int result=nvenc_collect(w,profiles)?orca_set_nvenc(profiles,3):0;
+                if(result==1)cui_app_quit(w->nvenc_app);else w->nvenc_error=result==2?2:1;
+            }
         }
     }
     cui_request_wakeup(ui,0.001f);
@@ -1078,7 +1207,7 @@ static void frame(cui_ctx *ui, void *user) {
             }
         }
     }
-    if(window->advanced_app||window->advanced_pending)cui_request_wakeup(ui,0.02f);
+    if(window->advanced_app||window->advanced_pending||window->nvenc_app||window->nvenc_pending)cui_request_wakeup(ui,0.02f);
     else if (busy > 0 || window->detail || (!window->taskbar_timer&&window->taskbar_dirty&&window->taskbar_last>=0)) cui_request_wakeup(ui, 0.1f);
 }
 
@@ -1135,8 +1264,10 @@ int orca_cui_run(void) {
         tick_context(&window);
         tick_detail(&window);
         tick_advanced(&window);
+        tick_nvenc(&window);
     }
     RemovePropW(shell_hwnd, shell_property);
+    close_nvenc(&window);
     close_advanced(&window);
     close_detail(&window);
     cui_window_placement pos;
@@ -1338,6 +1469,27 @@ int orca_cui_self_test(void) {
     if(!open_advanced(&window)||window.archive_mode!=committed_mode||window.archive_same_name!=committed_same)goto done;
     tick_advanced(&window);
     close_advanced(&window);
+    result = 27;
+    SendMessageW(shell_hwnd,WM_SYSCOMMAND,ORCA_NVENC,0);
+    if(!window.nvenc_pending||window.nvenc_app)goto done;
+    tick_nvenc(&window);
+    if(!window.nvenc_app||!cui_app_is_software(window.nvenc_app))goto done;
+    HWND nvenc_hwnd=(HWND)cui_app_native_window(window.nvenc_app);
+    if(!nvenc_hwnd||nvenc_hwnd==shell_hwnd||(GetWindowLongPtrW(nvenc_hwnd,GWL_STYLE)&WS_CHILD))goto done;
+    window.nvenc[0].multipass=2;window.nvenc[1].spatial_aq=15;
+    SendMessageW(shell_hwnd,WM_SYSCOMMAND,ORCA_NVENC,0);
+    tick_nvenc(&window);
+    if(!window.nvenc_app||cui_app_native_window(window.nvenc_app)!=nvenc_hwnd||window.nvenc[0].multipass!=2||window.nvenc[1].spatial_aq!=15)goto done;
+    if(!nvenc_draft(&window,0,1)||window.nvenc[0].multipass!=0||window.nvenc[1].spatial_aq!=15)goto done;
+    orca_nvenc committed[3],draft[3];
+    for(int i=0;i<3;i++)if(orca_get_nvenc(i,&committed[i],0)!=1)goto done;
+    strcpy(window.nvenc_limit[2],"0");
+    if(nvenc_collect(&window,draft))goto done;
+    strcpy(window.nvenc_limit[2],"25");
+    if(!nvenc_collect(&window,draft)||draft[2].limit_mbps!=25)goto done;
+    close_nvenc(&window);
+    if(!open_nvenc(&window)||memcmp(window.nvenc,committed,sizeof(committed)))goto done;
+    tick_nvenc(&window);close_nvenc(&window);
     result = 25;
     // Native timer dispatch while only unstarted tasks exist must disarm
     // without showing a phantom bar or changing queue state.
@@ -1366,6 +1518,7 @@ done:
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)window.old_proc);
         RemovePropW(hwnd, L"dotOrcA.window");
     }
+    close_nvenc(&window);
     close_advanced(&window);
     close_detail(&window);
     taskbar_close(&window);
