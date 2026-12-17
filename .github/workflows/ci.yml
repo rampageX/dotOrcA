@@ -51,14 +51,17 @@ jobs:
           $psi = [System.Diagnostics.ProcessStartInfo]::new()
           $psi.FileName = (Resolve-Path $exe).Path
           $psi.UseShellExecute = $false
+          $psi.RedirectStandardError = $true
           $psi.ArgumentList.Add('--self-test')
           $psi.ArgumentList.Add('C:\Test & ( ) ^ % !\启动 小K & (黑洞) ^ % !.avi')
           $psi.ArgumentList.Add('C:\Test\-cold 🎬.mp4')
           $process = [System.Diagnostics.Process]::Start($psi)
+          $diagnostic = $process.StandardError.ReadToEndAsync()
           if (-not $process.WaitForExit(30000)) {
             Stop-Process -Id $process.Id -Force
             throw 'Native drop/shell-input self-test timed out'
           }
+          $diagnostic.GetAwaiter().GetResult() | Write-Host
           if ($process.ExitCode -ne 0) { throw "Native drop/shell-input self-test failed ($($process.ExitCode))" }
           Copy-Item $exe ../../dist/
           cargo build --release --locked --target x86_64-pc-windows-msvc -p orca-core --bin orca-verify
