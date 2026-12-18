@@ -535,7 +535,6 @@ fn encode_command(
         }
     }else{
         cmd=cmd.args(["-c:s","mov_text"]);
-        if budget::short_video(plan.duration_us){cmd=cmd.args(["-movflags","+faststart"]);}
         if plan.codec==Codec::Hevc{cmd=cmd.args([if plan.preserve_metadata{"-tag:v:0"}else{"-tag:v"},"hvc1"]);}
     }
     cmd = cmd
