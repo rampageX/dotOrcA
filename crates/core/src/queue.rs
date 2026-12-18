@@ -905,6 +905,9 @@ fn observe(job: &mut Job, event: Event<'_>) {
                         for stream in source.streams.iter().filter(|s|crate::archive::is_rtp_hint(s)){
                             note(job,message!(ArchiveIgnoreHint,crate::archive::track_description(stream)));
                         }
+                        for stream in source.streams.iter().filter(|s|crate::archive::is_timecode(source,s)){
+                            note(job,message!(ArchiveIgnoreTimecode,crate::archive::track_description(stream)));
+                        }
                     }
                     Ok(Some(reason)) if reason==text::en(Msg::ArchiveExtraStreams)=>{
                         let mut blocked=crate::archive::unsupported_tracks(source);

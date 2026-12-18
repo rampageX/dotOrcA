@@ -23,6 +23,12 @@ fn subtitle(s:&Stream)->bool{
 pub(crate) fn is_rtp_hint(s:&Stream)->bool{
     s.kind.as_deref()==Some("data")&&s.raw["codec_tag_string"].as_str()==Some("rtp ")
 }
+// QuickTime timecode is auxiliary editorial metadata, not another video
+// or audio stream. FFmpeg can regenerate it from the mapped video tags.
+pub(crate) fn is_timecode(info:&MediaInfo,s:&Stream)->bool{
+    s.kind.as_deref()==Some("data")&&s.raw["codec_tag_string"].as_str()==Some("tmcd")
+        &&info.format.as_deref().is_some_and(|f|f.split(',').any(|x|matches!(x,"mov"|"mp4")))
+}
 pub(crate) fn cover(s:&Stream)->bool{
     s.kind.as_deref()==Some("video")&&s.attached_picture&&s.index.is_some()&&matches!(s.codec.as_deref(),Some("png"|"mjpeg"))
 }
@@ -83,7 +89,7 @@ pub(crate) fn unsupported_tracks(info:&MediaInfo)->impl Iterator<Item=&Stream>{
         Some("video")=>main.is_some_and(|v|std::ptr::eq(*s,v))||mp4_cover(info,s),
         Some("audio")=>true,
         Some("subtitle")=>subtitle(s),
-        Some("data")=>is_rtp_hint(s)||chapter.is_some()&&s.index==chapter,
+        Some("data")=>is_rtp_hint(s)||is_timecode(info,s)||chapter.is_some()&&s.index==chapter,
         _=>false,
     })
 }
@@ -422,6 +428,26 @@ mod tests{
         m.streams.push(cover);
         assert_eq!(skip_reason(&m,1920,budget::FrameLimit::Original).unwrap(),Some(text::en(Msg::ArchiveExtraStreams)));
         assert!(track_description(unsupported_tracks(&m).next().unwrap()).contains("attached_pic=1"));
+    }
+    #[test]
+    fn quicktime_timecode_only_exempts_exact_data_fourcc(){
+        let mut m=media("h264",8_000_000);
+        m.format=Some("mov,mp4,m4a,3gp,3g2,mj2".into());
+        let mut tc=m.streams[1].clone();tc.kind=Some("data".into());tc.codec=None;tc.index=Some(2);
+        tc.raw=json!({"codec_type":"data","codec_tag_string":"tmcd"});
+        m.streams.push(tc);
+        assert!(is_timecode(&m,&m.streams[2]));
+        assert!(unsupported_tracks(&m).next().is_none());
+        assert_eq!(skip_reason(&m,1920,budget::FrameLimit::Original).unwrap(),None);
+        for tag in ["TMCD","tmc ","bin_data","text"]{
+            m.streams[2].raw["codec_tag_string"]=json!(tag);
+            assert_eq!(unsupported_tracks(&m).count(),1);
+        }
+        m.streams[2].raw["codec_tag_string"]=json!("tmcd");
+        m.format=Some("matroska,webm".into());
+        assert_eq!(unsupported_tracks(&m).count(),1);
+        m.format=Some("mov,mp4".into());m.streams[2].kind=Some("unknown".into());
+        assert_eq!(unsupported_tracks(&m).count(),1);
     }
     #[test]
     fn rejects_incomplete_output(){

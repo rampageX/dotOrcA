@@ -328,6 +328,41 @@ fn production_special_path_vfr_audio_and_hdr() {
         assert!(crate::archive::valid_output(&info,&result,&plan),"{:?}",crate::archive::output_issue(&info,&result,&plan));
         fs::remove_file(mkv).unwrap();fs::remove_file(fixed).unwrap();
     }
+    // Actual MP4 timecode data stream: the main video timecode survives
+    // both normal same-name and archive encoding, including hybrid MP4.
+    {
+        let dir=test_root();
+        let input=dir.0.join("timecode.mp4");
+        run_fixture(&ffmpeg,&["-v","error","-f","lavfi","-i","testsrc2=size=160x96:rate=25:duration=2","-c:v","libx264","-crf","0","-timecode","01:02:03:04"],&input);
+        let info=media::probe(&ffprobe,&input,&cancel).unwrap();
+        assert!(info.streams.iter().any(|s|crate::archive::is_timecode(&info,s)));
+        assert!(crate::archive::unsupported_tracks(&info).next().is_none());
+        for archive in [false,true]{
+            let output=dir.0.join(if archive{"archive.mp4"}else{"normal.mp4"});
+            let mut plan=if archive{budget::archive_plan(&info,1920,budget::FrameLimit::Original).unwrap()}
+                else{budget::plan_with_fps(&info,info.size_bytes.unwrap()/2,Codec::H264,1920,true,budget::FrameLimit::Original).unwrap()};
+            plan.preserve_metadata=true;
+            let clock=timeline::Clock::from_stream(plan.source).unwrap();
+            let req=EncodeRequest{source:&input,destination:&output,ffmpeg:&ffmpeg,ffprobe:&ffprobe,limit_bytes:plan.limit_bytes,
+                codec:plan.codec,max_long_edge:1920,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(60)};
+            let cmd=encode_command(&req,&info,&plan,clock,false,Route::Software,None,None,false,plan.video_bps,&output);
+            run_encoder(&cmd,"timecode fixture",&cancel).unwrap();
+            let out=media::probe(&ffprobe,&output,&cancel).unwrap();
+            assert!(crate::archive::valid_output(&info,&out,&plan),"{:?}",crate::archive::output_issue(&info,&out,&plan));
+            assert_eq!(crate::archive::video(&out).unwrap().raw["tags"]["timecode"].as_str(),Some("01:02:03:04"));
+            assert!(out.streams.iter().any(|s|crate::archive::is_timecode(&out,s)));
+            if hybrid_supported(&ffmpeg,&cancel){
+                let hybrid=dir.0.join(if archive{"archive-hybrid.mp4"}else{"normal-hybrid.mp4"});
+                let mut cmd=encode_command(&req,&info,&plan,clock,false,Route::Software,None,None,false,plan.video_bps,&hybrid);
+                let at=cmd.args.len()-1;
+                cmd.args.splice(at..at,["-movflags".into(),"+hybrid_fragmented+frag_keyframe".into()]);
+                run_encoder(&cmd,"hybrid timecode fixture",&cancel).unwrap();
+                let out=media::probe(&ffprobe,&hybrid,&cancel).unwrap();
+                assert!(crate::archive::valid_output(&info,&out,&plan),"{:?}",crate::archive::output_issue(&info,&out,&plan));
+                assert_eq!(crate::archive::video(&out).unwrap().raw["tags"]["timecode"].as_str(),Some("01:02:03:04"));
+            }
+        }
+    }
     // Real MP4 cover and chapter reference fixture. Exercise the same
     // production mapping and validation, not a separate test-only mux path.
     {
