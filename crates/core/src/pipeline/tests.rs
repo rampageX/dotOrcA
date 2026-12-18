@@ -354,8 +354,8 @@ fn production_special_path_vfr_audio_and_hdr() {
             if hybrid_supported(&ffmpeg,&cancel){
                 let hybrid=dir.0.join(if archive{"archive-hybrid.mp4"}else{"normal-hybrid.mp4"});
                 let mut cmd=encode_command(&req,&info,&plan,clock,false,Route::Software,None,None,false,plan.video_bps,&hybrid);
-                let at=cmd.args.len()-1;
-                cmd.args.splice(at..at,["-movflags".into(),"+hybrid_fragmented+frag_keyframe".into()]);
+                let at=cmd.args.iter().position(|a|a=="+faststart").unwrap();
+                cmd.args[at]="+hybrid_fragmented+frag_keyframe".into();
                 run_encoder(&cmd,"hybrid timecode fixture",&cancel).unwrap();
                 let out=media::probe(&ffprobe,&hybrid,&cancel).unwrap();
                 assert!(crate::archive::valid_output(&info,&out,&plan),"{:?}",crate::archive::output_issue(&info,&out,&plan));
