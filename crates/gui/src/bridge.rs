@@ -5,7 +5,7 @@ use orca_core::{
     pipeline::{CompressionPolicy,NvencProfile,NvencProfiles},
     localized, message,
     text::{self, Language, Msg},
-    queue::{ArchiveDirectory, Job, Paths, Phase, Queue, Settings, Target},
+    queue::{ArchiveDirectory, Job, ParallelJobs, Paths, Phase, Queue, Settings, Target},
 };
 use std::{cell::RefCell, ffi::c_char, fs, io, path::{Path, PathBuf}, ptr, sync::Arc};
 
@@ -21,6 +21,7 @@ struct Gui {
     policy: CompressionPolicy,
     archive:ArchiveOptions,
     retain_review:bool,
+    parallel_jobs:ParallelJobs,
     review_initialized:bool,
     review_read_failed:bool,
 }
@@ -53,8 +54,9 @@ impl Gui {
         if self.queue.is_none() {
             let exe = std::env::current_exe().map_err(|e| message!(LocateExe,e))?;
             let root = exe.parent().ok_or(text::en(Msg::ExeDirectory))?;
-            self.queue =
-                Some(Queue::portable(root.into()).map_err(|e| message!(StartQueue,e))?);
+            let queue=Queue::portable(root.into()).map_err(|e| message!(StartQueue,e))?;
+            queue.set_parallel_limit(self.parallel_jobs);
+            self.queue=Some(queue);
         }
         Ok(self.queue.as_ref().expect("initialized queue"))
     }
@@ -134,6 +136,11 @@ pub extern "C" fn orca_ui_init(system_zh: i32) -> i32 {
             Ok(options)=>app.archive=options,
             Err(e)=>{app.archive=ArchiveOptions::default();app.notice=message!(ConfigRead,e);}
         }
+        match config_dir().and_then(|root|config::parallel_jobs(&root)){
+            Ok(limit)=>app.parallel_jobs=limit,
+            Err(e)=>{app.parallel_jobs=ParallelJobs::default();app.notice=message!(ConfigRead,e);}
+        }
+        if let Some(queue)=&app.queue{queue.set_parallel_limit(app.parallel_jobs);}
         app.review_initialized=true;
         match config_dir().and_then(|root|config::retain_review(&root)){
             Ok(enabled)=>app.retain_review=enabled,
@@ -331,8 +338,10 @@ pub unsafe extern "C" fn orca_set_nvenc(profiles:*const NvencProfile,count:usize
 #[no_mangle]
 pub extern "C" fn orca_get_retain_review()->i32{boundary(|app|i32::from(app.retain_review))}
 #[no_mangle]
+pub extern "C" fn orca_get_parallel_jobs()->i32{boundary(|app|app.parallel_jobs.count() as i32)}
+#[no_mangle]
 pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*const c_char,tn:usize,value:*const UiPolicy,
-    archive_mode:i32,archive_path:*const c_char,archive_len:usize,same_name:i32,retain_review:i32) -> i32 {
+    archive_mode:i32,archive_path:*const c_char,archive_len:usize,same_name:i32,retain_review:i32,parallel_jobs:i32) -> i32 {
     if value.is_null() || !value.is_aligned(){return -1;}
     boundary(|app| {
         let out=if on==0 {""} else {match unsafe{utf8(output,on,131072)}{Ok(v)=>v,Err(_)=>return 0}};
@@ -345,9 +354,11 @@ pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*
         let Some(archive)=ArchiveOptions::parse(archive_mode,custom,same_name)else{return 0;};
         if !(0..=1).contains(&retain_review){return 2;}
         let enabled=retain_review==1;
-        match config_dir().and_then(|root|config::save_advanced_options(&root,&format!("{out}\n{tool}\n"),policy,&archive,enabled)){
+        let Some(limit)=ParallelJobs::from_count(parallel_jobs)else{return 2;};
+        match config_dir().and_then(|root|config::save_advanced_options(&root,&format!("{out}\n{tool}\n"),policy,&archive,enabled,limit)){
             Ok(())=>{
-                app.paths=paths;app.policy=policy;app.archive=archive;app.retain_review=enabled;app.notice.clear();
+                app.paths=paths;app.policy=policy;app.archive=archive;app.retain_review=enabled;app.parallel_jobs=limit;app.notice.clear();
+                if let Some(queue)=&app.queue{queue.set_parallel_limit(limit);}
                 if !enabled{
                     app.review_read_failed=false;
                     if let Err(e)=config_dir().and_then(|root|config::clear_review(&root)){app.notice=message!(ConfigError,e);}

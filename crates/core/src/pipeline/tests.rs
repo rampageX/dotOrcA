@@ -316,7 +316,7 @@ fn production_special_path_vfr_audio_and_hdr() {
         let req=EncodeRequest{source:&interlaced,destination:&mkv,ffmpeg:&ffmpeg,ffprobe:&ffprobe,
             limit_bytes:plan.limit_bytes,codec:Codec::Av1,max_long_edge:256,frame_limit:budget::FrameLimit::Original,
             policy:CompressionPolicy::strict(),timeout:Duration::from_secs(60)};
-        let command=encode_command(&req,&info,&plan,clock,true,Route::Software,None,None,plan.video_bps,&mkv);
+        let command=encode_command(&req,&info,&plan,clock,true,Route::Software,None,None,false,plan.video_bps,&mkv);
         assert!(command.args.windows(2).any(|p|p[0]=="-f"&&p[1]=="matroska"));
         assert!(!command.args.iter().any(|a|a=="-movflags"||a=="-video_track_timescale"));
         run_encoder(&command,"archive fixture",&cancel).unwrap();
@@ -348,7 +348,7 @@ fn production_special_path_vfr_audio_and_hdr() {
         let clock=timeline::Clock::from_stream(plan.source).unwrap();
         let req=EncodeRequest{source:&input,destination:&output,ffmpeg:&ffmpeg,ffprobe:&ffprobe,limit_bytes:plan.limit_bytes,
             codec:Codec::Av1,max_long_edge:1920,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(60)};
-        let cmd=encode_command(&req,&info,&plan,clock,false,Route::Software,None,None,plan.video_bps,&output);
+        let cmd=encode_command(&req,&info,&plan,clock,false,Route::Software,None,None,false,plan.video_bps,&output);
         assert!(cmd.args.windows(2).any(|p|p[0]=="-movie_timescale"&&p[1]=="1000"));
         assert!(cmd.args.windows(2).any(|p|p[0]=="-c:v:1"&&p[1]=="copy"));
         run_encoder(&cmd,"archive cover fixture",&cancel).unwrap();
@@ -588,8 +588,13 @@ fn nvenc_codec_profiles_and_vbr_cap_reach_real_command(){
         let plan=budget::plan(&info,100_000_000,codec,1920).unwrap();
         let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1920,frame_limit:budget::FrameLimit::Original,policy,timeout:Duration::from_secs(30)};
         let rate=initial_bitrate(&plan,Route::Nvenc,policy);
-        let cmd=encode_command(&request,&info,&plan,timeline::Clock::from_stream(plan.source).unwrap(),false,Route::Nvenc,caps,Some(true),rate,destination);
+        let cmd=encode_command(&request,&info,&plan,timeline::Clock::from_stream(plan.source).unwrap(),false,Route::Nvenc,caps,Some(true),false,rate,destination);
         let arg=|key:&str|cmd.args.windows(2).find(|p|p[0].to_str()==Some(key)).map(|p|p[1].to_string_lossy().into_owned());
+        assert_eq!(arg("-split_encode_mode:v:0"),None);
+        let sfe=encode_command(&request,&info,&plan,timeline::Clock::from_stream(plan.source).unwrap(),false,Route::Nvenc,caps,Some(true),true,rate,destination);
+        assert_eq!(sfe.args.windows(2).any(|p|p[0]=="-split_encode_mode:v:0"&&p[1]=="2"),codec!=Codec::H264);
+        let qsv=encode_command(&request,&info,&plan,timeline::Clock::from_stream(plan.source).unwrap(),false,Route::Qsv,None,None,true,rate,destination);
+        assert!(!qsv.args.iter().any(|p|p=="-split_encode_mode:v:0"));
         assert_eq!(arg("-rc").as_deref(),Some("vbr"));
         match codec{
             Codec::Av1=>{
@@ -638,7 +643,7 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 let plan=budget::plan(&info,100_000_000,codec,1280).unwrap();
                 let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1280,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(30)};
                 let clock=timeline::Clock::from_stream(plan.source).unwrap();
-                let cmd=encode_command(&request,&info,&plan,clock,interlaced,Route::Nvenc,None,Some(true),plan.video_bps,destination);
+                let cmd=encode_command(&request,&info,&plan,clock,interlaced,Route::Nvenc,None,Some(true),false,plan.video_bps,destination);
                 let arg=|key:&str|cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned()).unwrap();
                 assert_eq!(arg("-hwaccel"),"cuda");
                 assert_eq!(arg("-hwaccel_output_format"),"cuda");
@@ -651,7 +656,7 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 let custom=EncodeRequest{policy:CompressionPolicy{video_budget_percent:90,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false,..request.policy},..request};
                 let rate=initial_bitrate(&plan,Route::Nvenc,custom.policy);
                 assert_eq!(rate,percent_rate(plan.video_bps,90));
-                let custom_cmd=encode_command(&custom,&info,&plan,clock,interlaced,Route::Nvenc,None,Some(true),rate,destination);
+                let custom_cmd=encode_command(&custom,&info,&plan,clock,interlaced,Route::Nvenc,None,Some(true),false,rate,destination);
                 let custom_arg=|key:&str|custom_cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned()).unwrap();
                 assert_eq!(custom_arg("-maxrate:v"),percent_rate(rate,105).to_string());
                 assert_eq!(custom_arg("-bufsize:v"),percent_rate(rate,150).to_string());
@@ -675,7 +680,7 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 assert!(vf.contains(if plan.output_depth()==Some(10){":format=p010le:"}else{":format=nv12:"}));
                 assert!(!vf.contains("hwdownload")&&!vf.contains("hwupload")&&!vf.contains("bwdif=")&&!vf.contains("scale="));
                 for support in [Some(false),None] {
-                    let hybrid=encode_command(&custom,&info,&plan,clock,interlaced,Route::Nvenc,None,support,rate,destination);
+                    let hybrid=encode_command(&custom,&info,&plan,clock,interlaced,Route::Nvenc,None,support,false,rate,destination);
                     let arg=|key:&str|hybrid.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned());
                     assert_eq!(arg("-c:v").as_deref(),Some(Route::Nvenc.encoder(codec)));
                     assert_eq!(arg("-pix_fmt").as_deref(),Some("+cuda"));
@@ -754,7 +759,7 @@ fn archive_av1_keeps_b_frames_timestamps_and_strict_errors(){
     let clock=timeline::Clock::from_stream(plan.source).unwrap();
     for archive in [true,false]{
         plan.archive=archive;
-        let cmd=encode_command(&request,&info,&plan,clock,false,Route::Nvenc,caps,Some(true),plan.video_bps,destination);
+        let cmd=encode_command(&request,&info,&plan,clock,false,Route::Nvenc,caps,Some(true),false,plan.video_bps,destination);
         let arg=|key:&str|cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned());
         assert_eq!(arg("-bf").as_deref(),Some("3"));
         assert_eq!(arg("-b_ref_mode").as_deref(),Some("middle"));
@@ -764,7 +769,7 @@ fn archive_av1_keeps_b_frames_timestamps_and_strict_errors(){
         assert!(cmd.args.iter().any(|a|a=="-copyts"));
         assert!(cmd.args.iter().any(|a|a=="-xerror"));
         let tolerant=EncodeRequest{policy:CompressionPolicy::default(),..request};
-        let cmd2=encode_command(&tolerant,&info,&plan,clock,false,Route::Nvenc,caps,Some(true),plan.video_bps,destination);
+        let cmd2=encode_command(&tolerant,&info,&plan,clock,false,Route::Nvenc,caps,Some(true),false,plan.video_bps,destination);
         assert!(!cmd2.args.iter().any(|a|a=="-xerror"));
         assert!(cmd2.args.windows(2).any(|p|p[0]=="-loglevel"&&p[1]=="warning"));
         assert!(!arg("-vf").unwrap().contains("fps="));

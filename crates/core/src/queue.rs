@@ -21,6 +21,13 @@ use std::{
 
 pub const CAPACITY: usize = 256;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParallelJobs { One, #[default] Two }
+impl ParallelJobs {
+    pub fn from_count(n:i32)->Option<Self>{match n{1=>Some(Self::One),2=>Some(Self::Two),_=>None}}
+    pub fn count(self)->usize{match self{Self::One=>1,Self::Two=>2}}
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Bytes(u64),
@@ -280,12 +287,20 @@ struct State {
     clearing: bool,
     active: Vec<(u32, String)>,
     parallelism: usize,
+    parallel_limit: ParallelJobs,
+    active_split_frame: bool,
     log_sender: Option<mpsc::SyncSender<Arc<Job>>>,
     log_error: Option<String>,
     archive_pending:Option<Vec<Arc<Job>>>,
     warning_pending:Option<(Arc<Job>,PathBuf)>,
     archive_deleting:bool,
     archive_notice:Option<String>,
+}
+
+impl State {
+    fn slots(&self)->usize{self.parallelism.max(1).min(self.parallel_limit.count())}
+    fn can_dispatch(&self)->bool{!self.active_split_frame && self.active.len()<self.slots()}
+    fn split_frame(&self)->bool{self.parallelism>=2 && self.parallel_limit==ParallelJobs::One}
 }
 
 #[derive(Default)]
@@ -455,6 +470,14 @@ impl Queue {
         Ok(())
     }
 
+    /// A saved limit affects subsequent dispatches, never interrupts an active
+    /// encode. A split-frame job retains exclusive use until its worker returns.
+    pub fn set_parallel_limit(&self,limit:ParallelJobs){
+        let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        state.parallel_limit=limit;
+        self.shared.ready.notify_all();
+    }
+
     pub fn snapshot(&self) -> Vec<Arc<Job>> {
         self.snapshot_with_clearing().0
     }
@@ -467,7 +490,7 @@ impl Queue {
     pub fn snapshot_status(&self) -> (Vec<Arc<Job>>, bool, usize) {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         (state.entries.iter().map(|entry| Arc::clone(&entry.view)).collect(),
-            state.clearing, state.parallelism.max(1))
+            state.clearing, state.slots())
     }
 
     pub fn cancel(&self, id: u32) {
@@ -619,7 +642,7 @@ fn read_source_metadata(shared: &Shared, root: Option<&Path>) {
                 state = shared.size_ready.wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let update = Updates { shared, id: view.id };
+        let update = Updates { shared, id: view.id, split_frame:false };
         let bytes = fs::metadata(&view.source).ok().filter(|m| m.is_file()).map(|m| m.len());
         let pending = update.modify(|job| {
             if job.source_size_pending {
@@ -699,6 +722,7 @@ fn cancel_entry(entry: &mut Entry) {
 struct Updates<'a> {
     shared: &'a Shared,
     id: u32,
+    split_frame: bool,
 }
 
 impl Updates<'_> {
@@ -774,7 +798,7 @@ fn review_work(shared:&Shared,mut replace:impl FnMut(&Shared,Arc<Job>,&Path)){
 }
 fn work(shared: &Shared, mut run: impl FnMut(&Job, &AtomicBool, &Updates<'_>)) {
     loop {
-        let (job, cancel) = {
+        let (job, cancel, split_frame) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.closing {
@@ -786,23 +810,26 @@ fn work(shared: &Shared, mut run: impl FnMut(&Job, &AtomicBool, &Updates<'_>)) {
                     continue;
                 }
                 if let Some(index) = state.entries.iter().position(|e| {
-                    !state.archive_deleting && e.view.phase == Phase::Ready && !state.active.iter()
+                    !state.archive_deleting && state.can_dispatch() && e.view.phase == Phase::Ready && !state.active.iter()
                         .any(|(_, name)| *name == output_key(&e.view.source))
                 }) {
                     let entry = &mut state.entries[index];
                     Arc::make_mut(&mut entry.view).phase = Phase::Inspecting;
                     let pair = (Arc::clone(&entry.view), Arc::clone(&entry.cancel));
                     state.active.push((pair.0.id, output_key(&pair.0.source)));
-                    break pair;
+                    let split_frame=state.split_frame();
+                    state.active_split_frame=split_frame;
+                    break (pair.0,pair.1,split_frame);
                 }
                 state = shared.ready.wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(&job, &cancel, &Updates { shared, id: job.id });
+            run(&job, &cancel, &Updates { shared, id: job.id, split_frame });
         }));
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active.retain(|(id, _)| *id != job.id);
+        if split_frame{state.active_split_frame=false;}
         if result.is_err() {
             state.closing = true;
             for entry in &mut state.entries {
@@ -1102,8 +1129,7 @@ fn encode(
         let report = |percent,speed,eta| { update.modify(|job| {
             if job.phase == Phase::Encoding { job.progress_percent = Some(percent);job.speed=Some(speed);job.eta_seconds=eta; }
         }); };
-        let publication=if archive {pipeline::encode_archive_with_progress(&request,detector,cancel,observer,Some(&report),settings.archive_same_name())}
-            else {pipeline::encode_with_progress(&request,detector,cancel,observer,Some(&report))}?;
+        let publication=pipeline::encode_queued_with_progress(&request,detector,cancel,observer,Some(&report),archive,settings.archive_same_name(),update.split_frame)?;
         // One metadata-only read of the saved container, never a frame scan.
         // This is presentation only and cannot turn a saved output into failure.
         match crate::media::probe(&ffprobe, &publication.path, cancel) {
@@ -1453,6 +1479,7 @@ mod tests {
         warning.output=Some(root.join("warning_WARN.mp4"));
         {
             let mut state=shared.state.lock().unwrap();
+            state.parallelism=2;
             for job in [warning,Job::waiting(2,&root.join("a.mp4")),Job::waiting(3,&root.join("b.mp4")),Job::waiting(4,&root.join("c.mp4"))]{
                 state.entries.push(Entry{view:Arc::new(job),cancel:Arc::new(AtomicBool::new(false))});
             }
@@ -1512,12 +1539,62 @@ mod tests {
     }
 
     #[test]
+    fn parallel_limit_drains_active_jobs_and_reserves_split_frame_exclusively(){
+        let (tx,rx)=mpsc::channel();
+        let (release,wait):(Vec<_>,Vec<_>)=(0..5).map(|_|mpsc::channel::<()>()).unzip();
+        let waits:Vec<_>=wait.into_iter().map(Mutex::new).collect();
+        let queue=Queue::spawn(move|shared|{
+            shared.state.lock().unwrap().parallelism=2;
+            thread::scope(|scope|{
+                for _ in 0..2{
+                    let tx=tx.clone();let waits=&waits;
+                    scope.spawn(move||work(shared,|job,_,update|{
+                        tx.send((job.id,update.split_frame)).unwrap();
+                        waits[(job.id-1) as usize].lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                        update.modify(|j|j.phase=Phase::Published);
+                    }));
+                }
+            });
+        }).unwrap();
+        let root=std::env::temp_dir();
+        for i in 0..5{queue.add(&root.join(format!("orca-parallel-{i}.mp4"))).unwrap();}
+        queue.start(settings()).unwrap();
+        let timeout=Duration::from_secs(5);
+        let mut first=[rx.recv_timeout(timeout).unwrap(),rx.recv_timeout(timeout).unwrap()];
+        first.sort();assert_eq!(first,[(1,false),(2,false)]);
+        queue.set_parallel_limit(ParallelJobs::One);
+        assert_eq!(queue.snapshot_status().2,1);
+        release[0].send(()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+        release[1].send(()).unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(),(3,true));
+        queue.set_parallel_limit(ParallelJobs::Two);
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+        release[2].send(()).unwrap();
+        let mut last=[rx.recv_timeout(timeout).unwrap(),rx.recv_timeout(timeout).unwrap()];
+        last.sort();assert_eq!(last,[(4,false),(5,false)]);
+        release[3].send(()).unwrap();release[4].send(()).unwrap();
+        queue.shutdown();
+    }
+
+    #[test]
+    fn parallel_limit_never_exceeds_physical_slots(){
+        let mut state=State{parallelism:1,..State::default()};
+        assert_eq!(state.slots(),1);assert!(!state.split_frame());
+        state.parallel_limit=ParallelJobs::One;
+        assert_eq!(state.slots(),1);assert!(!state.split_frame());
+        assert!(ParallelJobs::from_count(0).is_none());
+        assert!(ParallelJobs::from_count(3).is_none());
+    }
+
+    #[test]
     fn two_workers_cancel_and_clear_only_after_both_return() {
         let (tx, rx) = mpsc::channel();
         let (release_a, wait_a) = mpsc::channel();
         let (release_b, wait_b) = mpsc::channel();
         let waits = [Mutex::new(wait_a), Mutex::new(wait_b)];
         let queue = Queue::spawn(move |shared| {
+            shared.state.lock().unwrap().parallelism=2;
             thread::scope(|scope| {
                 for (i, wait) in waits.iter().enumerate() {
                     let tx = tx.clone();
@@ -1565,7 +1642,7 @@ mod tests {
         for phase in [Phase::Published, Phase::Failed, Phase::Cancelled, Phase::Skipped] {
             let id = queue.add(&source).unwrap();
             assert!(queue.reset(id).is_err());
-            let update = Updates { shared: &queue.shared, id };
+            let update = Updates { shared: &queue.shared, id, split_frame:false };
             update.modify(|job| {
                 job.phase = phase;
                 job.settings = Some(settings());
@@ -1730,7 +1807,7 @@ mod tests {
     fn retry_and_encoder_error_keep_diagnostic() {
         let queue = Queue::spawn(|shared| work(shared, |_, _, _| unreachable!())).unwrap();
         let id = queue.add(&std::env::temp_dir().join("test.mp4")).unwrap();
-        let update = Updates { shared: &queue.shared, id };
+        let update = Updates { shared: &queue.shared, id, split_frame:false };
         let error = format!("{}\nactual encoder error", "x".repeat(500));
         update.modify(|job| {
             job.settings = Some(settings());

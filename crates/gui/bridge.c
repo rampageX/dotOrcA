@@ -58,7 +58,8 @@ extern int32_t orca_get_nvenc(int32_t codec,orca_nvenc *out,int32_t defaults);
 extern int32_t orca_set_nvenc(const orca_nvenc *profiles,size_t count);
 extern int32_t orca_get_archive(int32_t *mode,int32_t *same_name);
 extern int32_t orca_get_retain_review(void);
-extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy,int32_t archive_mode,const char *archive_path,size_t archive_len,int32_t same_name,int32_t retain_review);
+extern int32_t orca_get_parallel_jobs(void);
+extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy,int32_t archive_mode,const char *archive_path,size_t archive_len,int32_t same_name,int32_t retain_review,int32_t parallel_jobs);
 #define DIR_CAP 131072
 #define ORCA_ADVANCED 0x1ff0
 #define ORCA_CLIPBOARD 0x1fe0
@@ -114,7 +115,7 @@ typedef struct {
     char nvenc_limit[3][12];
     orca_policy policy;
     char output_dir[DIR_CAP],tools_dir[DIR_CAP],archive_dir[DIR_CAP];
-    int32_t archive_mode,archive_same_name,retain_review;
+    int32_t archive_mode,archive_same_name,retain_review,parallel_index;
     WNDPROC old_proc;
     ITaskbarList3 *taskbar;
     UINT taskbar_created_msg;
@@ -603,6 +604,7 @@ static int open_advanced(window_state *w) {
     orca_get_directory(2,w->archive_dir,sizeof(w->archive_dir));
     orca_get_archive(&w->archive_mode,&w->archive_same_name);
     w->retain_review=orca_get_retain_review()==1;
+    w->parallel_index=orca_get_parallel_jobs()==1?0:1;
     w->advanced_error=0;
     orca_placement saved;
     cui_window_placement placement={0};
@@ -900,6 +902,9 @@ static void advanced_frame(cui_ctx *ui,void *user){
             }
             cui_separator(ui);
             cui_text(ui,orca_label(L_POLICY_GROUP),.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
+            const char *parallel_choices[]={"1","2"};
+            cui_select(ui,"parallel-jobs",parallel_choices,2,&window->parallel_index,.label=orca_label(L_PARALLEL_JOBS),.width=CUI_FILL);
+            cui_secondary(ui,orca_label(L_PARALLEL_HELP));
             cui_row(ui,.width=CUI_FILL,.gap=12) {
                 cui_input(ui,"video-budget",window->policy.budget,sizeof(window->policy.budget),
                     .label=orca_label(L_VIDEO_BUDGET),.suffix="%",.width=CUI_FILL);
@@ -945,13 +950,13 @@ static void advanced_frame(cui_ctx *ui,void *user){
                 if(cui_button(ui,orca_label(L_DEFAULTS))) {
                     orca_get_policy(&window->policy,1);
                     window->output_dir[0]=0;window->tools_dir[0]=0;window->archive_dir[0]=0;
-                    window->archive_mode=1;window->archive_same_name=0;window->retain_review=1;
+                    window->archive_mode=1;window->archive_same_name=0;window->retain_review=1;window->parallel_index=1;
                     window->advanced_error=0;
                     cui_request_redraw(ui);
                 }
                 if(cui_button(ui,orca_label(L_CANCEL)))cui_app_quit(window->advanced_app);
                 if(cui_button(ui,orca_label(L_SAVE),.variant=CUI_BUTTON_PRIMARY)) {
-                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy,window->archive_mode,window->archive_dir,strlen(window->archive_dir),window->archive_same_name,window->retain_review);
+                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy,window->archive_mode,window->archive_dir,strlen(window->archive_dir),window->archive_same_name,window->retain_review,window->parallel_index+1);
                     if(result==1){cui_request_redraw(cui_app_ui(window->main_app));cui_app_quit(window->advanced_app);}
                     else window->advanced_error=result==2?2:result==3?3:1;
                 }
@@ -1545,13 +1550,15 @@ int orca_cui_self_test(void) {
     result=24;
     window.archive_mode=2;
     window.archive_same_name=1;
+    int committed_parallel=orca_get_parallel_jobs();
+    window.parallel_index=committed_parallel==1?1:0;
     SendMessageW(shell_hwnd,WM_SYSCOMMAND,ORCA_ADVANCED,0);
     tick_advanced(&window);
-    if(!window.advanced_app||cui_app_native_window(window.advanced_app)!=settings_hwnd||window.archive_mode!=2||window.archive_same_name!=1)goto done;
+    if(!window.advanced_app||cui_app_native_window(window.advanced_app)!=settings_hwnd||window.archive_mode!=2||window.archive_same_name!=1||window.parallel_index!=(committed_parallel==1?1:0))goto done;
     int32_t committed_mode=0,committed_same=0;
     if(orca_get_archive(&committed_mode,&committed_same)!=1)goto done;
     close_advanced(&window);
-    if(!open_advanced(&window)||window.archive_mode!=committed_mode||window.archive_same_name!=committed_same)goto done;
+    if(!open_advanced(&window)||window.archive_mode!=committed_mode||window.archive_same_name!=committed_same||window.parallel_index!=committed_parallel-1)goto done;
     tick_advanced(&window);
     close_advanced(&window);
     result = 27;

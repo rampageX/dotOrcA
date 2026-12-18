@@ -359,6 +359,7 @@ fn encode_command(
     route: Route,
     nvenc_caps: Option<NvencCaps>,
     nvdec_supported: Option<bool>,
+    split_frame: bool,
     rate: u64,
     path: &Path,
 ) -> Request {
@@ -443,6 +444,9 @@ fn encode_command(
             };
         }
         Route::Qsv => {}
+    }
+    if split_frame && route==Route::Nvenc && matches!(plan.codec,Codec::Av1|Codec::Hevc){
+        cmd=cmd.args(["-split_encode_mode:v:0","2"]);
     }
     if plan.codec==Codec::Hevc && plan.output_depth()==Some(10){cmd=cmd.args(["-profile:v","main10"]);}
     for (option, value) in [
@@ -643,6 +647,12 @@ fn hybrid_supported(ffmpeg:&Path,cancel:&AtomicBool)->bool{
     process::run(&cmd,cancel).is_ok_and(|o|o.status.success()&&
         (String::from_utf8_lossy(&o.stdout.bytes).contains("hybrid_fragmented")||String::from_utf8_lossy(&o.stderr.bytes).contains("hybrid_fragmented")))
 }
+fn split_frame_supported(ffmpeg:&Path,encoder:&str,cancel:&AtomicBool)->bool{
+    let cmd=Request::new(ffmpeg).args(["-hide_banner","-h",&format!("encoder={encoder}")]);
+    process::run(&cmd,cancel).is_ok_and(|o|o.stop==Stop::Exited&&o.status.success()&&
+        [&o.stdout.bytes,&o.stderr.bytes].iter().any(|bytes|
+            String::from_utf8_lossy(bytes).lines().any(|l|l.split_whitespace().next()==Some("-split_encode_mode"))))
+}
 fn validate_output(request:&EncodeRequest<'_>,source:&MediaInfo,plan:&Plan<'_>,path:&Path,cancel:&AtomicBool)->Result<(),String>{
     let info=media::probe(request.ffprobe,path,cancel).map_err(|e|format!("FFprobe: {e}"))?;
     crate::archive::output_issue(source,&info,plan).map_or(Ok(()),Err)
@@ -676,7 +686,7 @@ pub fn encode(
     cancel: &AtomicBool,
     observe: impl FnMut(Event<'_>),
 ) -> Result<Published, Error> {
-    encode_inner(request, detector, cancel, observe, None, false,false)
+    encode_inner(request, detector, cancel, observe, None, false,false,false)
 }
 
 /// Reports measured progress in the current encoding pass.
@@ -687,14 +697,14 @@ pub fn encode_with_progress(
     observe: impl FnMut(Event<'_>),
     progress: Option<&(dyn Fn(u8,f64,Option<u64>) + Sync)>,
 ) -> Result<Published, Error> {
-    encode_inner(request, detector, cancel, observe, progress, false,false)
+    encode_inner(request, detector, cancel, observe, progress, false,false,false)
 }
 
-pub(crate) fn encode_archive_with_progress(
+pub(crate) fn encode_queued_with_progress(
     request:&EncodeRequest<'_>,detector:&mut Detector,cancel:&AtomicBool,
-    observe:impl FnMut(Event<'_>),progress:Option<&(dyn Fn(u8,f64,Option<u64>)+Sync)>,same_name:bool,
+    observe:impl FnMut(Event<'_>),progress:Option<&(dyn Fn(u8,f64,Option<u64>)+Sync)>,archive:bool,same_name:bool,split_frame:bool,
 )->Result<Published,Error>{
-    encode_inner(request,detector,cancel,observe,progress,true,same_name)
+    encode_inner(request,detector,cancel,observe,progress,archive,same_name,split_frame)
 }
 
 // Only a successful nonempty first pass may bypass the size ceiling.
@@ -710,6 +720,7 @@ fn encode_inner(
     progress: Option<&(dyn Fn(u8,f64,Option<u64>) + Sync)>,
     archive: bool,
     same_name:bool,
+    split_frame:bool,
 ) -> Result<Published, Error> {
     let start = Instant::now();
     check_cancel(cancel)?;
@@ -797,6 +808,17 @@ fn encode_inner(
         return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::NvencNo10Bit)));
     }
     observe(Event::NvencOptions{caps:nvenc_caps,enabled:route==Route::Nvenc});
+    // SFE is requested only when the scheduler reserves both physical engines.
+    // Older FFmpeg builds lacking the option keep single-job encoding.
+    let split_frame=split_frame && route==Route::Nvenc && matches!(plan.codec,Codec::Av1|Codec::Hevc)
+        && crate::hardware::queue_parallelism(&hardware.inventory)>=2;
+    let split_frame=if split_frame {
+        let supported=split_frame_supported(request.ffmpeg,route.encoder(plan.codec),cancel);
+        check_cancel(cancel)?;
+        observe(Event::Diagnostic(if supported{"NVENC SFE requested: -split_encode_mode:v:0 2"}
+            else{"NVENC SFE unavailable in this FFmpeg; single task retained"}));
+        supported
+    }else{false};
     let nvdec_supported=if route==Route::Nvenc {detector.nvdec_support(&hardware,plan.source)}else{None};
     let filter=if route==Route::Nvenc {nvenc_video_filter(&plan,clock,interlaced,nvdec_supported)}
         else {video_filter(&plan,interlaced,cpu_output_format(&plan,route))};
@@ -825,7 +847,7 @@ fn encode_inner(
             video_bps: rate,
         });
         let mut command = encode_command(
-            request, &source, &plan, clock, interlaced, route, nvenc_caps, nvdec_supported, rate, &output,
+            request, &source, &plan, clock, interlaced, route, nvenc_caps, nvdec_supported, split_frame, rate, &output,
         );
         let encoder = route.encoder(plan.codec);
         if hybrid{

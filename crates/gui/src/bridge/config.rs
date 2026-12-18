@@ -2,6 +2,7 @@
 //! Existing callback contracts remain unchanged; legacy text is translated
 //! at this boundary only, not written to individual files.
 use serde_json::{json, Map, Value};
+use orca_core::queue::ParallelJobs;
 use std::{fs, io, path::Path};
 
 const DOCUMENT: &str = "settings.json";
@@ -246,9 +247,9 @@ pub(super) fn save_advanced(root:&Path,dirs:&str,p:CompressionPolicy)->io::Resul
 }
 #[cfg(test)]
 pub(super) fn save_advanced_with_archive(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions)->io::Result<()> {
-    save_advanced_options(root,dirs,p,a,retain_review(root)?)
+    save_advanced_options(root,dirs,p,a,retain_review(root)?,parallel_jobs(root)?)
 }
-pub(super) fn save_advanced_options(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions,retain:bool)->io::Result<()> {
+pub(super) fn save_advanced_options(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions,retain:bool,limit:ParallelJobs)->io::Result<()> {
     if !p.valid(){return Err(invalid("compression policy"));}
     let mut doc=document(root)?;
     doc.insert("directories".into(),from_legacy("directories.txt",dirs)?);
@@ -260,11 +261,19 @@ pub(super) fn save_advanced_options(root:&Path,dirs:&str,p:CompressionPolicy,a:&
     doc.insert("skip_recoverable_errors".into(),json!(p.skip_recoverable_errors));
     doc.insert("archive".into(),json!({"directory":a.mode(),"custom":a.custom.as_deref().map(|p|p.to_string_lossy()).unwrap_or_default(),"same_name":a.same_name}));
     doc.insert("retain_review_tasks".into(),json!(retain));
+    doc.insert("parallel_jobs".into(),json!(limit.count()));
     write_document(root,&doc)
 }
 
 const REVIEW:&str="retained-tasks.json";
 const REVIEW_LIMIT:u64=128*1024*1024;
+pub(super) fn parallel_jobs(root:&Path)->io::Result<ParallelJobs>{
+    match document(root)?.get("parallel_jobs"){
+        None=>Ok(ParallelJobs::default()),
+        Some(v)=>v.as_i64().and_then(|n|i32::try_from(n).ok()).and_then(ParallelJobs::from_count)
+            .ok_or_else(||invalid("parallel_jobs"))
+    }
+}
 pub(super) fn retain_review(root:&Path)->io::Result<bool>{
     match document(root)?.get("retain_review_tasks"){
         None=>Ok(true),Some(v)=>v.as_bool().ok_or_else(||invalid("retain_review_tasks"))
@@ -294,6 +303,7 @@ mod tests {
         let _=fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         assert!(retain_review(&root).unwrap());
+        assert_eq!(parallel_jobs(&root).unwrap(),ParallelJobs::Two);
         assert!(read_review(&root).unwrap().is_none());
         let raw=r#"{"version":1,"tasks":[{"source":"中文 🎬"}]}"#;
         save_review(&root,raw).unwrap();
@@ -301,10 +311,12 @@ mod tests {
         let next=r#"{"version":1,"tasks":[{"source":"next"}]}"#;
         save_review(&root,next).unwrap();
         assert_eq!(read_review(&root).unwrap().as_deref(),Some(next.as_bytes()));
-        save_advanced_options(&root,"\n\n",CompressionPolicy::default(),&super::super::ArchiveOptions::default(),false).unwrap();
+        save_advanced_options(&root,"\n\n",CompressionPolicy::default(),&super::super::ArchiveOptions::default(),false,ParallelJobs::One).unwrap();
         assert!(!retain_review(&root).unwrap());
+        assert_eq!(parallel_jobs(&root).unwrap(),ParallelJobs::One);
         save(&root,LANGUAGE,"zh-CN\n").unwrap();
         assert!(!retain_review(&root).unwrap());
+        assert_eq!(parallel_jobs(&root).unwrap(),ParallelJobs::One);
         clear_review(&root).unwrap();
         clear_review(&root).unwrap();
         assert!(read_review(&root).unwrap().is_none());

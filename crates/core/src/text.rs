@@ -312,6 +312,8 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"Middle",c"Middle"),
     (c"Settings apply to new starts only. Unsupported optional features are limited by GPU capabilities. The optional VBR ceiling can lower the target bitrate; capacity and archive safety rules still apply.",c"仅对新启动的任务生效。不支持的可选功能受显卡能力限制。VBR 码率上限可降低目标码率，容量及存档安全规则不变。"),
     (c"Invalid encoding options or bitrate ceiling (1–10000 Mbps).",c"编码参数或码率上限无效（1–10000 Mbps）。"),
+    (c"Parallel jobs",c"并行任务数"),
+    (c"1: request dual-engine SFE for supported AV1/HEVC NVENC. 2: original hardware-limited parallelism. Running jobs finish normally.",c"1：支持时 AV1/HEVC NVENC 使用双核 SFE。2：保持原硬件并行限制。正在运行的任务正常完成。"),
 ];
 pub fn label(lang: Language, id: u32) -> &'static CStr { let pair = LABELS.get(id as usize).copied().unwrap_or((c"", c"")); if lang == Language::Zh { pair.1 } else { pair.0 } }
 pub fn literal(lang: Language, key: Msg) -> &'static str { let p = MESSAGES[key as usize]; if lang == Language::Zh { p.1 } else { p.0 } }
