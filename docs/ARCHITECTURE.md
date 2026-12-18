@@ -47,3 +47,5 @@ NVENC 时间戳兼容：CUDA 滤镜末端使用与编码器相同的时基，set
 并行上限：硬件槽数与已保存 parallel_jobs 取较小值；新调度即时读取上限，已运行任务继续。双引擎 SFE 请求按派发冻结，在单任务占用期间不调度第二项，直到编码线程返回。编码器帮助确认 FFmpeg 可识别该选项；实际 SFE 由驱动控制。
 
 普通模式输出：settings.json output_directory_mode 与 directories.output 保存全局选择和自定义路径；缺失模式按旧路径推导。Start 时将全局选择冻结到 Paths（output_source 或 output），存档自定义/源目录优先于全局，存档 Global 继承全局。
+
+普通同名输出：normal_same_name 与存档开关独立，Settings 冻结；Plan.preserve_metadata 与 archive 码率决策分离。两种模式复用同名发布事务；普通模式仍以原容量规则（含明确允许的长片超量）决定是否可发布，额外硬门槛为非空且更小、验证和身份凭据。普通警告的人工确认仅持有原始身份时允许，重建普通容量 plan。

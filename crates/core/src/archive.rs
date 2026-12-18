@@ -143,7 +143,7 @@ pub(crate) fn output_issue(input:&MediaInfo,output:&MediaInfo,plan:&Plan<'_>)->O
     }
     let subs=input.streams.iter().filter(|s|s.kind.as_deref()==Some("subtitle")&&subtitle(s)).count();
     if subs!=count(output,"subtitle"){return Some(format!("Subtitle track count: expected {subs}, actual {}",count(output,"subtitle")));}
-    if plan.archive{
+    if plan.archive||plan.preserve_metadata{
         let covers=|m:&MediaInfo|m.streams.iter().filter(|s|s.attached_picture).map(|s|(s.codec.clone(),s.width,s.height)).collect::<Vec<_>>();
         if covers(input)!=covers(output){return Some("Attached cover mismatch (count, codec or dimensions)".into());}
         if chapters(input)!=chapters(output){return Some(format!("Chapter count: expected {}, actual {}",chapters(input),chapters(output)));}

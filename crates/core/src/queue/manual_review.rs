@@ -10,7 +10,7 @@ fn target(source:&Path,output:&Path)->io::Result<PathBuf>{
     }else{Ok(source.with_extension(ext))}
 }
 fn checked_pair(job:&Job,ffprobe:&Path)->io::Result<(PathBuf,PathBuf,PathBuf,Receipt)>{
-    if !job.warning_replace_ready(){return Err(invalid("Not a warning archive candidate"));}
+    if !job.warning_replace_ready(){return Err(invalid("Not an eligible warning replacement"));}
     let source=fs::canonicalize(&job.source)?;
     let output=fs::canonicalize(job.output.as_ref().ok_or_else(||invalid("No output"))?)?;
     let planned=job.destination.as_ref().ok_or_else(||invalid("No planned destination"))?;
@@ -36,9 +36,17 @@ fn checked_pair(job:&Job,ffprobe:&Path)->io::Result<(PathBuf,PathBuf,PathBuf,Rec
             return Err(invalid("Legacy review metadata differs or is missing; keep both files"));
         }
     }
-    let settings=job.settings.ok_or_else(||invalid("Missing archive settings"))?;
-    let plan=crate::budget::archive_plan(&src,settings.max_long_edge(),settings.frame_limit())
-        .map_err(|e|invalid(&format!("Archive plan: {e:?}")))?;
+    let settings=job.settings.ok_or_else(||invalid("Missing replacement settings"))?;
+    let mut plan=if settings.target()==Target::Archive{
+        crate::budget::archive_plan(&src,settings.max_long_edge(),settings.frame_limit())
+    }else{
+        if !settings.normal_same_name()||job.review_receipt.is_none()||archive::unsupported_tracks(&src).next().is_some(){
+            return Err(invalid("Normal same-name replacement is not verified"));
+        }
+        // Rebuild the original capacity plan, not the archive BPP plan.
+        crate::budget::plan_with_fps(&src,settings.limit_bytes(receipt.source.length),settings.codec(),settings.max_long_edge(),settings.policy.allow_bpp_downscale,settings.frame_limit())
+    }.map_err(|e|invalid(&format!("Replacement plan: {e:?}")))?;
+    plan.preserve_metadata=settings.normal_same_name();
     if let Some(issue)=archive::output_issue(&src,&out,&plan){return Err(invalid(&issue));}
     if archive::stamp(&source)?!=receipt.source||archive::stamp(&output)?!=receipt.output{
         return Err(invalid("Source or output changed during validation"));
@@ -245,6 +253,13 @@ mod tests{
         j.phase=Phase::Published;j.recovered_errors=true;j.settings=Some(Settings::archive(1920).unwrap());
         j.output=Some(root.join("a_WARN.mp4"));j.source_bytes=Some(100);j.bytes=Some(50);
         assert!(j.warning_replace_ready()&&!j.archive_delete_ready());
+        j.settings=Some(Settings::percentage(50,crate::budget::Codec::Hevc,1920).unwrap().with_normal_same_name(true));
+        assert!(!j.warning_replace_ready());
+        let stamp=|index,length|archive::Stamp{volume:1,index,length,created:1,modified:1};
+        j.review_receipt=Some(Receipt{source:stamp(1,100),output:stamp(2,50)});
+        assert!(j.warning_replace_ready()&&!j.archive_delete_ready());
+        j.settings=Some(Settings::percentage(50,crate::budget::Codec::Hevc,1920).unwrap());
+        assert!(!j.warning_replace_ready());
         j.phase=Phase::Failed;assert!(!j.warning_replace_ready());
     }
 }

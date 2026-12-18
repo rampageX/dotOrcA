@@ -248,9 +248,9 @@ pub(super) fn save_advanced(root:&Path,dirs:&str,p:CompressionPolicy)->io::Resul
 }
 #[cfg(test)]
 pub(super) fn save_advanced_with_archive(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions)->io::Result<()> {
-    save_advanced_options(root,dirs,p,a,retain_review(root)?,parallel_jobs(root)?,output_mode(root)?)
+    save_advanced_options(root,dirs,p,a,retain_review(root)?,parallel_jobs(root)?,output_mode(root)?,normal_same_name(root)?)
 }
-pub(super) fn save_advanced_options(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions,retain:bool,limit:ParallelJobs,mode:OutputMode)->io::Result<()> {
+pub(super) fn save_advanced_options(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions,retain:bool,limit:ParallelJobs,mode:OutputMode,normal_same_name:bool)->io::Result<()> {
     if !p.valid(){return Err(invalid("compression policy"));}
     let mut doc=document(root)?;
     let directories=from_legacy("directories.txt",dirs)?;
@@ -259,6 +259,7 @@ pub(super) fn save_advanced_options(root:&Path,dirs:&str,p:CompressionPolicy,a:&
     }
     doc.insert("directories".into(),directories);
     doc.insert("output_directory_mode".into(),json!(mode as i32));
+    doc.insert("normal_same_name".into(),json!(normal_same_name));
     doc.insert("retry_limit_minutes".into(),json!(p.retry_limit_minutes));
     doc.insert("video_budget_percent".into(),json!(p.video_budget_percent));
     doc.insert("peak_percent".into(),json!(p.peak_percent));
@@ -273,6 +274,11 @@ pub(super) fn save_advanced_options(root:&Path,dirs:&str,p:CompressionPolicy,a:&
 
 const REVIEW:&str="retained-tasks.json";
 const REVIEW_LIMIT:u64=128*1024*1024;
+pub(super) fn normal_same_name(root:&Path)->io::Result<bool>{
+    match document(root)?.get("normal_same_name"){
+        None=>Ok(false),Some(v)=>v.as_bool().ok_or_else(||invalid("normal_same_name"))
+    }
+}
 pub(super) fn output_mode(root:&Path)->io::Result<OutputMode>{
     let doc=document(root)?;
     let custom=doc.get("directories").and_then(|d|d.get("output")).and_then(Value::as_str)
@@ -327,7 +333,7 @@ mod tests {
         let next=r#"{"version":1,"tasks":[{"source":"next"}]}"#;
         save_review(&root,next).unwrap();
         assert_eq!(read_review(&root).unwrap().as_deref(),Some(next.as_bytes()));
-        save_advanced_options(&root,"\n\n",CompressionPolicy::default(),&super::super::ArchiveOptions::default(),false,ParallelJobs::One,OutputMode::Portable).unwrap();
+        save_advanced_options(&root,"\n\n",CompressionPolicy::default(),&super::super::ArchiveOptions::default(),false,ParallelJobs::One,OutputMode::Portable,false).unwrap();
         assert!(!retain_review(&root).unwrap());
         assert_eq!(parallel_jobs(&root).unwrap(),ParallelJobs::One);
         save(&root,LANGUAGE,"zh-CN\n").unwrap();
@@ -383,19 +389,22 @@ mod tests {
         let archive_custom=dir.join("存档");
         let dirs=format!("{}\n\n",custom.display());
         assert_eq!(output_mode(&dir).unwrap(),OutputMode::Portable);
+        assert!(!normal_same_name(&dir).unwrap());
         save(&dir,"directories.txt",&dirs).unwrap();
         assert_eq!(output_mode(&dir).unwrap(),OutputMode::Custom);
         let a=super::super::ArchiveOptions::parse(2,archive_custom.to_str().unwrap(),1).unwrap();
         for mode in [OutputMode::Source,OutputMode::Portable,OutputMode::Custom]{
-            save_advanced_options(&dir,&dirs,CompressionPolicy::default(),&a,true,ParallelJobs::One,mode).unwrap();
+            save_advanced_options(&dir,&dirs,CompressionPolicy::default(),&a,true,ParallelJobs::One,mode,mode==OutputMode::Source).unwrap();
             assert_eq!(output_mode(&dir).unwrap(),mode);
+            assert_eq!(normal_same_name(&dir).unwrap(),mode==OutputMode::Source);
             assert_eq!(archive(&dir).unwrap(),a);
             assert_eq!(read(&dir,"directories.txt").unwrap().as_deref(),Some(dirs.as_str()));
             save(&dir,LANGUAGE,"zh-CN\n").unwrap();
             assert_eq!(output_mode(&dir).unwrap(),mode);
+            assert_eq!(normal_same_name(&dir).unwrap(),mode==OutputMode::Source);
         }
         let old=fs::read_to_string(dir.join(DOCUMENT)).unwrap();
-        assert!(save_advanced_options(&dir,"\n\n",CompressionPolicy::default(),&a,true,ParallelJobs::One,OutputMode::Custom).is_err());
+        assert!(save_advanced_options(&dir,"\n\n",CompressionPolicy::default(),&a,true,ParallelJobs::One,OutputMode::Custom,true).is_err());
         assert_eq!(fs::read_to_string(dir.join(DOCUMENT)).unwrap(),old);
         fs::remove_dir_all(dir).unwrap();
     }

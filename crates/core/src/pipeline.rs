@@ -377,7 +377,7 @@ fn encode_command(
     // QT chapter packets inherit movie_timescale on affected FFmpeg builds.
     // Long chapters overflow signed 32-bit packet durations at MHz clocks.
     // Keep video/encoder clocks intact; only the movie/chapters use 1 ms.
-    let movie_timescale = if plan.archive&&source.raw["chapters"].as_array().is_some_and(|a|!a.is_empty()){1000}else{clock.movie_timescale()}.to_string();
+    let movie_timescale = if (plan.archive||plan.preserve_metadata)&&source.raw["chapters"].as_array().is_some_and(|a|!a.is_empty()){1000}else{clock.movie_timescale()}.to_string();
     let mut cmd = Request::new(request.ffmpeg)
         .args([
             "-hide_banner",
@@ -503,7 +503,7 @@ fn encode_command(
         }
     }
     let mkv=path.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case("mkv"));
-    if plan.archive&&!mkv{
+    if (plan.archive||plan.preserve_metadata)&&!mkv{
         if let Some(cover)=source.streams.iter().find(|s|crate::archive::cover(s)){
             // All video encoder, filter and bitstream options must target
             // the movie only, never the copied single-packet cover.
@@ -536,14 +536,14 @@ fn encode_command(
     }else{
         cmd=cmd.args(["-c:s","mov_text"]);
         if budget::short_video(plan.duration_us){cmd=cmd.args(["-movflags","+faststart"]);}
-        if plan.codec==Codec::Hevc{cmd=cmd.args(["-tag:v","hvc1"]);}
+        if plan.codec==Codec::Hevc{cmd=cmd.args([if plan.preserve_metadata{"-tag:v:0"}else{"-tag:v"},"hvc1"]);}
     }
     cmd = cmd
         .args([
             "-map_metadata",
-            if plan.archive {"0"}else{"-1"},
+            if plan.archive||plan.preserve_metadata {"0"}else{"-1"},
             "-map_chapters",
-            if plan.archive {"0"}else{"-1"},
+            if plan.archive||plan.preserve_metadata {"0"}else{"-1"},
             "-avoid_negative_ts","disabled",
         ]);
     if !mkv{cmd=cmd.args(["-video_track_timescale",&timescale,"-movie_timescale",&movie_timescale,"-use_editlist","1"]);}
@@ -727,15 +727,21 @@ fn encode_inner(
     if !request.policy.valid() {return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::InvalidPolicy)));}
     let source_path = fs::canonicalize(request.source).map_err(|e| io_error(e, cancel))?;
     let source_meta = fs::metadata(&source_path).map_err(|e| io_error(e, cancel))?;
-    let source_stamp=if archive {crate::archive::stamp(&source_path).ok()}else{None};
+    let source_stamp=if archive||same_name {crate::archive::stamp(&source_path).ok()}else{None};
     let source =
         media::probe(request.ffprobe, &source_path, cancel).map_err(|e| io_error(e, cancel))?;
     observe(Event::Source(&source));
-    let plan=if archive {
+    let mut plan=if archive {
         if let Some(reason)=crate::archive::skip_reason(&source,request.max_long_edge,request.frame_limit).map_err(Error::Budget)?{return Err(Error::ArchiveSkipped(reason));}
         budget::archive_plan(&source,request.max_long_edge,request.frame_limit)
     } else {budget::plan_with_fps(&source,request.limit_bytes,request.codec,request.max_long_edge,
         request.policy.allow_bpp_downscale,request.frame_limit)}.map_err(Error::Budget)?;
+    if same_name&&!archive{
+        if crate::archive::unsupported_tracks(&source).next().is_some(){
+            return Err(Error::ArchiveSkipped(crate::text::en(crate::text::Msg::ArchiveExtraStreams)));
+        }
+        plan.preserve_metadata=true;
+    }
     observe(Event::Plan(&plan));
     if plan.source.hdr == Hdr::DolbyVision || timeline::dynamic_hdr(&plan.source.raw.to_string()) {
         return Err(Error::UnsupportedDynamicHdr);
@@ -763,7 +769,7 @@ fn encode_inner(
         if !destination.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case(ext)){destination.set_extension(ext);}
     }
     observe(Event::Destination(&destination));
-    let in_place=archive&&same_name&&crate::archive::same_path(&source_path,&destination);
+    let in_place=same_name&&crate::archive::same_path(&source_path,&destination);
     if !in_place{check_destination(&destination)?;}
     if same_name&&(source_stamp.is_none()||crate::archive::stamp(request.source).ok()!=source_stamp){return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::ArchiveNoReceipt)));}
     unchanged(&source.path, &source_meta, cancel)?;
@@ -827,7 +833,7 @@ fn encode_inner(
     let ext=destination.extension().and_then(|e|e.to_str()).ok_or(Error::InvalidDestination)?;
     let staged=stage.0.join(format!("encoded.{}",ext.to_ascii_lowercase()));
     let repaired=stage.0.join(format!("repaired.{}",ext.to_ascii_lowercase()));
-    let attached_cover=plan.archive&&source.streams.iter().any(crate::archive::cover);
+    let attached_cover=(plan.archive||plan.preserve_metadata)&&source.streams.iter().any(crate::archive::cover);
     // FFmpeg hybrid fragmentation can emit a phantom video track for
     // attached_pic; ordinary MP4 preserves the cover without that risk.
     let hybrid=ext.eq_ignore_ascii_case("mp4")&&!attached_cover&&!budget::short_video(plan.duration_us)&&hybrid_supported(request.ffmpeg,cancel);
@@ -883,19 +889,19 @@ fn encode_inner(
                 observe(Event::RecoverableDiagnostic(&detail));
                 recovered_errors=true;
             }
-            Ok(Some(detail)) if archive=>return Err(Error::Process(detail)),
+            Ok(Some(detail)) if archive||same_name=>return Err(Error::Process(detail)),
             _=>{}
         }
         observe(Event::Validating);
         let mut bytes=fs::metadata(&output).map_err(|e|io_error(e,cancel))?.len();
         if bytes==0{return Err(Error::Process(crate::text::en(crate::text::Msg::EmptyOutput).into()));}
-        if archive||recovered_errors{
+        if archive||same_name||recovered_errors{
             if let Err(issue)=validate_output(request,&source,&plan,&output,cancel){
                 observe(Event::Diagnostic(&format!("Output validation: {issue}")));
                 check_cancel(cancel)?;
                 // Preserve the encoded original even if stream-copy or its
                 // validation fails. Never invoke another encoder for repair.
-                let original_chapters=archive&&source.raw["chapters"].as_array().is_some_and(|a|!a.is_empty());
+                let original_chapters=(archive||same_name)&&source.raw["chapters"].as_array().is_some_and(|a|!a.is_empty());
                 observe(Event::Repairing);
                 match remux(request,&output,&repaired,cancel,original_chapters){
                     Ok(())=>{observe(Event::Validating);match validate_output(request,&source,&plan,&repaired,cancel){
@@ -917,47 +923,30 @@ fn encode_inner(
             check_destination(&warn)?;
             warn
         }else{destination.clone()};
-        if archive {
-            if bytes>=source_meta.len(){return Err(Error::ArchiveSkipped(crate::text::en(crate::text::Msg::ArchiveNoGain)));}
+        let overage_allowed=!archive&&accept_oversize(plan.duration_us,request.policy.retry_limit_minutes,reencodes,bytes,plan.limit_bytes);
+        if archive||budget::fits(plan.limit_bytes, Some(bytes))||overage_allowed{
+            if (archive||same_name)&&bytes>=source_meta.len(){return Err(Error::ArchiveSkipped(crate::text::en(crate::text::Msg::ArchiveNoGain)));}
             unchanged(&source.path,&source_meta,cancel)?;
-            let current=crate::archive::stamp(&source_path).ok();
-            if source_stamp.is_some()&&current!=source_stamp{return Err(Error::SourceChanged);}
+            if source_stamp.is_some()&&crate::archive::stamp(&source_path).ok()!=source_stamp{return Err(Error::SourceChanged);}
             let archive_receipt=source_stamp.filter(|_|!recovered_errors).filter(|s|crate::archive::stamp(request.source).ok()==Some(*s))
-                .zip(crate::archive::stamp(&output).ok()).map(|(source,output)|crate::archive::Receipt{source,output});
+                .and_then(|source|crate::archive::stamp(&output).ok().map(|output|crate::archive::Receipt{source,output}));
             if same_name&&!recovered_errors{
                 let receipt=archive_receipt.ok_or(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::ArchiveNoReceipt)))?;
                 File::options().write(true).open(&output).and_then(|f|f.sync_all()).map_err(|e|io_error(e,cancel))?;
                 check_cancel(cancel)?;
                 let outcome=crate::archive::commit_same_name(&source_path,&output,&destination,receipt,in_place).map_err(Error::Io)?;
+                if overage_allowed{observe(Event::OversizeAccepted{measured:bytes,limit:plan.limit_bytes,minutes:request.policy.retry_limit_minutes});}
                 return Ok(Published{path:destination,bytes,route,selection:decision.selection,
                     video_bps:rate,elapsed:start.elapsed(),
-                    archive_receipt:if outcome.original_deleted||outcome.original_replaced{None}else{Some(receipt)},
+                    archive_receipt:if archive&&!outcome.original_deleted&&!outcome.original_replaced{Some(receipt)}else{None},
                     archive_original_deleted:outcome.original_deleted,archive_original_replaced:outcome.original_replaced,archive_warning:outcome.warning,recovered_errors:false,review_receipt:None});
             }
             publish(&output,&final_destination,cancel)?;
-            let review_receipt=if recovered_errors{source_stamp.zip(crate::archive::stamp(&final_destination).ok()).map(|(source,output)|crate::archive::Receipt{source,output})}else{None};
+            if overage_allowed{observe(Event::OversizeAccepted{measured:bytes,limit:plan.limit_bytes,minutes:request.policy.retry_limit_minutes});}
+            let review_receipt=if recovered_errors{source_stamp.and_then(|source|crate::archive::stamp(&final_destination).ok().map(|output|crate::archive::Receipt{source,output}))}else{None};
             return Ok(Published{path:final_destination,bytes,route,selection:decision.selection,
-                video_bps:rate,elapsed:start.elapsed(),archive_receipt,
+                video_bps:rate,elapsed:start.elapsed(),archive_receipt:if archive{archive_receipt}else{None},
                 archive_original_deleted:false,archive_original_replaced:false,archive_warning:None,recovered_errors,review_receipt});
-        }
-        let overage_allowed=accept_oversize(plan.duration_us,request.policy.retry_limit_minutes,reencodes,bytes,plan.limit_bytes);
-        if budget::fits(plan.limit_bytes, Some(bytes)) || overage_allowed {
-            unchanged(&source.path, &source_meta, cancel)?;
-            publish(&output, &final_destination, cancel)?;
-            if overage_allowed {
-                observe(Event::OversizeAccepted{measured:bytes,limit:plan.limit_bytes,minutes:request.policy.retry_limit_minutes});
-            }
-            let elapsed = start.elapsed();
-            return Ok(Published {
-                path: final_destination,
-                bytes,
-                route,
-                selection: decision.selection,
-                video_bps: rate,
-                elapsed,
-                archive_receipt:None,
-                archive_original_deleted:false,archive_original_replaced:false,archive_warning:None,recovered_errors,review_receipt:None,
-            });
         }
         let next = (reencodes < MAX_REENCODES && !recovered_errors)
             .then(|| retry_bitrate(&plan, rate, bytes))

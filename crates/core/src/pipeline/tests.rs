@@ -360,6 +360,67 @@ fn production_special_path_vfr_audio_and_hdr() {
         assert!(crate::archive::valid_output(&info,&repaired,&plan),"{:?}",crate::archive::output_issue(&info,&repaired,&plan));
         #[cfg(windows)]
         {
+            // Normal same-name retains its capacity plan (H.264, not BPP
+            // AV1), with actual cover/chapters verified before replacement.
+            let normal=extra.0.join("normal.MP4");
+            fs::copy(&input,&normal).unwrap();
+            let old_size=fs::metadata(&normal).unwrap().len();
+            let normal_req=EncodeRequest{source:&normal,destination:&normal,codec:Codec::H264,
+                limit_bytes:old_size/2,..req};
+            let saved=encode_queued_with_progress(&normal_req,&mut detector,&cancel,|_|{},None,false,true,false).unwrap();
+            assert!(saved.archive_original_deleted&&saved.archive_original_replaced&&!saved.recovered_errors);
+            assert!(saved.bytes<=normal_req.limit_bytes&&saved.bytes<old_size);
+            assert!(saved.archive_receipt.is_none());
+            let after=media::probe(&ffprobe,&normal,&cancel).unwrap();
+            let mut normal_plan=budget::plan_with_fps(&info,normal_req.limit_bytes,Codec::H264,1920,true,budget::FrameLimit::Original).unwrap();
+            normal_plan.preserve_metadata=true;
+            assert!(crate::archive::output_issue(&info,&after,&normal_plan).is_none(),"{:?}",crate::archive::output_issue(&info,&after,&normal_plan));
+
+            // Different destination must not overwrite another existing file.
+            let original=extra.0.join("normal-other.mp4");
+            fs::copy(&input,&original).unwrap();
+            let destination=extra.0.join("elsewhere");fs::create_dir(&destination).unwrap();
+            let destination=destination.join("normal-other.mp4");
+            fs::write(&destination,b"third file").unwrap();
+            let req2=EncodeRequest{source:&original,destination:&destination,..normal_req};
+            assert!(matches!(encode_queued_with_progress(&req2,&mut detector,&cancel,|_|{},None,false,true,false),Err(Error::DestinationExists)));
+            assert_eq!(fs::metadata(&original).unwrap().len(),old_size);
+            assert_eq!(fs::read(&destination).unwrap(),b"third file");
+            fs::remove_file(&destination).unwrap();
+            let saved=encode_queued_with_progress(&req2,&mut detector,&cancel,|_|{},None,false,true,false).unwrap();
+            assert!(saved.archive_original_deleted&&!saved.archive_original_replaced&&!original.exists());
+            assert!(destination.is_file());
+
+            // A normal warning is manually confirmed with its frozen
+            // percentage plan and real recorded file identities.
+            let checked_source=extra.0.join("normal-review.mp4");
+            let checked_output=extra.0.join("normal-review_WARN.mp4");
+            fs::copy(&input,&checked_source).unwrap();
+            fs::copy(&normal,&checked_output).unwrap();
+            let identity=|path:&Path|{let s=crate::archive::stamp(path).unwrap();
+                serde_json::json!([s.volume,s.index,s.length,s.created,s.modified])};
+            let raw=serde_json::json!({"version":1,"tasks":[{
+                "source":checked_source,"failed":false,"source_bytes":old_size,
+                "settings":{"target":{"percent":50},"codec":"H264","edge":1920,"fps":0,"retry":0,"budget":95,"peak":120,"vbv":200,"bpp":true,"recover":true,"same_name":false,"normal_same_name":true},
+                "output":checked_output,"bytes":fs::metadata(&checked_output).unwrap().len(),"destination":checked_source,
+                "detail":[],"recovered_errors":true,"retained_outputs":[],
+                "review_identity":[identity(&checked_source),identity(&checked_output)]
+            }]});
+            let review_queue=crate::queue::Queue::portable(extra.0.clone()).unwrap();
+            assert_eq!(review_queue.restore_review(raw.to_string().as_bytes()).unwrap(),1);
+            let review=review_queue.snapshot().pop().unwrap();
+            assert!(review.warning_replace_ready()&&!review.archive_delete_ready());
+            review_queue.confirm_warning(review.id,ffprobe.clone()).unwrap();
+            let deadline=Instant::now()+Duration::from_secs(30);
+            while review_queue.archive_delete_status().1{
+                assert!(Instant::now()<deadline,"Normal warning replacement timed out");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let reviewed=review_queue.snapshot().pop().unwrap();
+            assert!(reviewed.manual_confirmed()&&reviewed.source_deleted&&!reviewed.recovered_errors,"{reviewed:?}");
+            assert!(!checked_output.exists()&&checked_source.is_file());
+            review_queue.shutdown();
+
             // Old persisted rows lack a historical receipt. Confirm only
             // after comparing both recorded media summaries and exact sizes.
             let stage=extra.0.join(".dotorca-123-4");fs::create_dir(&stage).unwrap();

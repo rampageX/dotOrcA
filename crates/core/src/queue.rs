@@ -47,6 +47,7 @@ pub struct Settings {
     policy: pipeline::CompressionPolicy,
     archive_directory:ArchiveDirectory,
     archive_same_name:bool,
+    normal_same_name:bool,
 }
 
 impl Settings {
@@ -71,11 +72,14 @@ impl Settings {
         if max_long_edge < 2 {
             return Err(text::en(Msg::InvalidResolution));
         }
-        Ok(Self { target, codec, max_long_edge, frame_limit:crate::budget::FrameLimit::Original, policy:pipeline::CompressionPolicy::default(),archive_directory:ArchiveDirectory::Source,archive_same_name:false })
+        Ok(Self { target, codec, max_long_edge, frame_limit:crate::budget::FrameLimit::Original, policy:pipeline::CompressionPolicy::default(),archive_directory:ArchiveDirectory::Source,archive_same_name:false,normal_same_name:false })
     }
 
     pub fn with_archive_options(mut self,directory:ArchiveDirectory,same_name:bool)->Self{self.archive_directory=directory;self.archive_same_name=same_name;self}
     pub fn archive_same_name(self)->bool{self.target==Target::Archive&&self.archive_same_name}
+    pub fn with_normal_same_name(mut self,enabled:bool)->Self{self.normal_same_name=enabled;self}
+    pub fn normal_same_name(self)->bool{self.target!=Target::Archive&&self.normal_same_name}
+    pub fn same_name(self)->bool{self.archive_same_name()||self.normal_same_name()}
     pub fn with_frame_limit(mut self,limit:crate::budget::FrameLimit)->Self{self.frame_limit=limit;self}
     pub fn frame_limit(self)->crate::budget::FrameLimit{self.frame_limit}
 
@@ -223,7 +227,7 @@ impl Job {
     pub fn manual_confirmed(&self)->bool{self.manual_confirmed}
     pub fn warning_replace_ready(&self)->bool{
         self.phase==Phase::Published&&self.recovered_errors&&!self.source_deleted
-            &&self.settings.is_some_and(|s|s.target()==Target::Archive)
+            &&self.settings.is_some_and(|s|s.target()==Target::Archive||(s.normal_same_name()&&self.review_receipt.is_some()))
             &&self.output.as_ref().and_then(|p|p.file_stem()).is_some_and(|s|s.to_string_lossy().ends_with("_WARN"))
             &&self.bytes.zip(self.source_bytes).is_some_and(|(b,a)|b>0&&b<a)
     }
@@ -892,8 +896,11 @@ fn observe(job: &mut Job, event: Event<'_>) {
             job.source_video = text::video_summary(source);
             job.source_meta_pending = false;
             job.source_meta_error = None;
-            if let Some(settings)=job.settings.filter(|s|s.target()==Target::Archive){
-                match crate::archive::skip_reason(source,settings.max_long_edge(),settings.frame_limit()){
+            if let Some(settings)=job.settings.filter(|s|s.target()==Target::Archive||s.normal_same_name()){
+                let reason=if settings.normal_same_name(){
+                    Ok(crate::archive::unsupported_tracks(source).next().map(|_|text::en(Msg::ArchiveExtraStreams)))
+                }else{crate::archive::skip_reason(source,settings.max_long_edge(),settings.frame_limit())};
+                match reason{
                     Ok(None)=>{
                         for stream in source.streams.iter().filter(|s|crate::archive::is_rtp_hint(s)){
                             note(job,message!(ArchiveIgnoreHint,crate::archive::track_description(stream)));
@@ -1037,7 +1044,7 @@ fn output_directory(root:&Path,source:&Path,settings:Settings,paths:&Paths)->Res
 }
 fn output_path(dir: &Path, source: &Path, settings: Settings) -> PathBuf {
     let ext=if settings.target()==Target::Archive{crate::archive::extension(source,None)}else{"MP4"};
-    if settings.archive_same_name(){
+    if settings.same_name(){
         if source.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case(ext)){
             return dir.join(source.file_name().expect("checked on admission"));
         }
@@ -1105,7 +1112,7 @@ fn encode(
         update.modify(|job| job.destination = Some(destination.clone()));
         // Skip existing targets before launching any media or encoder process.
         // The pipeline also protects against a destination created concurrently.
-        if !archive {match fs::symlink_metadata(&destination) {
+        if !archive && !(settings.same_name()&&crate::archive::same_path(&job.source,&destination)){match fs::symlink_metadata(&destination) {
             Ok(_) => return Err(pipeline::Error::DestinationExists),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(pipeline::Error::Io(e)),
@@ -1131,7 +1138,7 @@ fn encode(
         let report = |percent,speed,eta| { update.modify(|job| {
             if job.phase == Phase::Encoding { job.progress_percent = Some(percent);job.speed=Some(speed);job.eta_seconds=eta; }
         }); };
-        let publication=pipeline::encode_queued_with_progress(&request,detector,cancel,observer,Some(&report),archive,settings.archive_same_name(),update.split_frame)?;
+        let publication=pipeline::encode_queued_with_progress(&request,detector,cancel,observer,Some(&report),archive,settings.same_name(),update.split_frame)?;
         // One metadata-only read of the saved container, never a frame scan.
         // This is presentation only and cannot turn a saved output into failure.
         match crate::media::probe(&ffprobe, &publication.path, cancel) {
@@ -1704,6 +1711,12 @@ mod tests {
         }
         assert_eq!(output_directory(&root,&source,custom,&source_paths).unwrap(),global);
         assert_eq!(output_directory(&root,&source,ordinary,&Paths::default()).unwrap(),root.join("output"));
+        let normal=ordinary.with_normal_same_name(true);
+        assert!(normal.same_name()&&normal.normal_same_name()&&!normal.archive_same_name());
+        assert_eq!(output_path(&global,&source,normal),global.join("a.b.mp4"));
+        assert_eq!(output_path(&global,&source.with_extension("mkv"),normal),global.join("a.b.MP4"));
+        assert!(!settings.with_normal_same_name(true).same_name());
+        assert!(custom.with_normal_same_name(false).same_name());
     }
 
     #[test]

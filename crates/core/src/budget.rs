@@ -47,6 +47,7 @@ fn drop_rate(source:&Stream,interlaced:bool,limit:FrameLimit)->Option<Rational>{
 #[derive(Debug)]
 pub struct Plan<'a> {
     pub archive: bool,
+    pub preserve_metadata: bool,
     pub limit_bytes: u64,
     pub duration_us: u64,
     pub audio_bps: Vec<u64>,
@@ -181,7 +182,7 @@ pub fn plan_with_fps(media: &MediaInfo, limit: u64, codec: Codec, max_long_edge:
         }
     }
     let low_bpp=!adequate_bpp(codec,video_bps,width,height,bpp_rate,bpp_interlaced);
-    Ok(Plan { archive: false, limit_bytes: limit, duration_us: duration, audio_bps, audio_copy, audio_bytes,
+    Ok(Plan { archive: false, preserve_metadata: false, limit_bytes: limit, duration_us: duration, audio_bps, audio_copy, audio_bytes,
         mux_reserve_bytes: mux, video_bytes, video_bps, codec, width, height, low_bpp, adaptive_downscale,
         source_rate: rate, drop_rate, source })
 }

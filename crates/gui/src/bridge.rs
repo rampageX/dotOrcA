@@ -19,6 +19,7 @@ struct Gui {
     language: Language,
     paths: Paths,
     output_mode:OutputMode,
+    normal_same_name:bool,
     policy: CompressionPolicy,
     archive:ArchiveOptions,
     retain_review:bool,
@@ -146,6 +147,10 @@ pub extern "C" fn orca_ui_init(system_zh: i32) -> i32 {
         match config_dir().and_then(|root|config::output_mode(&root)){
             Ok(mode)=>app.output_mode=mode,
             Err(e)=>{app.output_mode=if app.paths.output.is_some(){OutputMode::Custom}else{OutputMode::Portable};app.notice=message!(ConfigRead,e);}
+        }
+        match config_dir().and_then(|root|config::normal_same_name(&root)){
+            Ok(enabled)=>app.normal_same_name=enabled,
+            Err(e)=>{app.normal_same_name=false;app.notice=message!(ConfigRead,e);}
         }
         match config_dir().and_then(|root|config::policy(&root)) {
             Ok(policy)=>app.policy=policy,
@@ -361,8 +366,10 @@ pub extern "C" fn orca_get_parallel_jobs()->i32{boundary(|app|app.parallel_jobs.
 #[no_mangle]
 pub extern "C" fn orca_get_output_mode()->i32{boundary(|app|app.output_mode as i32)}
 #[no_mangle]
+pub extern "C" fn orca_get_normal_same_name()->i32{boundary(|app|i32::from(app.normal_same_name))}
+#[no_mangle]
 pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*const c_char,tn:usize,value:*const UiPolicy,
-    archive_mode:i32,archive_path:*const c_char,archive_len:usize,same_name:i32,retain_review:i32,parallel_jobs:i32,output_mode:i32) -> i32 {
+    archive_mode:i32,archive_path:*const c_char,archive_len:usize,same_name:i32,retain_review:i32,parallel_jobs:i32,output_mode:i32,normal_same_name:i32) -> i32 {
     if value.is_null() || !value.is_aligned(){return -1;}
     boundary(|app| {
         let out=if on==0 {""} else {match unsafe{utf8(output,on,131072)}{Ok(v)=>v,Err(_)=>return 0}};
@@ -374,12 +381,12 @@ pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*
         policy.nvenc=app.policy.nvenc;
         let custom=if archive_len==0{""}else{match unsafe{utf8(archive_path,archive_len,131072)}{Ok(v)=>v,Err(_)=>return 0}};
         let Some(archive)=ArchiveOptions::parse(archive_mode,custom,same_name)else{return 0;};
-        if !(0..=1).contains(&retain_review){return 2;}
+        if !(0..=1).contains(&retain_review)||!(0..=1).contains(&normal_same_name){return 2;}
         let enabled=retain_review==1;
         let Some(limit)=ParallelJobs::from_count(parallel_jobs)else{return 2;};
-        match config_dir().and_then(|root|config::save_advanced_options(&root,&format!("{out}\n{tool}\n"),policy,&archive,enabled,limit,mode)){
+        match config_dir().and_then(|root|config::save_advanced_options(&root,&format!("{out}\n{tool}\n"),policy,&archive,enabled,limit,mode,normal_same_name==1)){
             Ok(())=>{
-                app.paths=paths;app.output_mode=mode;app.policy=policy;app.archive=archive;app.retain_review=enabled;app.parallel_jobs=limit;app.notice.clear();
+                app.paths=paths;app.output_mode=mode;app.normal_same_name=normal_same_name==1;app.policy=policy;app.archive=archive;app.retain_review=enabled;app.parallel_jobs=limit;app.notice.clear();
                 if let Some(queue)=&app.queue{queue.set_parallel_limit(limit);}
                 if !enabled{
                     app.review_read_failed=false;
@@ -514,7 +521,7 @@ pub unsafe extern "C" fn orca_start(
             };
             let paths = app.paths.clone();
             let frame_limit=orca_core::budget::FrameLimit::from_index(fps).ok_or(text::en(Msg::InvalidFrameLimit))?;
-            let settings=settings.with_frame_limit(frame_limit).with_policy(app.policy);
+            let settings=settings.with_frame_limit(frame_limit).with_policy(app.policy).with_normal_same_name(app.normal_same_name);
             let (settings,paths)=app.archive.apply(settings,app.output_mode.apply(paths));
             app.queue()?.start_with_paths(settings,paths)?;
             Ok::<_, String>(())
@@ -592,9 +599,9 @@ fn result_counts(rows:impl IntoIterator<Item=(Phase,bool)>)->[u32;6]{
 // Only published, smaller archive outputs with frozen same-name settings
 // contribute. A replaced path is not proof that its recovery backup was
 // deleted: archive_delete_error must also be clear.
-fn archive_space(job:&Job)->(u64,u64){
+fn same_name_space(job:&Job,archive:bool)->(u64,u64){
     if job.phase!=Phase::Published || job.output.is_none() ||
-        !job.settings.is_some_and(|s|s.archive_same_name()){
+        !job.settings.is_some_and(|s|if archive{s.archive_same_name()}else{s.normal_same_name()}){
         return (0,0);
     }
     let Some((source,output))=job.source_bytes.zip(job.bytes) else{return (0,0);};
@@ -609,16 +616,20 @@ fn archive_space(job:&Job)->(u64,u64){
 #[repr(C)]
 pub struct QueueSummary{
     total:u32,finished:u32,slots:u32,saved:u32,warnings:u32,skipped:u32,failed:u32,cancelled:u32,
-    released_bytes:u64,pending_bytes:u64,archive_same_name:u32,
+    released_bytes:u64,pending_bytes:u64,normal_released_bytes:u64,normal_pending_bytes:u64,archive_same_name:u32,normal_same_name:u32,
 }
 fn queue_summary(app:&Gui)->QueueSummary{
     let c=result_counts(app.snapshot.iter().map(|j|(j.phase,j.recovered_errors)));
     let (released_bytes,pending_bytes)=if app.archive.same_name{
-        app.snapshot.iter().map(|j|archive_space(j)).fold((0u64,0u64),|(a,b),(x,y)|
+        app.snapshot.iter().map(|j|same_name_space(j,true)).fold((0u64,0u64),|(a,b),(x,y)|
+            (a.saturating_add(x),b.saturating_add(y)))
+    }else{(0,0)};
+    let (normal_released_bytes,normal_pending_bytes)=if app.normal_same_name{
+        app.snapshot.iter().map(|j|same_name_space(j,false)).fold((0u64,0u64),|(a,b),(x,y)|
             (a.saturating_add(x),b.saturating_add(y)))
     }else{(0,0)};
     QueueSummary{total:c.iter().sum(),finished:c[1..].iter().sum(),slots:app.frame_slots,saved:c[1],warnings:c[2],skipped:c[3],failed:c[4],cancelled:c[5],
-        released_bytes,pending_bytes,archive_same_name:u32::from(app.archive.same_name)}
+        released_bytes,pending_bytes,normal_released_bytes,normal_pending_bytes,archive_same_name:u32::from(app.archive.same_name),normal_same_name:u32::from(app.normal_same_name)}
 }
 #[no_mangle]
 pub unsafe extern "C" fn orca_summary(out:*mut QueueSummary,capacity:usize,notice:*mut c_char,notice_capacity:usize)->i32{
@@ -845,7 +856,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         } else if job.phase == Phase::Waiting {
             status.push_str(&format!("  |  {}",text::literal(lang,Msg::SettingsStart)));
         }
-        if job.source_deleted{status.push_str(&format!("  |  {}",text::literal(lang,if job.manual_confirmed()||job.settings.is_some_and(|s|s.archive_same_name()){Msg::ArchiveSameNameDone}else{Msg::ArchiveDeleted})));}
+        if job.source_deleted{status.push_str(&format!("  |  {}",text::literal(lang,if job.manual_confirmed()||job.settings.is_some_and(|s|s.same_name()){Msg::ArchiveSameNameDone}else{Msg::ArchiveDeleted})));}
         if let Some(error)=&job.archive_delete_error{status.push_str(&format!("  |  {}",text::localize(lang,error)));}
         else if job.warning_replace_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ReviewWaiting)));}
         else if !job.recovered_errors&&!job.source_deleted&&job.phase==Phase::Published&&job.settings.is_some_and(|s|s.target()==Target::Archive)&&!job.archive_delete_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ArchiveNoReceipt)));}
@@ -1019,47 +1030,53 @@ mod tests {
             job.source_bytes=Some(10u64<<30);
             job.bytes=Some(4u64<<30);
             job.output=Some(source.with_extension("mkv"));
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.recovered_errors=true;
             job.restored=true;
-            assert_eq!(archive_space(&job),(0,6u64<<30));
+            assert_eq!(same_name_space(&job,true),(0,6u64<<30));
             let warning=job.clone();
             job.recovered_errors=false;
             job.source_deleted=true;
-            assert_eq!(archive_space(&job),(6u64<<30,0));
+            assert_eq!(same_name_space(&job,true),(6u64<<30,0));
             let saved=job.clone();
             job.archive_delete_error=Some("Recovery backup retained".into());
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.archive_delete_error=None;
             job.recovered_errors=true;
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.recovered_errors=false;
             job.settings=Some(Settings::archive(1920).unwrap());
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.settings=Some(Settings::new(100,Codec::Hevc,1920).unwrap());
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.settings=Some(archive);
             job.phase=Phase::Failed;
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.phase=Phase::Skipped;
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.phase=Phase::Cancelled;
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.phase=Phase::Published;
             job.bytes=Some(0);
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.bytes=Some(11u64<<30);
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.bytes=None;
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             app.archive.same_name=true;
             app.snapshot=vec![Arc::new(saved.clone()),Arc::new(warning.clone())];
             let q=queue_summary(app);
             assert_eq!((q.released_bytes,q.pending_bytes,q.archive_same_name),(6u64<<30,6u64<<30,1));
             // Same warning row transitions to confirmed: no double count.
-            app.snapshot[1]=Arc::new(saved);
+            app.snapshot[1]=Arc::new(saved.clone());
             let q=queue_summary(app);
             assert_eq!((q.released_bytes,q.pending_bytes),(12u64<<30,0));
+            let mut ordinary=saved.clone();
+            ordinary.settings=Some(Settings::new(100,Codec::Hevc,1920).unwrap().with_normal_same_name(true));
+            app.normal_same_name=true;
+            app.snapshot.push(Arc::new(ordinary));
+            let q=queue_summary(app);
+            assert_eq!((q.released_bytes,q.normal_released_bytes,q.normal_pending_bytes,q.normal_same_name),(12u64<<30,6u64<<30,0,1));
             app.archive.same_name=false;
             let q=queue_summary(app);
             assert_eq!((q.released_bytes,q.pending_bytes,q.archive_same_name),(0,0,0));
