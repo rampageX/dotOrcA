@@ -131,6 +131,7 @@ impl Phase {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Paths {
     pub output: Option<PathBuf>,
+    pub output_source: bool,
     pub tools: Option<PathBuf>,
 }
 fn tool_pair(dir: &Path) -> Option<(PathBuf,PathBuf)> {
@@ -1031,6 +1032,7 @@ fn output_directory(root:&Path,source:&Path,settings:Settings,paths:&Paths)->Res
             ArchiveDirectory::Global=>{}
         }
     }
+    if paths.output_source{return source.parent().map(Path::to_path_buf).ok_or(pipeline::Error::InvalidDestination);}
     Ok(paths.output.clone().unwrap_or_else(||root.join("output")))
 }
 fn output_path(dir: &Path, source: &Path, settings: Settings) -> PathBuf {
@@ -1389,7 +1391,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("orca-tool-pair-{}",std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let paths = Paths { tools: Some(root.clone()), output: None };
+        let paths = Paths { tools: Some(root.clone()), ..Paths::default() };
         fs::write(root.join(format!("ffmpeg{}",std::env::consts::EXE_SUFFIX)),b"test").unwrap();
         assert!(paths.resolve_tools(&root).is_none());
         fs::write(root.join(format!("ffprobe{}",std::env::consts::EXE_SUFFIX)),b"test").unwrap();
@@ -1679,7 +1681,7 @@ mod tests {
         let root=std::env::temp_dir();
         let source=root.join("library").join("a.b.mp4");
         let global=root.join("global");
-        let paths=Paths{output:Some(global.clone()),tools:None};
+        let paths=Paths{output:Some(global.clone()),..Paths::default()};
         let settings=Settings::archive(1920).unwrap();
         assert_eq!(output_directory(&root,&source,settings,&paths).unwrap(),source.parent().unwrap());
         let inherited=settings.with_archive_options(ArchiveDirectory::Global,false);
@@ -1696,6 +1698,12 @@ mod tests {
         let ordinary=Settings::new(100,Codec::Av1,1920).unwrap().with_archive_options(ArchiveDirectory::Source,true);
         assert_eq!(output_directory(&root,&source,ordinary,&paths).unwrap(),global);
         assert!(output_path(&global,&source,ordinary).ends_with("a.b_100M_AV1_1920.MP4"));
+        let source_paths=Paths{output_source:true,..paths.clone()};
+        for target in [ordinary,Settings::percentage(50,Codec::Av1,1920).unwrap(),inherited,settings]{
+            assert_eq!(output_directory(&root,&source,target,&source_paths).unwrap(),source.parent().unwrap());
+        }
+        assert_eq!(output_directory(&root,&source,custom,&source_paths).unwrap(),global);
+        assert_eq!(output_directory(&root,&source,ordinary,&Paths::default()).unwrap(),root.join("output"));
     }
 
     #[test]

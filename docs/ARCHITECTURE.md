@@ -45,3 +45,5 @@ NVENC 时间戳兼容：CUDA 滤镜末端使用与编码器相同的时基，set
 单条人工替换：独立 review worker 与编码 worker 并行，复用 archive_deleting 事务门禁保护队列结构，期间暂停新调度而非暂停已运行编码。锁外验证与路径/身份冲突检查，原文件事务不变。批量删除继续整队列终态门禁。
 
 并行上限：硬件槽数与已保存 parallel_jobs 取较小值；新调度即时读取上限，已运行任务继续。双引擎 SFE 请求按派发冻结，在单任务占用期间不调度第二项，直到编码线程返回。编码器帮助确认 FFmpeg 可识别该选项；实际 SFE 由驱动控制。
+
+普通模式输出：settings.json output_directory_mode 与 directories.output 保存全局选择和自定义路径；缺失模式按旧路径推导。Start 时将全局选择冻结到 Paths（output_source 或 output），存档自定义/源目录优先于全局，存档 Global 继承全局。

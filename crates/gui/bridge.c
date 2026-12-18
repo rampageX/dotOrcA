@@ -59,7 +59,8 @@ extern int32_t orca_set_nvenc(const orca_nvenc *profiles,size_t count);
 extern int32_t orca_get_archive(int32_t *mode,int32_t *same_name);
 extern int32_t orca_get_retain_review(void);
 extern int32_t orca_get_parallel_jobs(void);
-extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy,int32_t archive_mode,const char *archive_path,size_t archive_len,int32_t same_name,int32_t retain_review,int32_t parallel_jobs);
+extern int32_t orca_get_output_mode(void);
+extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy,int32_t archive_mode,const char *archive_path,size_t archive_len,int32_t same_name,int32_t retain_review,int32_t parallel_jobs,int32_t output_mode);
 #define DIR_CAP 131072
 #define ORCA_ADVANCED 0x1ff0
 #define ORCA_CLIPBOARD 0x1fe0
@@ -115,7 +116,7 @@ typedef struct {
     char nvenc_limit[3][12];
     orca_policy policy;
     char output_dir[DIR_CAP],tools_dir[DIR_CAP],archive_dir[DIR_CAP];
-    int32_t archive_mode,archive_same_name,retain_review,parallel_index;
+    int32_t archive_mode,archive_same_name,retain_review,parallel_index,output_mode;
     WNDPROC old_proc;
     ITaskbarList3 *taskbar;
     UINT taskbar_created_msg;
@@ -599,6 +600,7 @@ static int open_advanced(window_state *w) {
     }
     // Reopen preserves the existing draft; a new window reads committed values.
     orca_get_directory(0,w->output_dir,sizeof(w->output_dir));
+    w->output_mode=orca_get_output_mode();
     orca_get_directory(1,w->tools_dir,sizeof(w->tools_dir));
     orca_get_policy(&w->policy,0);
     orca_get_directory(2,w->archive_dir,sizeof(w->archive_dir));
@@ -888,10 +890,13 @@ static void advanced_frame(cui_ctx *ui,void *user){
         if(!window->advanced_font_ok)cui_secondary(ui,orca_label(L_FONT_ERROR));
         cui_scroll(ui,.id="advanced-scroll",.width=CUI_FILL,.height=CUI_FILL,.gap=10){
             cui_text(ui,orca_label(L_DIR_GROUP),.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
-            cui_text(ui,orca_label(L_OUTPUT_DIR));
-            cui_row(ui,.width=CUI_FILL,.gap=8) {
-                cui_input(ui,"output-dir",window->output_dir,sizeof(window->output_dir),.width=CUI_FILL,.placeholder=orca_label(L_OUTPUT_HINT));
-                if(cui_button(ui,orca_label(L_BROWSE)))browse_directory(window,window->output_dir,sizeof(window->output_dir));
+            const char *output_dirs[]={orca_label(L_PORTABLE_OUTPUT),orca_label(L_ARCHIVE_SOURCE),orca_label(L_ARCHIVE_CUSTOM)};
+            cui_select(ui,"output-directory-mode",output_dirs,3,&window->output_mode,.label=orca_label(L_OUTPUT_DIR),.width=CUI_FILL);
+            if(window->output_mode==2){
+                cui_row(ui,.width=CUI_FILL,.gap=8) {
+                    cui_input(ui,"output-dir",window->output_dir,sizeof(window->output_dir),.width=CUI_FILL);
+                    if(cui_button(ui,orca_label(L_BROWSE)))browse_directory(window,window->output_dir,sizeof(window->output_dir));
+                }
             }
             cui_text(ui,orca_label(L_TOOLS_DIR));
             cui_row(ui,.width=CUI_FILL,.gap=8) {
@@ -950,13 +955,13 @@ static void advanced_frame(cui_ctx *ui,void *user){
                 if(cui_button(ui,orca_label(L_DEFAULTS))) {
                     orca_get_policy(&window->policy,1);
                     window->output_dir[0]=0;window->tools_dir[0]=0;window->archive_dir[0]=0;
-                    window->archive_mode=1;window->archive_same_name=0;window->retain_review=1;window->parallel_index=1;
+                    window->archive_mode=1;window->archive_same_name=0;window->retain_review=1;window->parallel_index=1;window->output_mode=0;
                     window->advanced_error=0;
                     cui_request_redraw(ui);
                 }
                 if(cui_button(ui,orca_label(L_CANCEL)))cui_app_quit(window->advanced_app);
                 if(cui_button(ui,orca_label(L_SAVE),.variant=CUI_BUTTON_PRIMARY)) {
-                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy,window->archive_mode,window->archive_dir,strlen(window->archive_dir),window->archive_same_name,window->retain_review,window->parallel_index+1);
+                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy,window->archive_mode,window->archive_dir,strlen(window->archive_dir),window->archive_same_name,window->retain_review,window->parallel_index+1,window->output_mode);
                     if(result==1){cui_request_redraw(cui_app_ui(window->main_app));cui_app_quit(window->advanced_app);}
                     else window->advanced_error=result==2?2:result==3?3:1;
                 }
@@ -1551,14 +1556,16 @@ int orca_cui_self_test(void) {
     window.archive_mode=2;
     window.archive_same_name=1;
     int committed_parallel=orca_get_parallel_jobs();
+    int committed_output_mode=orca_get_output_mode();
+    window.output_mode=(committed_output_mode+1)%3;
     window.parallel_index=committed_parallel==1?1:0;
     SendMessageW(shell_hwnd,WM_SYSCOMMAND,ORCA_ADVANCED,0);
     tick_advanced(&window);
-    if(!window.advanced_app||cui_app_native_window(window.advanced_app)!=settings_hwnd||window.archive_mode!=2||window.archive_same_name!=1||window.parallel_index!=(committed_parallel==1?1:0))goto done;
+    if(!window.advanced_app||cui_app_native_window(window.advanced_app)!=settings_hwnd||window.archive_mode!=2||window.archive_same_name!=1||window.parallel_index!=(committed_parallel==1?1:0)||window.output_mode!=(committed_output_mode+1)%3)goto done;
     int32_t committed_mode=0,committed_same=0;
     if(orca_get_archive(&committed_mode,&committed_same)!=1)goto done;
     close_advanced(&window);
-    if(!open_advanced(&window)||window.archive_mode!=committed_mode||window.archive_same_name!=committed_same||window.parallel_index!=committed_parallel-1)goto done;
+    if(!open_advanced(&window)||window.archive_mode!=committed_mode||window.archive_same_name!=committed_same||window.parallel_index!=committed_parallel-1||window.output_mode!=committed_output_mode)goto done;
     tick_advanced(&window);
     close_advanced(&window);
     result = 27;

@@ -18,12 +18,27 @@ struct Gui {
     notice: String,
     language: Language,
     paths: Paths,
+    output_mode:OutputMode,
     policy: CompressionPolicy,
     archive:ArchiveOptions,
     retain_review:bool,
     parallel_jobs:ParallelJobs,
     review_initialized:bool,
     review_read_failed:bool,
+}
+
+#[repr(i32)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+enum OutputMode { #[default] Portable=0, Source=1, Custom=2 }
+impl OutputMode {
+    fn parse(mode:i32,custom_available:bool)->Option<Self>{
+        match mode{0=>Some(Self::Portable),1=>Some(Self::Source),2 if custom_available=>Some(Self::Custom),_=>None}
+    }
+    fn apply(self,mut paths:Paths)->Paths{
+        paths.output_source=self==Self::Source;
+        if self!=Self::Custom{paths.output=None;}
+        paths
+    }
 }
 
 #[derive(Clone,Debug,Default,PartialEq,Eq)]
@@ -43,7 +58,7 @@ impl ArchiveOptions {
     fn mode(&self)->i32{match self.directory{ArchiveDirectory::Global=>0,ArchiveDirectory::Source=>1,ArchiveDirectory::Custom=>2}}
     fn apply(&self,settings:Settings,mut paths:Paths)->(Settings,Paths){
         if settings.target()==Target::Archive{
-            if self.directory==ArchiveDirectory::Custom{paths.output=self.custom.clone();}
+            if self.directory==ArchiveDirectory::Custom{paths.output=self.custom.clone();paths.output_source=false;}
             (settings.with_archive_options(self.directory,self.same_name),paths)
         }else{(settings,paths)}
     }
@@ -127,6 +142,10 @@ pub extern "C" fn orca_ui_init(system_zh: i32) -> i32 {
             },
             Err(e) => app.notice = message!(ConfigRead,e),
             Ok(None) => {}
+        }
+        match config_dir().and_then(|root|config::output_mode(&root)){
+            Ok(mode)=>app.output_mode=mode,
+            Err(e)=>{app.output_mode=if app.paths.output.is_some(){OutputMode::Custom}else{OutputMode::Portable};app.notice=message!(ConfigRead,e);}
         }
         match config_dir().and_then(|root|config::policy(&root)) {
             Ok(policy)=>app.policy=policy,
@@ -264,7 +283,7 @@ fn parse_paths(output:&str,tools:&str) -> Result<Paths,()> {
         if s.chars().any(char::is_control) || !Path::new(s).is_absolute(){return Err(());}
         Ok(Some(PathBuf::from(s)))
     };
-    Ok(Paths{output:parse(output)?,tools:parse(tools)?})
+    Ok(Paths{output:parse(output)?,tools:parse(tools)?,output_source:false})
 }
 #[no_mangle]
 pub unsafe extern "C" fn orca_get_directory(kind:i32,out:*mut c_char,cap:usize) -> i32 {
@@ -340,13 +359,16 @@ pub extern "C" fn orca_get_retain_review()->i32{boundary(|app|i32::from(app.reta
 #[no_mangle]
 pub extern "C" fn orca_get_parallel_jobs()->i32{boundary(|app|app.parallel_jobs.count() as i32)}
 #[no_mangle]
+pub extern "C" fn orca_get_output_mode()->i32{boundary(|app|app.output_mode as i32)}
+#[no_mangle]
 pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*const c_char,tn:usize,value:*const UiPolicy,
-    archive_mode:i32,archive_path:*const c_char,archive_len:usize,same_name:i32,retain_review:i32,parallel_jobs:i32) -> i32 {
+    archive_mode:i32,archive_path:*const c_char,archive_len:usize,same_name:i32,retain_review:i32,parallel_jobs:i32,output_mode:i32) -> i32 {
     if value.is_null() || !value.is_aligned(){return -1;}
     boundary(|app| {
         let out=if on==0 {""} else {match unsafe{utf8(output,on,131072)}{Ok(v)=>v,Err(_)=>return 0}};
         let tool=if tn==0 {""} else {match unsafe{utf8(tools,tn,131072)}{Ok(v)=>v,Err(_)=>return 0}};
         let Ok(paths)=parse_paths(out,tool) else{return 0;};
+        let Some(mode)=OutputMode::parse(output_mode,paths.output.is_some())else{return 0;};
         if paths.tools.is_some() && paths.resolve_tools(Path::new("")).is_none(){return 0;}
         let Some(mut policy)=(unsafe{value.read()}).parse() else{return 2;};
         policy.nvenc=app.policy.nvenc;
@@ -355,9 +377,9 @@ pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*
         if !(0..=1).contains(&retain_review){return 2;}
         let enabled=retain_review==1;
         let Some(limit)=ParallelJobs::from_count(parallel_jobs)else{return 2;};
-        match config_dir().and_then(|root|config::save_advanced_options(&root,&format!("{out}\n{tool}\n"),policy,&archive,enabled,limit)){
+        match config_dir().and_then(|root|config::save_advanced_options(&root,&format!("{out}\n{tool}\n"),policy,&archive,enabled,limit,mode)){
             Ok(())=>{
-                app.paths=paths;app.policy=policy;app.archive=archive;app.retain_review=enabled;app.parallel_jobs=limit;app.notice.clear();
+                app.paths=paths;app.output_mode=mode;app.policy=policy;app.archive=archive;app.retain_review=enabled;app.parallel_jobs=limit;app.notice.clear();
                 if let Some(queue)=&app.queue{queue.set_parallel_limit(limit);}
                 if !enabled{
                     app.review_read_failed=false;
@@ -493,7 +515,7 @@ pub unsafe extern "C" fn orca_start(
             let paths = app.paths.clone();
             let frame_limit=orca_core::budget::FrameLimit::from_index(fps).ok_or(text::en(Msg::InvalidFrameLimit))?;
             let settings=settings.with_frame_limit(frame_limit).with_policy(app.policy);
-            let (settings,paths)=app.archive.apply(settings,paths);
+            let (settings,paths)=app.archive.apply(settings,app.output_mode.apply(paths));
             app.queue()?.start_with_paths(settings,paths)?;
             Ok::<_, String>(())
         })();
@@ -1160,11 +1182,28 @@ mod tests {
         let options=ArchiveOptions::parse(2,custom.to_str().unwrap(),1).unwrap();
         assert!(ArchiveOptions::parse(2,"",1).is_none());
         assert!(ArchiveOptions::parse(1,"",2).is_none());
-        let paths=Paths{output:Some(global.clone()),tools:None};
+        let paths=Paths{output:Some(global.clone()),..Paths::default()};
         let (a,p)=options.apply(Settings::archive(1920).unwrap(),paths.clone());
         assert!(a.archive_same_name());assert_eq!(p.output,Some(custom));
         let (a,p)=options.apply(Settings::new(100,Codec::Hevc,1920).unwrap(),paths);
-        assert!(!a.archive_same_name());assert_eq!(p.output,Some(global));
+        assert!(!a.archive_same_name());assert_eq!(p.output,Some(global.clone()));
+        let global_paths=Paths{output:Some(global.clone()),..Paths::default()};
+        let inherited=ArchiveOptions::parse(0,"",0).unwrap();
+        let archive_source=ArchiveOptions::parse(1,"",0).unwrap();
+        for mode in [OutputMode::Portable,OutputMode::Source,OutputMode::Custom]{
+            let normal=mode.apply(global_paths.clone());
+            let (_,fixed)=options.apply(Settings::new(100,Codec::Hevc,1920).unwrap(),normal.clone());
+            let (_,percent)=options.apply(Settings::percentage(50,Codec::Hevc,1920).unwrap(),normal.clone());
+            let (_,linked)=inherited.apply(Settings::archive(1920).unwrap(),normal.clone());
+            assert_eq!(fixed,normal);assert_eq!(percent,normal);assert_eq!(linked,normal);
+            assert_eq!(normal.output_source,mode==OutputMode::Source);
+            assert_eq!(normal.output.as_ref(),(mode==OutputMode::Custom).then_some(&global));
+            let (_,independent)=options.apply(Settings::archive(1920).unwrap(),normal.clone());
+            assert_eq!(independent.output,options.custom);assert!(!independent.output_source);
+            let (s,_)=archive_source.apply(Settings::archive(1920).unwrap(),normal);
+            assert_eq!(s.target(),Target::Archive);
+        }
+        assert!(OutputMode::parse(2,false).is_none());
     }
     #[test]
     fn archive_mode_is_valid_and_ignores_manual_target() {

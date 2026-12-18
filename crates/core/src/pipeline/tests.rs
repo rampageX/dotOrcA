@@ -95,7 +95,7 @@ fn production_special_path_vfr_audio_and_hdr() {
     let preview_root=test_root();
     let queue=crate::queue::Queue::portable(preview_root.0.clone()).unwrap();
     queue.add_with_paths(&source,crate::queue::Paths{
-        tools:Some(ffprobe.parent().unwrap().into()),output:None
+        tools:Some(ffprobe.parent().unwrap().into()),..crate::queue::Paths::default()
     }).unwrap();
     let deadline=Instant::now()+Duration::from_secs(40);
     loop {

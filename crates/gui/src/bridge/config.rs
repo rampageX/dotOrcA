@@ -3,6 +3,7 @@
 //! at this boundary only, not written to individual files.
 use serde_json::{json, Map, Value};
 use orca_core::queue::ParallelJobs;
+use super::OutputMode;
 use std::{fs, io, path::Path};
 
 const DOCUMENT: &str = "settings.json";
@@ -247,12 +248,17 @@ pub(super) fn save_advanced(root:&Path,dirs:&str,p:CompressionPolicy)->io::Resul
 }
 #[cfg(test)]
 pub(super) fn save_advanced_with_archive(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions)->io::Result<()> {
-    save_advanced_options(root,dirs,p,a,retain_review(root)?,parallel_jobs(root)?)
+    save_advanced_options(root,dirs,p,a,retain_review(root)?,parallel_jobs(root)?,output_mode(root)?)
 }
-pub(super) fn save_advanced_options(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions,retain:bool,limit:ParallelJobs)->io::Result<()> {
+pub(super) fn save_advanced_options(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions,retain:bool,limit:ParallelJobs,mode:OutputMode)->io::Result<()> {
     if !p.valid(){return Err(invalid("compression policy"));}
     let mut doc=document(root)?;
-    doc.insert("directories".into(),from_legacy("directories.txt",dirs)?);
+    let directories=from_legacy("directories.txt",dirs)?;
+    if OutputMode::parse(mode as i32,directories["output"].as_str().is_some_and(|s|!s.is_empty())).is_none(){
+        return Err(invalid("output_directory_mode"));
+    }
+    doc.insert("directories".into(),directories);
+    doc.insert("output_directory_mode".into(),json!(mode as i32));
     doc.insert("retry_limit_minutes".into(),json!(p.retry_limit_minutes));
     doc.insert("video_budget_percent".into(),json!(p.video_budget_percent));
     doc.insert("peak_percent".into(),json!(p.peak_percent));
@@ -267,6 +273,16 @@ pub(super) fn save_advanced_options(root:&Path,dirs:&str,p:CompressionPolicy,a:&
 
 const REVIEW:&str="retained-tasks.json";
 const REVIEW_LIMIT:u64=128*1024*1024;
+pub(super) fn output_mode(root:&Path)->io::Result<OutputMode>{
+    let doc=document(root)?;
+    let custom=doc.get("directories").and_then(|d|d.get("output")).and_then(Value::as_str)
+        .is_some_and(|p|super::parse_paths(p,"").is_ok_and(|paths|paths.output.is_some()));
+    match doc.get("output_directory_mode"){
+        None=>Ok(if custom{OutputMode::Custom}else{OutputMode::Portable}),
+        Some(v)=>v.as_i64().and_then(|n|i32::try_from(n).ok()).and_then(|n|OutputMode::parse(n,custom))
+            .ok_or_else(||invalid("output_directory_mode"))
+    }
+}
 pub(super) fn parallel_jobs(root:&Path)->io::Result<ParallelJobs>{
     match document(root)?.get("parallel_jobs"){
         None=>Ok(ParallelJobs::default()),
@@ -311,7 +327,7 @@ mod tests {
         let next=r#"{"version":1,"tasks":[{"source":"next"}]}"#;
         save_review(&root,next).unwrap();
         assert_eq!(read_review(&root).unwrap().as_deref(),Some(next.as_bytes()));
-        save_advanced_options(&root,"\n\n",CompressionPolicy::default(),&super::super::ArchiveOptions::default(),false,ParallelJobs::One).unwrap();
+        save_advanced_options(&root,"\n\n",CompressionPolicy::default(),&super::super::ArchiveOptions::default(),false,ParallelJobs::One,OutputMode::Portable).unwrap();
         assert!(!retain_review(&root).unwrap());
         assert_eq!(parallel_jobs(&root).unwrap(),ParallelJobs::One);
         save(&root,LANGUAGE,"zh-CN\n").unwrap();
@@ -358,6 +374,30 @@ mod tests {
         save_advanced(&dir,"\n\n",CompressionPolicy::strict()).unwrap();
         assert_eq!(archive(&dir).unwrap(),a);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn independent_output_modes_persist_and_migrate(){
+        let dir=std::env::temp_dir().join(format!("orca-output-mode-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);
+        let custom=dir.join("普通");
+        let archive_custom=dir.join("存档");
+        let dirs=format!("{}\n\n",custom.display());
+        assert_eq!(output_mode(&dir).unwrap(),OutputMode::Portable);
+        save(&dir,"directories.txt",&dirs).unwrap();
+        assert_eq!(output_mode(&dir).unwrap(),OutputMode::Custom);
+        let a=super::super::ArchiveOptions::parse(2,archive_custom.to_str().unwrap(),1).unwrap();
+        for mode in [OutputMode::Source,OutputMode::Portable,OutputMode::Custom]{
+            save_advanced_options(&dir,&dirs,CompressionPolicy::default(),&a,true,ParallelJobs::One,mode).unwrap();
+            assert_eq!(output_mode(&dir).unwrap(),mode);
+            assert_eq!(archive(&dir).unwrap(),a);
+            assert_eq!(read(&dir,"directories.txt").unwrap().as_deref(),Some(dirs.as_str()));
+            save(&dir,LANGUAGE,"zh-CN\n").unwrap();
+            assert_eq!(output_mode(&dir).unwrap(),mode);
+        }
+        let old=fs::read_to_string(dir.join(DOCUMENT)).unwrap();
+        assert!(save_advanced_options(&dir,"\n\n",CompressionPolicy::default(),&a,true,ParallelJobs::One,OutputMode::Custom).is_err());
+        assert_eq!(fs::read_to_string(dir.join(DOCUMENT)).unwrap(),old);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn frame_limit_round_trip_and_legacy_default(){

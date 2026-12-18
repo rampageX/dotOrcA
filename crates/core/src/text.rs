@@ -235,7 +235,7 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"English", c"English"),
     (c"简体中文", c"简体中文"),
     (c"Advanced settings", c"高级设置"),
-    (c"Output directory", c"输出目录"),
+    (c"Global output directory", c"全局输出目录"),
     (c"FFmpeg directory", c"FFmpeg 目录"),
     (c"Blank: portable output directory", c"留空：程序同级 output 目录"),
     (c"Blank: tools directory, then system PATH", c"留空：优先 tools 目录，其次系统 PATH"),
@@ -314,6 +314,7 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"Invalid encoding options or bitrate ceiling (1–10000 Mbps).",c"编码参数或码率上限无效（1–10000 Mbps）。"),
     (c"Parallel jobs",c"并行任务数"),
     (c"1: request dual-engine SFE for supported AV1/HEVC NVENC. 2: original hardware-limited parallelism. Running jobs finish normally.",c"1：支持时 AV1/HEVC NVENC 使用双核 SFE。2：保持原硬件并行限制。正在运行的任务正常完成。"),
+    (c"Portable output directory",c"程序同级 output 目录"),
 ];
 pub fn label(lang: Language, id: u32) -> &'static CStr { let pair = LABELS.get(id as usize).copied().unwrap_or((c"", c"")); if lang == Language::Zh { pair.1 } else { pair.0 } }
 pub fn literal(lang: Language, key: Msg) -> &'static str { let p = MESSAGES[key as usize]; if lang == Language::Zh { p.1 } else { p.0 } }
