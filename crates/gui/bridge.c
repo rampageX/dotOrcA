@@ -51,7 +51,7 @@ typedef struct { char mib[24],percent[24]; int32_t mode,codec,resolution,fps; } 
 extern int32_t orca_load_settings(orca_settings *out);
 extern int32_t orca_save_settings(const orca_settings *value);
 extern int32_t orca_get_directory(int32_t kind,char *out,size_t cap);
-typedef struct { char retry[12],budget[12],peak[12],vbv[12]; int32_t bpp,recover; } orca_policy;
+typedef struct { char retry[12],budget[12],peak[12],vbv[12]; int32_t bpp,recover,web_optimize; } orca_policy;
 extern int32_t orca_get_policy(orca_policy *out,int32_t defaults);
 typedef struct { int32_t multipass,b_frames,b_reference,lookahead,spatial_aq,temporal_aq,limit_enabled,limit_mbps; } orca_nvenc;
 extern int32_t orca_get_nvenc(int32_t codec,orca_nvenc *out,int32_t defaults);
@@ -936,6 +936,9 @@ static void advanced_frame(cui_ctx *ui,void *user){
             bool recover=window->policy.recover!=0;
             if(cui_checkbox(ui,orca_label(L_RECOVER),&recover))window->policy.recover=recover?1:0;
             cui_secondary(ui,orca_label(L_RECOVER_HELP));
+            bool web_optimize=window->policy.web_optimize!=0;
+            if(cui_checkbox(ui,orca_label(L_WEB_OPTIMIZE),&web_optimize))window->policy.web_optimize=web_optimize?1:0;
+            cui_secondary(ui,orca_label(L_WEB_OPTIMIZE_HELP));
             cui_separator(ui);
             bool retain_review=window->retain_review!=0;
             if(cui_checkbox(ui,orca_label(L_RETAIN_REVIEW),&retain_review))window->retain_review=retain_review?1:0;

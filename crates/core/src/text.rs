@@ -318,6 +318,8 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"Portable output directory",c"程序同级 output 目录"),
     (c"Normal mode: output same name",c"普通模式：输出同名文件"),
     (c"After validation, a smaller output replaces or permanently removes the original. Warnings retain the original.",c"成品验证通过且更小后，替换或永久删除原文件；警告成品保留原文件。"),
+    (c"Optimize for WEB playback", c"为 WEB 播放优化"),
+    (c"MP4 only: FastStart moves metadata to the front after encoding; disables hybrid fragment protection.", c"仅 MP4：压缩后移动元数据到文件头，关闭 hybrid 分片保护。"),
 ];
 pub fn label(lang: Language, id: u32) -> &'static CStr { let pair = LABELS.get(id as usize).copied().unwrap_or((c"", c"")); if lang == Language::Zh { pair.1 } else { pair.0 } }
 pub fn literal(lang: Language, key: Msg) -> &'static str { let p = MESSAGES[key as usize]; if lang == Language::Zh { p.1 } else { p.0 } }

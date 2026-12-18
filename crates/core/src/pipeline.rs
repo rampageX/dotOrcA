@@ -34,12 +34,13 @@ pub struct CompressionPolicy {
     pub vbv_percent: u32,
     pub allow_bpp_downscale: bool,
     pub skip_recoverable_errors: bool,
+    pub web_optimize: bool,
     pub nvenc:NvencProfiles,
 }
 impl Default for CompressionPolicy {
     fn default()->Self {
         Self { retry_limit_minutes:DEFAULT_RETRY_LIMIT_MINUTES, video_budget_percent:95,
-            peak_percent:120, vbv_percent:200, allow_bpp_downscale:true, skip_recoverable_errors:true, nvenc:NvencProfiles::default() }
+            peak_percent:120, vbv_percent:200, allow_bpp_downscale:true, skip_recoverable_errors:true, web_optimize:false, nvenc:NvencProfiles::default() }
     }
 }
 impl CompressionPolicy {
@@ -535,6 +536,7 @@ fn encode_command(
         }
     }else{
         cmd=cmd.args(["-c:s","mov_text"]);
+        if request.policy.web_optimize{cmd=cmd.args(["-movflags","+faststart"]);}
         if plan.codec==Codec::Hevc{cmd=cmd.args([if plan.preserve_metadata{"-tag:v:0"}else{"-tag:v"},"hvc1"]);}
     }
     cmd = cmd
@@ -661,8 +663,9 @@ fn remux(request:&EncodeRequest<'_>,input:&Path,output:&Path,cancel:&AtomicBool,
         .args([input.as_os_str()]);
     if original_chapters{cmd=cmd.args(["-i"]).args([request.source.as_os_str()]);}
     cmd=cmd.args(["-map","0:v","-map","0:a?","-map","0:s?","-c","copy","-map_metadata","0","-map_chapters",if original_chapters{"1"}else{"0"}]);
-    if original_chapters&&output.extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("mp4")){
-        cmd=cmd.args(["-movie_timescale","1000"]);
+    if output.extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("mp4")){
+        if original_chapters{cmd=cmd.args(["-movie_timescale","1000"]);}
+        if request.policy.web_optimize{cmd=cmd.args(["-movflags","+faststart"]);}
     }
     cmd=cmd.args([output.as_os_str()]);
     cmd.timeout=request.timeout;
@@ -835,9 +838,10 @@ fn encode_inner(
     let attached_cover=(plan.archive||plan.preserve_metadata)&&source.streams.iter().any(crate::archive::cover);
     // FFmpeg hybrid fragmentation can emit a phantom video track for
     // attached_pic; ordinary MP4 preserves the cover without that risk.
-    let hybrid=ext.eq_ignore_ascii_case("mp4")&&!attached_cover&&!budget::short_video(plan.duration_us)&&hybrid_supported(request.ffmpeg,cancel);
+    let hybrid=ext.eq_ignore_ascii_case("mp4")&&!attached_cover&&!request.policy.web_optimize&&!budget::short_video(plan.duration_us)&&hybrid_supported(request.ffmpeg,cancel);
     if attached_cover{observe(Event::Diagnostic("MP4 muxer: ordinary MP4 for attached cover compatibility"));}
     if hybrid{observe(Event::Diagnostic("MP4 muxer: hybrid_fragmented (recoverable fragments)"));}
+    if ext.eq_ignore_ascii_case("mp4")&&request.policy.web_optimize{observe(Event::Diagnostic("MP4 muxer: FastStart (WEB optimization; no hybrid fragmentation)"));}
     let mut reached_end=false;
     let outcome=(||{
     let mut output=staged.clone();

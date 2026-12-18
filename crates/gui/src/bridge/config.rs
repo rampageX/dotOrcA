@@ -193,6 +193,7 @@ pub(super) fn policy(root:&Path)->io::Result<CompressionPolicy> {
     p.vbv_percent=number("vbv_percent",p.vbv_percent)?;
     if let Some(v)=doc.get("allow_bpp_downscale") {p.allow_bpp_downscale=v.as_bool().ok_or_else(||invalid("allow_bpp_downscale"))?;}
     if let Some(v)=doc.get("skip_recoverable_errors"){p.skip_recoverable_errors=v.as_bool().ok_or_else(||invalid("skip_recoverable_errors"))?;}
+    if let Some(v)=doc.get("web_optimize"){p.web_optimize=v.as_bool().ok_or_else(||invalid("web_optimize"))?;}
     p.nvenc=read_nvenc(&doc)?;
     if !p.valid(){return Err(invalid("compression policy"));}
     Ok(p)
@@ -266,6 +267,7 @@ pub(super) fn save_advanced_options(root:&Path,dirs:&str,p:CompressionPolicy,a:&
     doc.insert("vbv_percent".into(),json!(p.vbv_percent));
     doc.insert("allow_bpp_downscale".into(),json!(p.allow_bpp_downscale));
     doc.insert("skip_recoverable_errors".into(),json!(p.skip_recoverable_errors));
+    doc.insert("web_optimize".into(),json!(p.web_optimize));
     doc.insert("archive".into(),json!({"directory":a.mode(),"custom":a.custom.as_deref().map(|p|p.to_string_lossy()).unwrap_or_default(),"same_name":a.same_name}));
     doc.insert("retain_review_tasks".into(),json!(retain));
     doc.insert("parallel_jobs".into(),json!(limit.count()));
@@ -466,7 +468,7 @@ mod tests {
         assert_eq!(policy(&dir).unwrap().retry_limit_minutes,0);
         save_advanced(&dir,&dirs,CompressionPolicy{retry_limit_minutes:120,..CompressionPolicy::default()}).unwrap();
         assert_eq!(policy(&dir).unwrap().retry_limit_minutes,120);
-        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:90,peak_percent:110,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false,..CompressionPolicy::default()};
+        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:90,peak_percent:110,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false,web_optimize:true,..CompressionPolicy::default()};
         save_advanced(&dir,&dirs,custom).unwrap();
         assert_eq!(policy(&dir).unwrap(),custom);
         save_advanced(&dir,&dirs,CompressionPolicy::default()).unwrap();

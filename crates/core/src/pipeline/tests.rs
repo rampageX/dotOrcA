@@ -352,6 +352,20 @@ fn production_special_path_vfr_audio_and_hdr() {
             assert!(crate::archive::valid_output(&info,&out,&plan),"{:?}",crate::archive::output_issue(&info,&out,&plan));
             assert_eq!(crate::archive::video(&out).unwrap().raw["tags"]["timecode"].as_str(),Some("01:02:03:04"));
             assert!(out.streams.iter().any(|s|crate::archive::is_timecode(&out,s)));
+            let web=dir.0.join(if archive{"archive-web.mp4"}else{"normal-web.mp4"});
+            let web_req=EncodeRequest{policy:CompressionPolicy{web_optimize:true,..req.policy},..req};
+            let cmd=encode_command(&web_req,&info,&plan,clock,false,Route::Software,None,None,false,plan.video_bps,&web);
+            assert!(cmd.args.windows(2).any(|p|p[0]=="-movflags"&&p[1]=="+faststart"));
+            run_encoder(&cmd,"WEB optimized timecode fixture",&cancel).unwrap();
+            let moov=|bytes:&[u8]|bytes.windows(4).position(|p|p==b"moov").unwrap();
+            let mdat=|bytes:&[u8]|bytes.windows(4).position(|p|p==b"mdat").unwrap();
+            let bytes=fs::read(&web).unwrap();
+            assert!(moov(&bytes)<mdat(&bytes));
+            let bytes=fs::read(&output).unwrap();
+            assert!(mdat(&bytes)<moov(&bytes));
+            let out=media::probe(&ffprobe,&web,&cancel).unwrap();
+            assert!(crate::archive::valid_output(&info,&out,&plan),"{:?}",crate::archive::output_issue(&info,&out,&plan));
+            assert_eq!(crate::archive::video(&out).unwrap().raw["tags"]["timecode"].as_str(),Some("01:02:03:04"));
             if hybrid_supported(&ffmpeg,&cancel){
                 let hybrid=dir.0.join(if archive{"archive-hybrid.mp4"}else{"normal-hybrid.mp4"});
                 let mut cmd=encode_command(&req,&info,&plan,clock,false,Route::Software,None,None,false,plan.video_bps,&hybrid);

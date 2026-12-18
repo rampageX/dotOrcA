@@ -301,11 +301,11 @@ pub unsafe extern "C" fn orca_get_directory(kind:i32,out:*mut c_char,cap:usize) 
 #[repr(C)]
 #[derive(Clone,Copy)]
 pub struct UiPolicy {
-    retry:[c_char;12],budget:[c_char;12],peak:[c_char;12],vbv:[c_char;12],bpp:i32,recover:i32,
+    retry:[c_char;12],budget:[c_char;12],peak:[c_char;12],vbv:[c_char;12],bpp:i32,recover:i32,web_optimize:i32,
 }
 impl UiPolicy {
     fn from_policy(p:CompressionPolicy)->Self {
-        let mut v=Self{retry:[0;12],budget:[0;12],peak:[0;12],vbv:[0;12],bpp:i32::from(p.allow_bpp_downscale),recover:i32::from(p.skip_recoverable_errors)};
+        let mut v=Self{retry:[0;12],budget:[0;12],peak:[0;12],vbv:[0;12],bpp:i32::from(p.allow_bpp_downscale),recover:i32::from(p.skip_recoverable_errors),web_optimize:i32::from(p.web_optimize)};
         for (buf,n) in [(&mut v.retry,p.retry_limit_minutes),(&mut v.budget,p.video_budget_percent),(&mut v.peak,p.peak_percent),(&mut v.vbv,p.vbv_percent)] {
             unsafe{write_text(buf.as_mut_ptr(),buf.len(),&n.to_string());}
         }
@@ -318,9 +318,9 @@ impl UiPolicy {
             if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit){return None;}
             std::str::from_utf8(&bytes).ok()?.parse::<u32>().ok()
         };
-        if !(0..=1).contains(&self.bpp)||!(0..=1).contains(&self.recover){return None;}
+        if !(0..=1).contains(&self.bpp)||!(0..=1).contains(&self.recover)||!(0..=1).contains(&self.web_optimize){return None;}
         let p=CompressionPolicy{retry_limit_minutes:number(&self.retry)?,video_budget_percent:number(&self.budget)?,
-            peak_percent:number(&self.peak)?,vbv_percent:number(&self.vbv)?,allow_bpp_downscale:self.bpp==1,skip_recoverable_errors:self.recover==1,..CompressionPolicy::default()};
+            peak_percent:number(&self.peak)?,vbv_percent:number(&self.vbv)?,allow_bpp_downscale:self.bpp==1,skip_recoverable_errors:self.recover==1,web_optimize:self.web_optimize==1,..CompressionPolicy::default()};
         p.valid().then_some(p)
     }
 }
@@ -1179,7 +1179,7 @@ mod tests {
     fn config_values_and_paths_are_validated() {
         let default=CompressionPolicy::default();
         assert_eq!(UiPolicy::from_policy(default).parse(),Some(default));
-        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:88,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false,..CompressionPolicy::default()};
+        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:88,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false,web_optimize:true,..CompressionPolicy::default()};
         assert_eq!(UiPolicy::from_policy(custom).parse(),Some(custom));
         assert!(UiPolicy::from_policy(CompressionPolicy{peak_percent:99,..default}).parse().is_none());
         assert!(settings_valid("100","50",1,2,3));
