@@ -2,13 +2,7 @@
 use super::*;
 use crate::archive::{self,Receipt};
 fn invalid(s:&str)->io::Error{io::Error::other(s.to_owned())}
-fn target(source:&Path,output:&Path)->io::Result<PathBuf>{
-    let ext=output.extension().and_then(|s|s.to_str()).ok_or_else(||invalid("Missing output extension"))?;
-    if !["mp4","mkv"].iter().any(|e|ext.eq_ignore_ascii_case(e)){return Err(invalid("Unexpected output container"));}
-    if source.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case(ext)){
-        Ok(source.to_path_buf())
-    }else{Ok(source.with_extension(ext))}
-}
+fn target(source:&Path,output:&Path)->io::Result<PathBuf>{archive::replacement_target(source,output)}
 fn checked_pair(job:&Job,ffprobe:&Path)->io::Result<(PathBuf,PathBuf,PathBuf,Receipt)>{
     if !job.warning_replace_ready(){return Err(invalid("Not an eligible warning replacement"));}
     let source=fs::canonicalize(&job.source)?;
@@ -165,8 +159,8 @@ pub(super) fn replace_warning(shared:&Shared,job:Arc<Job>,ffprobe:&Path){
         check_queue_conflicts(shared,&job,&source,&output,&destination)?;
         // No destructive step starts if shutdown happened during validation.
         if shared.state.lock().unwrap_or_else(|e|e.into_inner()).closing{return Err(invalid("Application closing"));}
-        let in_place=archive::same_path(&source,&destination);
-        archive::commit_same_name(&source,&output,&destination,receipt,in_place).map(|outcome|(destination,outcome))
+        let copy_required=source.parent()!=output.parent();
+        archive::replace_original(&source,&output,&destination,receipt,copy_required,&AtomicBool::new(false)).map(|outcome|(destination,outcome))
     });
     let mut view=(*job).clone();
     let notice=match result{
@@ -196,7 +190,7 @@ pub(super) fn replace_warning(shared:&Shared,job:Arc<Job>,ffprobe:&Path){
         entry.view=Arc::new(view);
         let record=Arc::clone(&entry.view);enqueue_log(&mut state,record);
     }
-    state.archive_deleting=false;state.archive_notice=Some(notice);shared.ready.notify_all();
+    state.archive_notice=Some(notice);shared.ready.notify_all();
 }
 #[cfg(test)]
 mod tests{

@@ -4,7 +4,7 @@ use std::ffi::CStr;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language { #[default] En, Zh }
 #[derive(Clone, Copy)]
-pub enum Msg { PositiveMiB, PercentRange, InvalidResolution, WorkerStopped, AbsolutePath, WorkerUnavailable, WaitStop, QueueFull, IdExhausted, WaitClear, QueueUnavailable, ResetFinished, CancelBefore, SoftwareFallback, RouteReason, NoCompatible, Preflight, EncoderFailed, Oversize, SourceEmpty, ZeroLimit, MakeOutput, MissingTool, OutputMetadata, CancelDuring, SourceWithin, SourceRetained, Exists, ExistsRetained, ProcessFailed, HardwareUnavailable, AccessDenied, LogFailed, Unknown, UnknownDepth, UnknownFps, UnknownPixel, Bwdif, OriginalCadence, Depth, Fps, TargetSummary, Container, Video, Color, Audio, Subtitle, LocateExe, ExeDirectory, StartQueue, InvalidLength, InvalidUtf8, WholeTarget, InvalidCodec, InvalidMode, QueueSummary, Clearing, Reading, DiagnosticShort, Queued, WaitingWorker, Inspecting, Checking, Encoding, Validating, Retrying, Cancelling, Saved, Skipped, Failed, Cancelled, SourceStatus, SizeUnknown, TargetStatus, MaxStatus, OriginalRetained, SettingsStart, RetryStatus, OutputStatus, ErrorHeader, Failure, SkipDetail, SourceSize, SourcePath, NoSourceMeta, Planned, Destination, SavedOutput, NoOutputMeta, NotAvailable, ConfigError, ConfigRead, NoTimeBase, TimeBaseLarge, EmptyOutput, MissingStreams, MissingFormat, InvalidStream, NotRegular, ProbeLimit, DetectCancelled, AbsoluteFfmpeg, AbsoluteExe, ExeExtension, CancelledLaunch, StdoutPanic, StderrPanic, DiskFull, InvalidDestination, SourceChanged, DynamicHdr, CapacityExceeded, UnsupportedMedia, UnknownDuration, UnsupportedStreams, UnknownGeometry, UnknownChannels, InsufficientCapacity, RateOverflow, NoRoute, IoError, EncodingToolQuery, ProbeError, HardwareNotListed, AdapterAbsent, SuspendedThreads, InitialThread, ThreadOwner, SuspendCount, LowBpp, AdaptiveScale, SpeedStatus, NvencNo10Bit, NvencOptions, NvencUnknown, VideoBrief, SourceMetadata, Progressive, Interlaced, MetadataReading, AttemptRate, VideoPipeline, CudaPipeline, CpuFilters, OversizeAccepted, OversizeSaved, InvalidPolicy, CompressionPolicy, Enabled, Disabled, HybridCudaPipeline, UnknownCudaPipeline, FrameLimit, InvalidFrameLimit, ClipboardImport, ClipboardUnreadable, ClipboardImportError, ArchiveAlreadyAv1, ArchiveLowRate, ArchiveExtraStreams, ArchiveNoGain, ArchiveInvalidOutput, ArchiveNoReceipt, ArchivePlan, ArchiveDeleting, ArchiveQueueBusy, ArchiveNothingToDelete, ArchiveDeleted, ArchiveDeleteFailed, ArchiveDeleteSummary, ArchiveAuto, ArchiveRecovery, ArchiveSameNameDone, ArchiveIgnoreHint, ArchiveBlockedTrack, MediaDuration, VideoDuration, RecoveryPolicy, RecoveryDiagnostic, RecoverySaved, RecoveryInvalidOutput, EtaStatus, ReviewWaiting, ReviewUnavailable, ReviewReplacing, ReviewReplaced, ReviewReplaceFailed, RepairingOutput, NvencEffective, ReviewConflict, ReviewPathConflict, ArchiveIgnoreTimecode }
+pub enum Msg { PositiveMiB, PercentRange, InvalidResolution, WorkerStopped, AbsolutePath, WorkerUnavailable, WaitStop, QueueFull, IdExhausted, WaitClear, QueueUnavailable, ResetFinished, CancelBefore, SoftwareFallback, RouteReason, NoCompatible, Preflight, EncoderFailed, Oversize, SourceEmpty, ZeroLimit, MakeOutput, MissingTool, OutputMetadata, CancelDuring, SourceWithin, SourceRetained, Exists, ExistsRetained, ProcessFailed, HardwareUnavailable, AccessDenied, LogFailed, Unknown, UnknownDepth, UnknownFps, UnknownPixel, Bwdif, OriginalCadence, Depth, Fps, TargetSummary, Container, Video, Color, Audio, Subtitle, LocateExe, ExeDirectory, StartQueue, InvalidLength, InvalidUtf8, WholeTarget, InvalidCodec, InvalidMode, QueueSummary, Clearing, Reading, DiagnosticShort, Queued, WaitingWorker, Inspecting, Checking, Encoding, Validating, Retrying, Cancelling, Saved, Skipped, Failed, Cancelled, SourceStatus, SizeUnknown, TargetStatus, MaxStatus, OriginalRetained, SettingsStart, RetryStatus, OutputStatus, ErrorHeader, Failure, SkipDetail, SourceSize, SourcePath, NoSourceMeta, Planned, Destination, SavedOutput, NoOutputMeta, NotAvailable, ConfigError, ConfigRead, NoTimeBase, TimeBaseLarge, EmptyOutput, MissingStreams, MissingFormat, InvalidStream, NotRegular, ProbeLimit, DetectCancelled, AbsoluteFfmpeg, AbsoluteExe, ExeExtension, CancelledLaunch, StdoutPanic, StderrPanic, DiskFull, InvalidDestination, SourceChanged, DynamicHdr, CapacityExceeded, UnsupportedMedia, UnknownDuration, UnsupportedStreams, UnknownGeometry, UnknownChannels, InsufficientCapacity, RateOverflow, NoRoute, IoError, EncodingToolQuery, ProbeError, HardwareNotListed, AdapterAbsent, SuspendedThreads, InitialThread, ThreadOwner, SuspendCount, LowBpp, AdaptiveScale, SpeedStatus, NvencNo10Bit, NvencOptions, NvencUnknown, VideoBrief, SourceMetadata, Progressive, Interlaced, MetadataReading, AttemptRate, VideoPipeline, CudaPipeline, CpuFilters, OversizeAccepted, OversizeSaved, InvalidPolicy, CompressionPolicy, Enabled, Disabled, HybridCudaPipeline, UnknownCudaPipeline, FrameLimit, InvalidFrameLimit, ClipboardImport, ClipboardUnreadable, ClipboardImportError, ArchiveAlreadyAv1, ArchiveLowRate, ArchiveExtraStreams, ArchiveNoGain, ArchiveInvalidOutput, ArchiveNoReceipt, ArchivePlan, ArchiveDeleting, ArchiveQueueBusy, ArchiveNothingToDelete, ArchiveDeleted, ArchiveDeleteFailed, ArchiveDeleteSummary, ArchiveAuto, ArchiveRecovery, ArchiveSameNameDone, ArchiveIgnoreHint, ArchiveBlockedTrack, MediaDuration, VideoDuration, RecoveryPolicy, RecoveryDiagnostic, RecoverySaved, RecoveryInvalidOutput, EtaStatus, ReviewWaiting, ReviewUnavailable, ReviewReplacing, ReviewReplaced, ReviewReplaceFailed, RepairingOutput, NvencEffective, ReviewConflict, ReviewPathConflict, ArchiveIgnoreTimecode, ReturningOutput, ReviewBatchChanged, ReviewBatchProgress, ReviewBatchDone }
 const MESSAGES: &[(&str, &str)] = &[
     ("Enter a positive whole number of MiB within range.", "请输入范围内的正整数 MiB。"),
     ("Enter a whole percentage from 1 to 100.", "请输入 1 至 100 的整数百分比。"),
@@ -178,7 +178,7 @@ const MESSAGES: &[(&str, &str)] = &[
     ("Originals deleted: {}; failed: {}", "已删除原文件：{} 个；失败：{} 个"),
     ("Auto (BPP 0.04)", "自动（BPP 0.04）"),
     ("Original retained in recovery folder: {} | {}", "原文件保存在恢复目录：{} | {}"),
-    ("Same-name output published; original replaced or deleted", "同名成品已发布，原文件已替换或删除"),
+    ("Replacement output published in source directory", "替换成品已发布到源目录"),
     ("Archive: ignoring RTP hint track {}", "存档：忽略 RTP 提示轨 {}"),
     ("Archive: unsupported track {}", "存档：不支持的额外轨道 {}"),
     ("Duration: {}", "时长：{}"),
@@ -198,6 +198,10 @@ const MESSAGES: &[(&str, &str)] = &[
     ("The warning task is still owned by its encoder. Try again shortly.", "警告任务仍由编码线程持有，请稍后重试。"),
     ("Related file is used by another task, or its path is not yet confirmed: {}", "相关文件被其他任务使用，或其路径尚未确认：{}"),
     ("Timecode track {}: mapped video metadata retained where supported; original data track not copied", "时间码轨 {}：兼容封装保留视频时间码元数据，不直接复制原数据轨"),
+    ("Returning and verifying output before original replacement", "正在回传并校验成品，准备替换源文件"),
+    ("Eligible warnings changed; reopen the confirmation.", "可确认的警告任务已变化，请重新确认。"),
+    ("Batch replacement: {} / {} finished", "批量确认替换：{} / {} 已处理"),
+    ("Batch replacement: {} replaced, {} failed, {} not started", "批量确认替换：{} 成功，{} 失败，{} 未执行"),
 ];
 const LABELS: &[(&CStr, &CStr)] = &[
     (c"Details", c"详情"),
@@ -271,8 +275,8 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"Use global", c"与全局一致"),
     (c"Source directory", c"源文件目录"),
     (c"Custom", c"自定义"),
-    (c"Output same name", c"输出同名文件"),
-    (c"In archive mode, after successful encoding the original is deleted automatically and the output keeps the original basename and selected archive container extension.", c"存档模式下，成功转码后，自动删除源文件，并且把成功的文件改名为原文件主名（按存档封装确定扩展名）。"),
+    (c"Replace original", c"替换源文件"),
+    (c"Encode in the selected directory, then verify and replace the original in its source directory. Runs one job at a time (SFE where supported).", c"在所选目录压缩，验证后回传并替换源目录文件。单任务运行（支持时启用 SFE）。"),
     (c"Skip all recoverable errors", c"跳过所有可忽略的错误"),
     (c"Outputs with errors use _WARN and retain originals; fatal errors still fail.", c"有错误的成品追加 _WARN 并保留原文件；不可恢复错误仍失败。"),
     (c"%u/%u finished", c"%u/%u 已结束"),
@@ -316,10 +320,13 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"Parallel jobs",c"并行任务数"),
     (c"1: request dual-engine SFE for supported AV1/HEVC NVENC. 2: original hardware-limited parallelism. Running jobs finish normally.",c"1：支持时 AV1/HEVC NVENC 使用双核 SFE。2：保持原硬件并行限制。正在运行的任务正常完成。"),
     (c"Portable output directory",c"程序同级 output 目录"),
-    (c"Normal mode: output same name",c"普通模式：输出同名文件"),
-    (c"After validation, a smaller output replaces or permanently removes the original. Warnings retain the original.",c"成品验证通过且更小后，替换或永久删除原文件；警告成品保留原文件。"),
+    (c"Normal mode: replace original",c"普通模式：替换源文件"),
+    (c"Encode in the selected directory, verify and replace in the source directory. One job at a time (SFE where supported); warnings retain originals.",c"在所选目录压缩，验证后回传并替换源文件。单任务运行（支持时启用 SFE）；警告保留原文件。"),
     (c"Optimize for WEB playback", c"为 WEB 播放优化"),
     (c"MP4 only: FastStart moves metadata to the front after encoding; disables hybrid fragment protection.", c"仅 MP4：压缩后移动元数据到文件头，关闭 hybrid 分片保护。"),
+    (c"Confirm all replacements", c"全部确认替换"),
+    (c"Confirm that you have reviewed every eligible warning output.", c"请确认已人工验收全部符合条件的警告成品。"),
+    (c"%d eligible warning outputs. Originals are permanently replaced only after independent verification. Transfers are serial.", c"%d 个合格警告成品。逐个回传并独立校验，通过后永久替换源文件。"),
 ];
 pub fn label(lang: Language, id: u32) -> &'static CStr { let pair = LABELS.get(id as usize).copied().unwrap_or((c"", c"")); if lang == Language::Zh { pair.1 } else { pair.0 } }
 pub fn literal(lang: Language, key: Msg) -> &'static str { let p = MESSAGES[key as usize]; if lang == Language::Zh { p.1 } else { p.0 } }

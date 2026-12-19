@@ -107,6 +107,7 @@ pub enum Event<'a> {
     },
     Validating,
     Repairing,
+    Returning,
     RecoverableDiagnostic(&'a str),
     Diagnostic(&'a str),
     Destination(&'a Path),
@@ -771,8 +772,14 @@ fn encode_inner(
         if !destination.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case(ext)){destination.set_extension(ext);}
     }
     observe(Event::Destination(&destination));
+    let replacement=if same_name{
+        let target=crate::archive::replacement_target(&source_path,&destination).map_err(Error::Io)?;
+        if !crate::archive::same_path(&source_path,&target){check_destination(&target)?;}
+        Some(target)
+    }else{None};
     let in_place=same_name&&crate::archive::same_path(&source_path,&destination);
     if !in_place{check_destination(&destination)?;}
+    let return_copy=same_name&&source_path.parent()!=Some(directory.as_path());
     if same_name&&(source_stamp.is_none()||crate::archive::stamp(request.source).ok()!=source_stamp){return Err(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::ArchiveNoReceipt)));}
     unchanged(&source.path, &source_meta, cancel)?;
     let interlaced = matches!(
@@ -937,11 +944,22 @@ fn encode_inner(
                 let receipt=archive_receipt.ok_or(Error::UnsupportedMedia(crate::text::en(crate::text::Msg::ArchiveNoReceipt)))?;
                 File::options().write(true).open(&output).and_then(|f|f.sync_all()).map_err(|e|io_error(e,cancel))?;
                 check_cancel(cancel)?;
-                let outcome=crate::archive::commit_same_name(&source_path,&output,&destination,receipt,in_place).map_err(Error::Io)?;
+                let target=replacement.as_ref().expect("replacement target");
+                if return_copy{observe(Event::Returning);}
+                // From here on even a cancellation retains the validated
+                // local product. Never make a transfer error burn the encode.
+                let outcome=match crate::archive::replace_original(&source_path,&output,target,receipt,return_copy,cancel){
+                    Ok(result)=>result,
+                    Err(e)=>{
+                        stage.1=true;observe(Event::Retained(&output));
+                        return Err(Error::Io(e));
+                    }
+                };
+                if outcome.warning.is_some()&&output.exists(){stage.1=true;observe(Event::Retained(&output));}
                 if overage_allowed{observe(Event::OversizeAccepted{measured:bytes,limit:plan.limit_bytes,minutes:request.policy.retry_limit_minutes});}
-                return Ok(Published{path:destination,bytes,route,selection:decision.selection,
+                return Ok(Published{path:target.clone(),bytes,route,selection:decision.selection,
                     video_bps:rate,elapsed:start.elapsed(),
-                    archive_receipt:if archive&&!outcome.original_deleted&&!outcome.original_replaced{Some(receipt)}else{None},
+                    archive_receipt:None,
                     archive_original_deleted:outcome.original_deleted,archive_original_replaced:outcome.original_replaced,archive_warning:outcome.warning,recovered_errors:false,review_receipt:None});
             }
             publish(&output,&final_destination,cancel)?;
@@ -966,7 +984,7 @@ fn encode_inner(
     }
     unreachable!("the last capacity retry returns a result")
     })();
-    if outcome.is_err()&&!matches!(&outcome,Err(Error::Cancelled|Error::ArchiveSkipped(_)))&&(!matches!(&outcome,Err(Error::DiskFull))||reached_end){
+    if !stage.1&&outcome.is_err()&&!matches!(&outcome,Err(Error::Cancelled|Error::ArchiveSkipped(_)))&&(!matches!(&outcome,Err(Error::DiskFull))||reached_end){
         // No cleanup of a nonempty candidate on unexpected failure.
         for candidate in [&staged,&repaired]{
             if fs::metadata(candidate).is_ok_and(|m|m.is_file()&&m.len()>0){

@@ -1,9 +1,18 @@
 //! Archive policy and explicit original removal. Only validated, smaller
 //! outputs with matching source/output identities can authorize deletion.
 use crate::{budget::{self,Plan},media::{MediaInfo,Stream},text::{self,Msg}};
-use std::{io,path::Path};
+use std::{io,path::{Path,PathBuf},sync::atomic::AtomicBool};
 pub(crate) fn video(info:&MediaInfo)->Option<&Stream>{
     info.streams.iter().find(|s|s.kind.as_deref()==Some("video")&&!s.attached_picture)
+}
+/// A replacement always resides beside the original. Only its container
+/// extension may change; preserve the original basename and case otherwise.
+pub(crate) fn replacement_target(source:&Path,encoded:&Path)->io::Result<PathBuf>{
+    let ext=encoded.extension().and_then(|e|e.to_str()).ok_or_else(||io::Error::other("No output extension"))?;
+    if !["mp4","mkv"].iter().any(|e|ext.eq_ignore_ascii_case(e)){return Err(io::Error::other("Invalid output container"));}
+    Ok(if source.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case(ext)){
+        source.to_path_buf()
+    }else{source.with_extension(ext)})
 }
 fn integer(v:&serde_json::Value)->Option<u64>{
     v.as_u64().or_else(||v.as_str()?.parse().ok()).filter(|&n|n>0)
@@ -281,6 +290,9 @@ mod native{
         let src=open(source,0x10080,1)?;
         let out=open(staged,0x10080,1)?;
         check_receipt(&src,&out,receipt)?;
+        commit_locked(src,out,source,destination,in_place)
+    }
+    fn commit_locked(src:File,out:File,source:&Path,destination:&Path,in_place:bool)->io::Result<CommitOutcome>{
         if in_place{
             if !same_path(source,destination){return Err(io::Error::other("Original target changed"));}
             let dir=recovery_dir(source)?;
@@ -313,6 +325,67 @@ mod native{
         }
     }
 
+    /// Copy a validated local candidate into a private directory beside the
+    /// source. Keep the original and local candidate locked through transfer
+    /// and publication; verify the actual read-back bytes before any rename.
+    pub(super) fn replace_remote(source:&Path,staged:&Path,destination:&Path,receipt:Receipt,cancel:&AtomicBool)->io::Result<CommitOutcome>{
+        use std::io::{Read,Write,Seek,SeekFrom};
+        use std::sync::atomic::Ordering;
+        use sha2::{Digest,Sha256};
+        let cancelled=||if cancel.load(Ordering::Acquire){Err(io::Error::new(io::ErrorKind::Interrupted,"Replacement cancelled"))}else{Ok(())};
+        cancelled()?;
+        let src=open(source,0x10080,1)?;
+        let mut local=open(staged,0x80010080,1)?;
+        check_receipt(&src,&local,receipt)?;
+        let dir=recovery_dir(source)?;
+        let remote=dir.join("transfer.tmp");
+        let mut output=match OpenOptions::new().read(true).write(true).create_new(true).access_mode(0xC0010080).share_mode(1).custom_flags(0x00200000).open(&remote){
+            Ok(f)=>f,Err(e)=>{let _=std::fs::remove_dir(&dir);return Err(e);}
+        };
+        let transfer=(||->io::Result<()>{
+            let mut buf=vec![0u8;1024*1024];
+            let mut original=Sha256::new();let mut written=0u64;
+            loop{
+                cancelled()?;let n=local.read(&mut buf)?;if n==0{break;}
+                output.write_all(&buf[..n])?;original.update(&buf[..n]);written+=n as u64;
+            }
+            if written!=receipt.output.length{return Err(io::Error::other("Transfer length mismatch"));}
+            output.sync_all()?;
+            output.seek(SeekFrom::Start(0))?;
+            let mut actual=Sha256::new();let mut read=0u64;
+            loop{
+                cancelled()?;let n=output.read(&mut buf)?;if n==0{break;}
+                actual.update(&buf[..n]);read+=n as u64;
+            }
+            if read!=written||actual.finalize()!=original.finalize(){return Err(io::Error::other("Transferred output SHA-256 mismatch"));}
+            check_receipt(&src,&local,receipt)?;
+            let remote_stamp=info(&output)?;
+            if remote_stamp.length!=written||(remote_stamp.volume,remote_stamp.index)==(receipt.source.volume,receipt.source.index){
+                return Err(io::Error::other("Transferred file identity mismatch"));
+            }
+            cancelled()
+        })();
+        if let Err(e)=transfer{
+            let cleanup=dispose(&output);drop(output);let _=std::fs::remove_dir(&dir);
+            return Err(io::Error::new(e.kind(),format!("{e}; local output retained; transfer cleanup: {} ({:?})",remote.display(),cleanup.err())));
+        }
+        let remote_stamp=info(&output).map_err(|e|io::Error::other(format!("Cannot verify transfer identity: {} | {e}",remote.display())))?;
+        let in_place=same_path(source,destination);
+        let outcome=commit_locked(src,output,source,destination,in_place);
+        if outcome.is_err(){
+            // Never delete by pathname without checking the exact transfer identity.
+            if let Ok(file)=open(&remote,0x10080,1){if info(&file).ok()==Some(remote_stamp){let _=dispose(&file);}}
+        }
+        let _=std::fs::remove_dir(&dir);
+        let mut outcome=outcome.map_err(|e|io::Error::new(e.kind(),format!("{e}; local candidate retained; transfer directory: {}",dir.display())))?;
+        if outcome.original_deleted{
+            if let Err(e)=dispose(&local){
+                outcome.warning=Some(format!("Verified replacement saved; local output retained: {} | {e}",staged.display()));
+            }
+        }
+        Ok(outcome)
+    }
+
     pub(super) fn remove_temp(path:&Path,stamp:Stamp)->io::Result<()>{
         let file=open(path,0x10080,1)?;
         if info(&file)?!=stamp{return Err(io::Error::other("Temporary file identity changed"));}
@@ -343,9 +416,23 @@ pub(crate) fn remove_checked(source:&Path,output:&Path,receipt:Receipt)->io::Res
     #[cfg(windows)]{native::remove(source,output,receipt)}
     #[cfg(not(windows))]{let _=(source,output,receipt);Err(io::Error::new(io::ErrorKind::Unsupported,"Windows handle deletion required"))}
 }
+#[cfg(all(test,windows))]
 pub(crate) fn commit_same_name(source:&Path,staged:&Path,destination:&Path,receipt:Receipt,in_place:bool)->io::Result<CommitOutcome>{
     #[cfg(windows)]{native::commit(source,staged,destination,receipt,in_place)}
     #[cfg(not(windows))]{let _=(source,staged,destination,receipt,in_place);Err(io::Error::new(io::ErrorKind::Unsupported,"Windows handle replacement required"))}
+}
+pub(crate) fn replace_original(source:&Path,staged:&Path,destination:&Path,receipt:Receipt,copy_required:bool,cancel:&AtomicBool)->io::Result<CommitOutcome>{
+    if replacement_target(source,destination)?!=destination||
+        !staged.extension().and_then(|e|e.to_str()).zip(destination.extension().and_then(|e|e.to_str())).is_some_and(|(a,b)|a.eq_ignore_ascii_case(b)){
+        return Err(io::Error::other("Replacement target must be in source directory and use the encoded container"));
+    }
+    // The staged file may have a private filename; the destination's extension
+    // is the container identity, not the staged basename.
+    #[cfg(windows)]{
+        if copy_required{native::replace_remote(source,staged,destination,receipt,cancel)}
+        else{native::commit(source,staged,destination,receipt,same_path(source,destination))}
+    }
+    #[cfg(not(windows))]{let _=(receipt,copy_required,cancel);Err(io::Error::other("Windows handle replacement required"))}
 }
 #[cfg(test)]
 mod tests{
@@ -487,6 +574,43 @@ mod tests{
         assert!(!src.exists());
         assert_eq!(std::fs::read(new).unwrap(),vec![4;32]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn replacement_returns_to_source_directory_and_never_overwrites_third_file(){
+        use std::sync::atomic::Ordering;
+        let root=std::env::temp_dir().join(format!("orca-return-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&root);std::fs::create_dir_all(root.join("work")).unwrap();
+        let root=std::fs::canonicalize(root).unwrap();
+        let src=root.join("原文件 & !.MP4");let staged=root.join("work").join("encoded.mp4");
+        let original=vec![1u8;3*1024*1024];let encoded=vec![2u8;1024*1024+7];
+        std::fs::write(&src,&original).unwrap();std::fs::write(&staged,&encoded).unwrap();
+        let receipt=Receipt{source:stamp(&src).unwrap(),output:stamp(&staged).unwrap()};
+        let cancel=AtomicBool::new(true);
+        assert!(replace_original(&src,&staged,&src,receipt,true,&cancel).is_err());
+        assert_eq!(std::fs::read(&src).unwrap(),original);assert_eq!(std::fs::read(&staged).unwrap(),encoded);
+        cancel.store(false,Ordering::Release);
+        let mut wrong=receipt;wrong.source.length+=1;
+        assert!(replace_original(&src,&staged,&src,wrong,true,&cancel).is_err());
+        assert_eq!(std::fs::read(&src).unwrap(),original);
+        assert!(replace_original(&src,&staged,&root.join("other.mp4"),receipt,true,&cancel).is_err());
+        let result=replace_original(&src,&staged,&src,receipt,true,&cancel).unwrap();
+        assert!(result.original_deleted&&result.original_replaced&&result.warning.is_none());
+        assert_eq!(std::fs::read(&src).unwrap(),encoded);assert!(!staged.exists());
+        // A different container must not overwrite an existing sibling.
+        let src2=root.join("other.mkv");let target=root.join("other.mp4");
+        std::fs::write(&src2,&original).unwrap();std::fs::write(&target,b"third file").unwrap();
+        std::fs::write(&staged,&encoded).unwrap();
+        let receipt=Receipt{source:stamp(&src2).unwrap(),output:stamp(&staged).unwrap()};
+        assert!(replace_original(&src2,&staged,&target,receipt,true,&cancel).is_err());
+        assert_eq!(std::fs::read(&src2).unwrap(),original);
+        assert_eq!(std::fs::read(&target).unwrap(),b"third file");
+        assert_eq!(std::fs::read(&staged).unwrap(),encoded);
+        std::fs::remove_file(&target).unwrap();
+        let result=replace_original(&src2,&staged,&target,receipt,true,&cancel).unwrap();
+        assert!(result.original_deleted&&!src2.exists()&&!staged.exists());
+        assert_eq!(std::fs::read(&target).unwrap(),encoded);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(windows)]
     #[test]

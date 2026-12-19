@@ -30,6 +30,7 @@ extern int32_t orca_import_clipboard(const char *text, size_t len);
 extern int32_t orca_start(const char *size, size_t size_len, int32_t mode, int32_t codec, uint32_t edge, int32_t fps);
 extern int32_t orca_action(uint32_t action, uint32_t id);
 extern int32_t orca_archive_delete_count(void);
+extern int32_t orca_warning_batch_count(void);
 extern int32_t orca_frame(char *out, size_t capacity, uint32_t *count);
 extern int32_t orca_taskbar_progress(void);
 extern int32_t orca_row(uint32_t index, orca_job_row *out, size_t capacity);
@@ -78,7 +79,7 @@ typedef struct {
     char all[DETAIL_CAP * 2];
 } detail_state;
 
-enum { CANCEL = 1, CLEAR_FINISHED, CLEAR_ALL, RESET, ARCHIVE_DELETE, REVIEW_REPLACE };
+enum { CANCEL = 1, CLEAR_FINISHED, CLEAR_ALL, RESET, ARCHIVE_DELETE, REVIEW_REPLACE, REVIEW_BATCH };
 static const uint32_t edges[] = { 3840, 2560, 1920, 1280 };
 
 typedef struct {
@@ -99,6 +100,8 @@ typedef struct {
     bool confirm_clear_all;
     bool confirm_archive_delete;
     bool confirm_review_replace;
+    bool confirm_review_batch;
+    int review_batch_count;
     uint32_t review_id;
     char review_name[1024];
     bool clipboard_pending;
@@ -396,7 +399,7 @@ static void result_filter_button(cui_ctx *ui,window_state *w,uint32_t filter,con
     cui_pop_id(ui);
 }
 static bool context_allowed(const window_state *w) {
-    return !w->confirm_clear_all && !w->confirm_archive_delete && !w->confirm_review_replace;
+    return !w->confirm_clear_all && !w->confirm_archive_delete && !w->confirm_review_replace && !w->confirm_review_batch;
 }
 static void context_request(window_state *w, uint32_t id) {
     if (!context_allowed(w) || !GetCursorPos(&w->context_pos)) return;
@@ -1077,7 +1080,7 @@ static void frame(cui_ctx *ui, void *user) {
         cui_request_wakeup(ui, 0.05f);
     }
 
-    if (!window->confirm_clear_all && !window->confirm_archive_delete) {
+    if (!window->confirm_clear_all && !window->confirm_archive_delete && !window->confirm_review_batch) {
         collect_drop(ui, window);
         shell_drain(window);
         if (window->clipboard_pending) {
@@ -1100,6 +1103,7 @@ static void frame(cui_ctx *ui, void *user) {
         if(used<sizeof(notice))snprintf(notice+used,sizeof(notice)-used," | Taskbar HRESULT 0x%08lX",(unsigned long)window->taskbar_error);
     }
     int delete_count=orca_archive_delete_count();
+    int review_count=orca_warning_batch_count();
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 20, .gap = 12,
                .bg = CUI_COLOR_BACKGROUND) {
         cui_row(ui,.width=CUI_FILL,.gap=12) {
@@ -1204,6 +1208,11 @@ static void frame(cui_ctx *ui, void *user) {
                 window->confirm_clear_all = true;
                 cui_request_redraw(ui);
             }
+            if(review_count>0){
+                if(cui_button(ui,orca_label(L_REVIEW_BATCH))){
+                    window->review_batch_count=review_count;window->confirm_review_batch=true;cui_request_redraw(ui);
+                }
+            }
             if(window->target_mode==2||delete_count!=0){
                 if(cui_button(ui,orca_label(L_ARCHIVE_DELETE),.disabled=delete_count<=0)){
                     window->confirm_archive_delete=true;cui_request_redraw(ui);
@@ -1219,6 +1228,19 @@ static void frame(cui_ctx *ui, void *user) {
                 if(cui_button(ui,orca_label(L_KEEP))){window->confirm_review_replace=false;cui_request_redraw(ui);}
                 if(cui_button(ui,orca_label(L_REVIEW_REPLACE),.variant=CUI_BUTTON_PRIMARY)){
                     window->confirm_review_replace=false;action(ui,window,REVIEW_REPLACE,window->review_id);
+                }
+            }
+        }
+    }
+    if(window->confirm_review_batch){
+        char warning[512];
+        snprintf(warning,sizeof(warning),orca_label(L_REVIEW_BATCH_WARNING),window->review_batch_count);
+        cui_dialog(ui,orca_label(L_REVIEW_BATCH),&window->confirm_review_batch,.width=560,.description=orca_label(L_REVIEW_BATCH_CONFIRM)){
+            cui_text(ui,warning,.width=CUI_FILL);
+            cui_dialog_footer(ui){
+                if(cui_button(ui,orca_label(L_KEEP))){window->confirm_review_batch=false;cui_request_redraw(ui);}
+                if(cui_button(ui,orca_label(L_REVIEW_BATCH),.variant=CUI_BUTTON_PRIMARY,.disabled=review_count!=window->review_batch_count)){
+                    window->confirm_review_batch=false;action(ui,window,REVIEW_BATCH,(uint32_t)window->review_batch_count);
                 }
             }
         }

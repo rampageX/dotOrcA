@@ -8,6 +8,7 @@ use crate::{
     pipeline::{self, EncodeRequest, Event},
 };
 use std::{
+    collections::VecDeque,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -193,6 +194,7 @@ pub struct Job {
     pub encoder: Option<&'static str>,
     pub progress_percent: Option<u8>,
     pub repairing: bool,
+    pub returning: bool,
     pub video_acceleration: VideoAcceleration,
     pub speed: Option<f64>,
     pub eta_seconds: Option<u64>,
@@ -248,6 +250,7 @@ impl Job {
             encoder: None,
             progress_percent: None,
             repairing:false,
+            returning:false,
             video_acceleration: VideoAcceleration::Unknown,
             speed: None,
             eta_seconds:None,
@@ -293,18 +296,20 @@ struct State {
     active: Vec<(u32, String)>,
     parallelism: usize,
     parallel_limit: ParallelJobs,
-    active_split_frame: bool,
+    active_exclusive: bool,
     log_sender: Option<mpsc::SyncSender<Arc<Job>>>,
     log_error: Option<String>,
     archive_pending:Option<Vec<Arc<Job>>>,
-    warning_pending:Option<(Arc<Job>,PathBuf)>,
+    warning_pending:VecDeque<(Arc<Job>,PathBuf)>,
+    review_batch:Option<(usize,usize,usize)>,
+    review_inflight:bool,
     archive_deleting:bool,
     archive_notice:Option<String>,
 }
 
 impl State {
-    fn slots(&self)->usize{self.parallelism.max(1).min(self.parallel_limit.count())}
-    fn can_dispatch(&self)->bool{!self.active_split_frame && self.active.len()<self.slots()}
+    fn slots(&self)->usize{if self.active_exclusive{1}else{self.parallelism.max(1).min(self.parallel_limit.count())}}
+    fn can_dispatch(&self)->bool{!self.active_exclusive && self.active.len()<self.slots()}
     fn split_frame(&self)->bool{self.parallelism>=2 && self.parallel_limit==ParallelJobs::One}
 }
 
@@ -501,6 +506,16 @@ impl Queue {
     pub fn cancel(&self, id: u32) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         cancel_matching(&mut state,id);
+        if id==0&&state.review_batch.is_some(){
+            state.warning_pending.clear();
+            if !state.review_inflight{
+                if let Some((total,done,failed))=state.review_batch.take(){
+                    state.archive_notice=Some(message!(ReviewBatchDone,done-failed,failed,total-done));
+                }
+                state.archive_deleting=false;
+            }
+            self.shared.ready.notify_all();
+        }
     }
 
     pub fn archive_delete_status(&self)->(usize,bool,Option<String>){
@@ -527,9 +542,30 @@ impl Queue {
         if state.active.iter().any(|(active,_)|*active==id){return Err(text::en(Msg::ReviewConflict));}
         let job=state.entries.iter().find(|e|e.view.id==id&&e.view.warning_replace_ready())
             .map(|e|Arc::clone(&e.view)).ok_or(text::en(Msg::ReviewUnavailable))?;
+        if state.entries.iter().any(|e|state.active.iter().any(|(id,_)|*id==e.view.id)&&e.view.settings.is_some_and(|s|s.same_name()))||(!state.active.is_empty()&&job.output.as_ref().is_some_and(|p|p.parent()!=job.source.parent())){
+            return Err(text::en(Msg::ArchiveQueueBusy));
+        }
         state.archive_deleting=true;
         state.archive_notice=Some(text::en(Msg::ReviewReplacing).into());
-        state.warning_pending=Some((job,ffprobe));
+        state.warning_pending.push_back((job,ffprobe));
+        self.shared.ready.notify_all();
+        Ok(())
+    }
+    pub fn warning_batch_count(&self)->usize{
+        let state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        if state.closing||state.clearing||state.archive_deleting{return 0;}
+        state.entries.iter().filter(|e|e.view.warning_replace_ready()&&!state.active.iter().any(|(id,_)|*id==e.view.id)).count()
+    }
+    pub fn confirm_warning_batch(&self,expected:usize,ffprobe:PathBuf)->Result<(),&'static str>{
+        let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        if state.closing||state.clearing||state.archive_deleting{return Err(text::en(Msg::ArchiveQueueBusy));}
+        let pending:VecDeque<_>=state.entries.iter().filter(|e|e.view.warning_replace_ready()&&!state.active.iter().any(|(id,_)|*id==e.view.id))
+            .map(|e|(Arc::clone(&e.view),ffprobe.clone())).collect();
+        if pending.is_empty()||pending.len()!=expected{return Err(text::en(Msg::ReviewBatchChanged));}
+        state.review_batch=Some((pending.len(),0,0));
+        state.warning_pending=pending;
+        state.archive_deleting=true;
+        state.archive_notice=Some(message!(ReviewBatchProgress,0,expected));
         self.shared.ready.notify_all();
         Ok(())
     }
@@ -783,7 +819,9 @@ fn review_work(shared:&Shared,mut replace:impl FnMut(&Shared,Arc<Job>,&Path)){
             let mut state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
             loop{
                 if state.closing{return;}
-                if let Some(pair)=state.warning_pending.take(){break pair;}
+                if state.review_batch.is_none()||state.active.is_empty(){
+                    if let Some(pair)=state.warning_pending.pop_front(){state.review_inflight=true;break pair;}
+                }
                 state=shared.ready.wait(state).unwrap_or_else(|e|e.into_inner());
             }
         };
@@ -796,14 +834,28 @@ fn review_work(shared:&Shared,mut replace:impl FnMut(&Shared,Arc<Job>,&Path)){
                 view.archive_delete_error=Some(warning.clone());note(view,warning.clone());
                 let record=Arc::clone(&entry.view);enqueue_log(&mut state,record);
             }
-            state.archive_deleting=false;state.archive_notice=Some(warning);
-            shared.ready.notify_all();
+            state.archive_notice=Some(warning);
         }
+        let mut state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        state.review_inflight=false;
+        if let Some((total,done,failed))=state.review_batch{
+            let success=state.entries.iter().any(|e|e.view.id==job.id&&e.view.manual_confirmed());
+            let done=done+1;let failed=failed+usize::from(!success);
+            if state.warning_pending.is_empty(){
+                state.review_batch=None;
+                state.archive_notice=Some(message!(ReviewBatchDone,done-failed,failed,total-done));
+            }else{
+                state.review_batch=Some((total,done,failed));
+                state.archive_notice=Some(message!(ReviewBatchProgress,done,total));
+            }
+        }
+        state.archive_deleting=!state.warning_pending.is_empty();
+        shared.ready.notify_all();
     }
 }
 fn work(shared: &Shared, mut run: impl FnMut(&Job, &AtomicBool, &Updates<'_>)) {
     loop {
-        let (job, cancel, split_frame) = {
+        let (job, cancel, split_frame, exclusive) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.closing {
@@ -818,13 +870,19 @@ fn work(shared: &Shared, mut run: impl FnMut(&Job, &AtomicBool, &Updates<'_>)) {
                     !state.archive_deleting && state.can_dispatch() && e.view.phase == Phase::Ready && !state.active.iter()
                         .any(|(_, name)| *name == output_key(&e.view.source))
                 }) {
+                    let replacing=state.entries[index].view.settings.is_some_and(|s|s.same_name());
+                    if replacing&&!state.active.is_empty(){
+                        state=shared.ready.wait(state).unwrap_or_else(|e|e.into_inner());
+                        continue;
+                    }
+                    let split_frame=state.parallelism>=2&&(replacing||state.split_frame());
+                    let exclusive=replacing||split_frame;
                     let entry = &mut state.entries[index];
                     Arc::make_mut(&mut entry.view).phase = Phase::Inspecting;
                     let pair = (Arc::clone(&entry.view), Arc::clone(&entry.cancel));
                     state.active.push((pair.0.id, output_key(&pair.0.source)));
-                    let split_frame=state.split_frame();
-                    state.active_split_frame=split_frame;
-                    break (pair.0,pair.1,split_frame);
+                    state.active_exclusive=exclusive;
+                    break (pair.0,pair.1,split_frame,exclusive);
                 }
                 state = shared.ready.wait(state).unwrap_or_else(|e| e.into_inner());
             }
@@ -834,7 +892,7 @@ fn work(shared: &Shared, mut run: impl FnMut(&Job, &AtomicBool, &Updates<'_>)) {
         }));
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active.retain(|(id, _)| *id != job.id);
-        if split_frame{state.active_split_frame=false;}
+        if exclusive{state.active_exclusive=false;}
         if result.is_err() {
             state.closing = true;
             for entry in &mut state.entries {
@@ -990,6 +1048,12 @@ fn observe(job: &mut Job, event: Event<'_>) {
             job.retained_outputs.push(path.to_path_buf());
             if let Ok(stamp)=crate::archive::stamp(path){job.retained_stamps.push((path.to_path_buf(),stamp));}
         },
+        Event::Returning => {
+            job.phase=Phase::Validating;
+            job.returning=true;job.repairing=false;
+            job.progress_percent=None;job.eta_seconds=None;
+            note(job,text::en(Msg::ReturningOutput).into());
+        }
         Event::Repairing => {
             job.phase=Phase::Validating;
             job.repairing=true;
@@ -1153,7 +1217,7 @@ fn encode(
     if let Some(mut completed) = update.modify(|current| current.clone()) {
         let job = &mut completed;
         job.progress_percent = None;
-        job.repairing=false;
+        job.repairing=false;job.returning=false;
         job.speed=None;
         job.eta_seconds=None;
         match result {
@@ -1527,13 +1591,12 @@ mod tests {
             scope.spawn(move||review_work(shared_ref,|shared,job,_|{
                 review_tx.send(job.id).unwrap();
                 done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                let mut state=shared.state.lock().unwrap();
-                state.archive_deleting=false;shared.ready.notify_all();
+                let _=shared;
             }));
             {
                 let mut state=shared.state.lock().unwrap();
                 state.archive_deleting=true;
-                state.warning_pending=Some((Arc::clone(&state.entries[0].view),root.join("ffprobe")));
+                let pending=Arc::clone(&state.entries[0].view);state.warning_pending.push_back((pending,root.join("ffprobe")));
                 shared.ready.notify_all();
             }
             assert_eq!(review_rx.recv_timeout(Duration::from_secs(5)).unwrap(),1);
@@ -1587,6 +1650,88 @@ mod tests {
         last.sort();assert_eq!(last,[(4,false),(5,false)]);
         release[3].send(()).unwrap();release[4].send(()).unwrap();
         queue.shutdown();
+    }
+
+    #[test]
+    fn batch_review_drains_active_then_processes_each_warning_in_order(){
+        let shared=Arc::new(Shared::default());
+        let root=std::env::temp_dir();
+        {
+            let mut state=shared.state.lock().unwrap();
+            for id in 1..=3{
+                let mut j=Job::waiting(id,&root.join(format!("batch-{id}.mp4")));
+                j.phase=Phase::Published;j.settings=Some(Settings::archive(1920).unwrap());
+                j.recovered_errors=true;j.source_bytes=Some(100);j.bytes=Some(50);
+                j.output=Some(root.join(format!("batch-{id}_WARN.mp4")));
+                state.entries.push(Entry{view:Arc::new(j),cancel:Arc::new(AtomicBool::new(false))});
+            }
+            state.active.push((4,"active".into()));
+            state.warning_pending=state.entries.iter().map(|e|(Arc::clone(&e.view),root.join("ffprobe"))).collect();
+            state.review_batch=Some((3,0,0));state.archive_deleting=true;
+        }
+        let (tx,rx)=mpsc::channel();
+        let (release,wait)=mpsc::channel();
+        let worker=Arc::clone(&shared);
+        let handle=thread::spawn(move||review_work(&worker,|shared,job,_|{
+            tx.send(job.id).unwrap();wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut state=shared.state.lock().unwrap();
+            if job.id!=2{Arc::make_mut(&mut state.entries[(job.id-1) as usize].view).manual_confirmed=true;}
+        }));
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+        {let mut state=shared.state.lock().unwrap();state.active.clear();shared.ready.notify_all();}
+        for id in 1..=3{
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),id);
+            assert!(shared.state.lock().unwrap().archive_deleting);
+            assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
+            release.send(()).unwrap();
+        }
+        let deadline=Instant::now()+Duration::from_secs(5);
+        loop{
+            let mut state=shared.state.lock().unwrap();
+            if !state.archive_deleting{
+                assert_eq!(state.archive_notice.as_deref(),Some(message!(ReviewBatchDone,2,1,0).as_str()));
+                state.closing=true;shared.ready.notify_all();break;
+            }
+            drop(state);assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(5));
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn replacement_ignores_parallel_limit_and_holds_slot_until_worker_returns(){
+        let (tx,rx)=mpsc::channel();
+        let (release,wait):(Vec<_>,Vec<_>)=(0..4).map(|_|mpsc::channel::<()>()).unzip();
+        let waits:Vec<_>=wait.into_iter().map(Mutex::new).collect();
+        let queue=Queue::spawn(move|shared|{
+            shared.state.lock().unwrap().parallelism=2;
+            thread::scope(|scope|{
+                for _ in 0..2{
+                    let tx=tx.clone();let waits=&waits;
+                    scope.spawn(move||work(shared,|job,_,update|{
+                        tx.send((job.id,update.split_frame)).unwrap();
+                        waits[(job.id-1) as usize].lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                        update.modify(|j|j.phase=Phase::Published);
+                    }));
+                }
+            });
+        }).unwrap();
+        let root=std::env::temp_dir();
+        for n in 0..2{queue.add(&root.join(format!("replacement-ordinary-{n}.mp4"))).unwrap();}
+        queue.start(settings()).unwrap();
+        let timeout=Duration::from_secs(5);
+        let mut first=[rx.recv_timeout(timeout).unwrap(),rx.recv_timeout(timeout).unwrap()];
+        first.sort();assert_eq!(first,[(1,false),(2,false)]);
+        for n in 0..2{queue.add(&root.join(format!("replacement-exclusive-{n}.mp4"))).unwrap();}
+        queue.start(settings().with_normal_same_name(true)).unwrap();
+        release[0].send(()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+        release[1].send(()).unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(),(3,true));
+        assert_eq!(queue.snapshot_status().2,1);
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+        release[2].send(()).unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(),(4,true));
+        release[3].send(()).unwrap();queue.shutdown();
     }
 
     #[test]

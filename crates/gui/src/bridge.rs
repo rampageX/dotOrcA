@@ -557,11 +557,12 @@ pub extern "C" fn orca_action(action: u32, id: u32) -> i32 {
                 }
             },
             5 => if let Err(error)=queue.delete_archived_sources(){app.notice=error.into();return 0;},
-            6 => {
+            6|7 => {
                 let Some((_,ffprobe))=config_dir().ok().and_then(|root|app.paths.resolve_tools(&root))else{
                     app.notice=text::en(Msg::ReviewUnavailable).into();return 0;
                 };
-                if let Err(error)=queue.confirm_warning(id,ffprobe){app.notice=error.into();return 0;}
+                let result=if action==6{queue.confirm_warning(id,ffprobe)}else{queue.confirm_warning_batch(id as usize,ffprobe)};
+                if let Err(error)=result{app.notice=error.into();return 0;}
             },
             4 => if let Err(error) = queue.reset(id) {
                 app.notice = error.into();
@@ -578,6 +579,11 @@ pub extern "C" fn orca_archive_delete_count()->i32{
     boundary(|app|app.queue.as_ref().map_or(0,|q|{
         let (count,deleting,_)=q.archive_delete_status();if deleting{-1}else{count as i32}
     }))
+}
+
+#[no_mangle]
+pub extern "C" fn orca_warning_batch_count()->i32{
+    boundary(|app|app.queue.as_ref().map_or(0,|q|q.warning_batch_count() as i32))
 }
 
 // Category IDs are shared with the native status strip. Zero is the
@@ -836,7 +842,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
             .unwrap_or(job.source.as_os_str())
             .to_string_lossy();
         let lang = app.language;
-        let phase = if job.phase==Phase::Validating&&job.repairing{text::literal(lang,Msg::RepairingOutput)}else{phase_text(job.phase,lang)};
+        let phase = if job.phase==Phase::Validating&&job.returning{text::literal(lang,Msg::ReturningOutput)}else if job.phase==Phase::Validating&&job.repairing{text::literal(lang,Msg::RepairingOutput)}else{phase_text(job.phase,lang)};
         let phase = if let Some(reason) = job.failure.as_deref().or(job.skip_reason) {
             let mut result=format!("{phase}: {}",text::localize(lang,reason));
             if job.phase==Phase::Skipped&&reason==text::en(Msg::ArchiveExtraStreams){

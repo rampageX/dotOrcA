@@ -49,3 +49,5 @@ NVENC 时间戳兼容：CUDA 滤镜末端使用与编码器相同的时基，set
 普通模式输出：settings.json output_directory_mode 与 directories.output 保存全局选择和自定义路径；缺失模式按旧路径推导。Start 时将全局选择冻结到 Paths（output_source 或 output），存档自定义/源目录优先于全局，存档 Global 继承全局。
 
 普通同名输出：normal_same_name 与存档开关独立，Settings 冻结；Plan.preserve_metadata 与 archive 码率决策分离。两种模式复用同名发布事务；普通模式仍以原容量规则（含明确允许的长片超量）决定是否可发布，额外硬门槛为非空且更小、验证和身份凭据。普通警告的人工确认仅持有原始身份时允许，重建普通容量 plan。
+
+替换源文件（原同名开关）：输出目录仅用作工作目录，最终位于源目录。跨目录返回使用独立临时文件、句柄身份锁、刷新及 SHA-256 读回校验，然后无覆盖事务发布并清理本地成品。替换单并行独占至返回；双 NVENC 支持时 SFE。批量人工确认由单一 review worker 在活动任务结束后串行处理冻结行，逐条独立校验。

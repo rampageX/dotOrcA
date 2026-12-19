@@ -438,13 +438,16 @@ fn production_special_path_vfr_audio_and_hdr() {
             assert_eq!(fs::read(&destination).unwrap(),b"third file");
             fs::remove_file(&destination).unwrap();
             let saved=encode_queued_with_progress(&req2,&mut detector,&cancel,|_|{},None,false,true,false).unwrap();
-            assert!(saved.archive_original_deleted&&!saved.archive_original_replaced&&!original.exists());
-            assert!(destination.is_file());
+            assert!(saved.archive_original_deleted&&saved.archive_original_replaced&&original.is_file());
+            assert!(!destination.exists());
+            assert_eq!(fs::canonicalize(&saved.path).unwrap(),fs::canonicalize(&original).unwrap());
+            let returned=media::probe(&ffprobe,&original,&cancel).unwrap();
+            assert!(crate::archive::valid_output(&info,&returned,&normal_plan));
 
             // A normal warning is manually confirmed with its frozen
             // percentage plan and real recorded file identities.
             let checked_source=extra.0.join("normal-review.mp4");
-            let checked_output=extra.0.join("normal-review_WARN.mp4");
+            let checked_output=destination.parent().unwrap().join("normal-review_WARN.mp4");
             fs::copy(&input,&checked_source).unwrap();
             fs::copy(&normal,&checked_output).unwrap();
             let identity=|path:&Path|{let s=crate::archive::stamp(path).unwrap();
@@ -452,7 +455,7 @@ fn production_special_path_vfr_audio_and_hdr() {
             let raw=serde_json::json!({"version":1,"tasks":[{
                 "source":checked_source,"failed":false,"source_bytes":old_size,
                 "settings":{"target":{"percent":50},"codec":"H264","edge":1920,"fps":0,"retry":0,"budget":95,"peak":120,"vbv":200,"bpp":true,"recover":true,"same_name":false,"normal_same_name":true},
-                "output":checked_output,"bytes":fs::metadata(&checked_output).unwrap().len(),"destination":checked_source,
+                "output":checked_output,"bytes":fs::metadata(&checked_output).unwrap().len(),"destination":checked_output.with_file_name("normal-review.mp4"),
                 "detail":[],"recovered_errors":true,"retained_outputs":[],
                 "review_identity":[identity(&checked_source),identity(&checked_output)]
             }]});

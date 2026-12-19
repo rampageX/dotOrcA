@@ -135,6 +135,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 }),
                 Event::Validating => json!({"kind": "validating"}),
                 Event::Repairing => json!({"kind": "repairing"}),
+                Event::Returning => json!({"kind":"returning"}),
                 Event::Destination(path)=>json!({"kind":"destination","path":path}),
                 Event::Diagnostic(detail)=>json!({"kind":"diagnostic","detail":detail}),
                 Event::Retained(path)=>json!({"kind":"retained","path":path}),
