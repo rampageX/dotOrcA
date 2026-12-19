@@ -192,47 +192,44 @@ pub(crate) fn same_path(source:&Path,destination:&Path)->bool{
     std::fs::canonicalize(source).ok().zip(std::fs::canonicalize(destination).ok())
         .is_some_and(|(a,b)|a==b)
 }
-// A buffered Write may complete before the destination has accepted the
-// data durably enough to acknowledge FlushFileBuffers. Bound the outstanding
-// window and report only acknowledged bytes, rather than cached write speed.
-// A NAS/controller may still have its own cache; this is not platter telemetry.
+// Robocopy emits percentages on CR and/or LF-delimited stdout records.
+// Parse only standalone numbers; localized status text and file names are
+// diagnostics, not progress. The percentage is presentation-only.
 #[cfg(any(windows,test))]
-fn copy_confirmed<R:io::Read,W:io::Write>(
-    source:&mut R,output:&mut W,total:u64,checkpoint:u64,cancel:&AtomicBool,
-    mut sync:impl FnMut(&mut W)->io::Result<()>,report:&mut dyn FnMut(TransferProgress)
-)->io::Result<sha2::Sha256>{
-    use sha2::{Digest,Sha256};
+fn robocopy_percent(line:&[u8])->Option<u64>{
+    let raw=std::str::from_utf8(line).ok()?.trim().strip_suffix('%')?.trim();
+    let mut fields=raw.split(['.',',']);
+    let whole=fields.next()?;
+    if whole.is_empty()||whole.len()>3||!whole.bytes().all(|b|b.is_ascii_digit()){return None;}
+    let whole=whole.parse::<u64>().ok()?;
+    let fraction=fields.next().unwrap_or("");
+    if fields.next().is_some()||fraction.len()>2||!fraction.bytes().all(|b|b.is_ascii_digit()){return None;}
+    let frac=match fraction.len(){0=>0,1=>fraction.parse::<u64>().ok()?*10,_=>fraction.parse::<u64>().ok()?};
+    let value=whole*100+frac;
+    (value<=10_000).then_some(value)
+}
+
+#[cfg(any(windows,test))]
+fn robocopy_stdout(mut input:impl io::Read,progress:&std::sync::atomic::AtomicU64)->io::Result<String>{
     use std::sync::atomic::Ordering;
-    use std::time::{Duration,Instant};
-    let mut digest=Sha256::new();
-    let mut buf=vec![0u8;1024*1024];
-    let mut written=0u64;let mut confirmed=0u64;let mut last_bytes=0u64;
-    let mut last=Instant::now();
-    report(TransferProgress{stage:TransferStage::Copying,completed:0,total,bytes_per_second:None});
-    loop{
-        if cancel.load(Ordering::Acquire){return Err(io::Error::new(io::ErrorKind::Interrupted,"Replacement cancelled"));}
-        let n=source.read(&mut buf)?;
-        if n==0{
-            if written!=total{return Err(io::Error::other("Transfer length mismatch"));}
-            break;
+    let mut buf=[0u8;8192];let mut line=Vec::new();let mut tail=Vec::new();let mut overflow=false;
+    let mut finish=|line:&[u8],overflow:bool|{
+        if !overflow{
+            if let Some(p)=robocopy_percent(line){progress.fetch_max(p,Ordering::Relaxed);return;}
         }
-        written=written.checked_add(n as u64).filter(|&bytes|bytes<=total)
-            .ok_or_else(||io::Error::other("Transfer length mismatch"))?;
-        output.write_all(&buf[..n])?;
-        digest.update(&buf[..n]);
-        if written-confirmed>=checkpoint||written==total{
-            // Retain the last visible copy progress while the flush blocks.
-            sync(output)?;
-            confirmed=written;
-            let elapsed=last.elapsed();
-            if confirmed==total||elapsed>=Duration::from_millis(250){
-                let speed=(elapsed.as_secs_f64()>0.0).then(||(confirmed-last_bytes) as f64/elapsed.as_secs_f64());
-                report(TransferProgress{stage:TransferStage::Copying,completed:confirmed,total,bytes_per_second:speed});
-                last=Instant::now();last_bytes=confirmed;
-            }
+        if line.is_empty(){return;}
+        tail.extend_from_slice(line);tail.push(b'\n');
+        if tail.len()>8192{let n=tail.len()-8192;tail.drain(..n);}
+    };
+    loop{
+        let n=match input.read(&mut buf){Ok(0)=>break,Ok(n)=>n,Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,Err(e)=>return Err(e)};
+        for &b in &buf[..n]{
+            if b==b'\r'||b==b'\n'{finish(&line,overflow);line.clear();overflow=false;}
+            else if line.len()<8192{line.push(b);}else{overflow=true;}
         }
     }
-    Ok(digest)
+    finish(&line,overflow);
+    Ok(String::from_utf8_lossy(&tail).into_owned())
 }
 
 #[cfg(windows)]
@@ -250,6 +247,7 @@ mod native{
     #[link(name="kernel32")]
     unsafe extern "system"{
         fn GetFileInformationByHandle(file:*mut c_void,info:*mut Info)->i32;
+        fn GetSystemDirectoryW(buffer:*mut u16,size:u32)->u32;
         fn SetFileInformationByHandle(file:*mut c_void,class:i32,data:*const c_void,size:u32)->i32;
     }
     fn open(path:&Path,access:u32,sharing:u32)->io::Result<File>{
@@ -371,53 +369,101 @@ mod native{
         }
     }
 
-    /// Copy a validated local candidate into a private directory beside the
-    /// source. Keep the original and local candidate locked through transfer
-    /// and publication; verify the actual read-back bytes before any rename.
+    fn robocopy_path()->io::Result<PathBuf>{
+        use std::os::windows::ffi::OsStringExt;
+        let mut buf=vec![0u16;32768];
+        // SAFETY: writable UTF-16 buffer of the stated size.
+        let n=unsafe{GetSystemDirectoryW(buf.as_mut_ptr(),buf.len() as u32)} as usize;
+        if n==0||n>=buf.len(){return Err(io::Error::last_os_error());}
+        Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])).join("robocopy.exe"))
+    }
+    pub(super) fn robocopy_copy(staged:&Path,dir:&Path,total:u64,cancel:&AtomicBool,report:&mut dyn FnMut(TransferProgress))->io::Result<u64>{
+        use std::{ffi::OsString,sync::atomic::{AtomicU64,Ordering},time::{Duration,Instant}};
+        use crate::process::{self,Request,Stop};
+        let parent=staged.parent().ok_or_else(||io::Error::other("No staged directory"))?;
+        let name=staged.file_name().ok_or_else(||io::Error::other("No staged filename"))?;
+        let mut req=Request::new(&robocopy_path()?);
+        req.timeout=Duration::from_secs(24*3600);
+        req.args=vec![parent.as_os_str().to_owned(),dir.as_os_str().to_owned(),name.to_owned()];
+        // Only copy the named file into our fresh directory. No moving,
+        // recursion, mirroring, overwriting existing files, or auto retries.
+        req.args.extend(["/J","/COPY:D","/DCOPY:D","/R:0","/W:0","/NJH","/NJS","/NDL","/XJ","/XC","/XN","/XO"].into_iter().map(OsString::from));
+        let progress=AtomicU64::new(0);
+        let mut last=Instant::now();let mut last_bytes=0u64;
+        report(TransferProgress{stage:TransferStage::Copying,completed:0,total,bytes_per_second:None});
+        let (outcome,stdout)=process::run_with_stdout_poll(&req,cancel,|reader|robocopy_stdout(reader,&progress),||{
+            // The external tool reports percentages, not exact bytes. Never
+            // expose 100% until the process exits and the destination flushes.
+            let pct=progress.load(Ordering::Relaxed).min(9999);
+            let bytes=(u128::from(total)*u128::from(pct)/10000) as u64;
+            let elapsed=last.elapsed();
+            if bytes>last_bytes&&elapsed>=Duration::from_millis(250){
+                let speed=(bytes-last_bytes) as f64/elapsed.as_secs_f64();
+                report(TransferProgress{stage:TransferStage::Copying,completed:bytes,total,bytes_per_second:Some(speed)});
+                last=Instant::now();last_bytes=bytes;
+            }
+        })?;
+        let stdout=stdout?;
+        if outcome.stop!=Stop::Exited||outcome.status.code()!=Some(1){
+            return Err(io::Error::new(if outcome.stop==Stop::Cancelled{io::ErrorKind::Interrupted}else{io::ErrorKind::Other},
+                format!("Robocopy /J {:?}, exit {:?}: {} | {}",outcome.stop,outcome.status.code(),stdout,process::stderr_text(&outcome.stderr))));
+        }
+        Ok(progress.load(Ordering::Relaxed))
+    }
+
+    /// Keep protected source and staged bytes locked while Robocopy copies
+    /// exactly one file into an empty, task-private directory. The tool never
+    /// sees the original destination name and cannot authorize publication.
     pub(super) fn replace_remote(source:&Path,staged:&Path,destination:&Path,receipt:Receipt,cancel:&AtomicBool,report:&mut dyn FnMut(TransferProgress))->io::Result<CommitOutcome>{
-        use std::io::{Read,Seek,SeekFrom};
+        use std::io::Read;
         use std::sync::atomic::Ordering;
+        use std::time::{Duration,Instant};
         use sha2::{Digest,Sha256};
         let cancelled=||if cancel.load(Ordering::Acquire){Err(io::Error::new(io::ErrorKind::Interrupted,"Replacement cancelled"))}else{Ok(())};
         cancelled()?;
         let src=open(source,0x10080,1)?;
-        let mut local=open(staged,0x80010080,1)?;
+        // Deny writes/deletion, but share reads with the external copy tool.
+        let mut local=open(staged,0x80000080,1)?;
         check_receipt(&src,&local,receipt)?;
         let dir=recovery_dir(source)?;
-        let remote=dir.join("transfer.tmp");
-        let mut output=match OpenOptions::new().read(true).write(true).create_new(true).access_mode(0xC0010080).share_mode(1).custom_flags(0x00200000).open(&remote){
-            Ok(f)=>f,Err(e)=>{let _=std::fs::remove_dir(&dir);return Err(e);}
-        };
+        let remote=dir.join(staged.file_name().ok_or_else(||io::Error::other("No staged filename"))?);
+        let fail=|e:io::Error|io::Error::new(e.kind(),format!("{e}; local output retained; transfer directory: {}",dir.display()));
+        let total=receipt.output.length;
+        let copy_start=Instant::now();
+        // Do not delete unknown partial output on failure; keep it in the
+        // private directory and expose its path for inspection.
+        robocopy_copy(staged,&dir,total,cancel,report).map_err(fail)?;
+        let mut output=open(&remote,0xC0010080,1).map_err(fail)?;
+        let transferred=info(&output).map_err(fail)?;
+        if transferred.length!=total||[receipt.source,receipt.output].iter().any(|s|(s.volume,s.index)==(transferred.volume,transferred.index)){
+            return Err(fail(io::Error::other("Transferred file identity/length mismatch")));
+        }
         let transfer=(||->io::Result<()>{
-            use std::time::{Duration,Instant};
-            let total=receipt.output.length;
-            let original=copy_confirmed(&mut local,&mut output,total,32*1024*1024,cancel,|f|f.sync_all(),report)?;
-            let written=total;
-            let mut buf=vec![0u8;1024*1024];
-            output.seek(SeekFrom::Start(0))?;
-            // Start a fresh speed sample for read-back, not the upload rate.
+            cancelled()?;
+            output.sync_all()?;
+            report(TransferProgress{stage:TransferStage::Copying,completed:total,total,bytes_per_second:Some(total as f64/copy_start.elapsed().as_secs_f64().max(0.001))});
+            // Compare both locked byte streams. Only the remote read-back
+            // contributes to verification progress; never infer from length.
             report(TransferProgress{stage:TransferStage::Verifying,completed:0,total,bytes_per_second:None});
-            let mut last=Instant::now();let mut last_bytes=0;
-            let mut sample=|completed:u64,force:bool,report:&mut dyn FnMut(TransferProgress)|{
+            let mut last=Instant::now();let mut last_bytes=0u64;
+            let mut actual=Sha256::new();let mut original=Sha256::new();let mut read=0u64;
+            let mut buf=vec![0u8;1024*1024];let mut local_buf=vec![0u8;1024*1024];
+            while read<total{
+                cancelled()?;
+                let n=(total-read).min(buf.len() as u64) as usize;
+                local.read_exact(&mut local_buf[..n])?;
+                output.read_exact(&mut buf[..n])?;
+                original.update(&local_buf[..n]);actual.update(&buf[..n]);read+=n as u64;
                 let elapsed=last.elapsed();
-                if force||elapsed>=Duration::from_millis(250){
-                    let speed=(elapsed.as_secs_f64()>0.0).then(||(completed-last_bytes) as f64/elapsed.as_secs_f64());
-                    report(TransferProgress{stage:TransferStage::Verifying,completed,total,bytes_per_second:speed});
-                    last=Instant::now();last_bytes=completed;
+                if read==total||elapsed>=Duration::from_millis(250){
+                    let speed=(elapsed.as_secs_f64()>0.0).then(||(read-last_bytes) as f64/elapsed.as_secs_f64());
+                    report(TransferProgress{stage:TransferStage::Verifying,completed:read,total,bytes_per_second:speed});
+                    last=Instant::now();last_bytes=read;
                 }
-            };
-            let mut actual=Sha256::new();let mut read=0u64;
-            loop{
-                cancelled()?;let n=output.read(&mut buf)?;if n==0{break;}
-                actual.update(&buf[..n]);read+=n as u64;
-                sample(read,read==total,report);
             }
-            if read!=written||actual.finalize()!=original.finalize(){return Err(io::Error::other("Transferred output SHA-256 mismatch"));}
+            if actual.finalize()!=original.finalize(){return Err(io::Error::other("Transferred output SHA-256 mismatch"));}
             check_receipt(&src,&local,receipt)?;
-            let remote_stamp=info(&output)?;
-            if remote_stamp.length!=written||(remote_stamp.volume,remote_stamp.index)==(receipt.source.volume,receipt.source.index){
-                return Err(io::Error::other("Transferred file identity mismatch"));
-            }
+            if info(&output)?.length!=total{return Err(io::Error::other("Transferred length changed"));}
             cancelled()
         })();
         if let Err(e)=transfer{
@@ -435,7 +481,10 @@ mod native{
         let _=std::fs::remove_dir(&dir);
         let mut outcome=outcome.map_err(|e|io::Error::new(e.kind(),format!("{e}; local candidate retained; transfer directory: {}",dir.display())))?;
         if outcome.original_deleted{
-            if let Err(e)=dispose(&local){
+            // A new handle is necessary because Robocopy needed the first
+            // handle to be share-readable. Never dispose a changed pathname.
+            drop(local);
+            if let Err(e)=remove_temp(staged,receipt.output){
                 outcome.warning=Some(format!("Verified replacement saved; local output retained: {} | {e}",staged.display()));
             }
         }
@@ -495,31 +544,18 @@ mod tests{
     use super::*;
     use serde_json::json;
     #[test]
-    fn copy_progress_waits_for_checkpoint_acknowledgements(){
-        use std::{cell::Cell,io::Cursor};
-        use sha2::{Digest,Sha256};
-        let bytes=vec![7u8;3*1024*1024+19];
-        let total=bytes.len() as u64;
-        let confirmed=Cell::new(0u64);
-        let mut progress=Vec::new();
-        let mut sink=Vec::new();
-        let hash=copy_confirmed(&mut Cursor::new(&bytes),&mut sink,total,1024*1024,&AtomicBool::new(false),
-            |out|{if confirmed.get()==0{std::thread::sleep(std::time::Duration::from_millis(260));}confirmed.set(out.len() as u64);Ok(())},
-            &mut |p|{assert_eq!(p.completed,confirmed.get());progress.push(p)}).unwrap();
-        assert_eq!(sink,bytes);
-        assert_eq!(hash.finalize(),Sha256::digest(&bytes));
-        assert_eq!(progress.first().unwrap().percent(),Some(0));
-        assert_eq!(progress.last().unwrap().percent(),Some(100));
-        assert!(progress.iter().any(|p|p.completed==1024*1024&&p.bytes_per_second.is_some()));
-
-        let mut sink=Vec::new();
-        let mut samples=Vec::new();
-        let confirmed=Cell::new(0u64);
-        let result=copy_confirmed(&mut Cursor::new(&bytes),&mut sink,total,1024*1024,&AtomicBool::new(false),
-            |out|{if out.len() as u64==total{return Err(io::Error::other("flush failed"));}confirmed.set(out.len() as u64);Ok(())},
-            &mut |p|{assert_eq!(p.completed,confirmed.get());samples.push(p)});
-        assert!(result.is_err());
-        assert!(samples.iter().all(|p|p.percent().unwrap()<100));
+    fn robocopy_progress_parses_cr_and_lf_without_accepting_filenames(){
+        use std::sync::atomic::{AtomicU64,Ordering};
+        for (raw,want) in [(" 12.3%",Some(1230)),(" 12,34%",Some(1234)),("100%",Some(10000)),
+            ("101%",None),("file 99%",None),("50% error",None),("1.2.3%",None),("  ",None)]{
+            assert_eq!(robocopy_percent(raw.as_bytes()),want);
+        }
+        let progress=AtomicU64::new(0);
+        let stdout=robocopy_stdout(&b"file 99%\r 0.0%\r 25.5%\n 20.0%\rERROR test\n 80,1%\r"[..],&progress).unwrap();
+        assert_eq!(progress.load(Ordering::Relaxed),8010);
+        assert!(stdout.contains("ERROR test"));
+        assert!(stdout.contains("file 99%"));
+        assert!(!stdout.contains("25.5%"));
     }
     fn media(codec:&str,rate:u64)->MediaInfo{
         let j=json!({"format":{"duration":"60","size":"60000000"},"streams":[
@@ -660,12 +696,31 @@ mod tests{
     }
     #[cfg(windows)]
     #[test]
+    fn actual_robocopy_reports_progress_and_never_overwrites(){
+        let root=std::env::temp_dir().join(format!("orca-robo-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&root);std::fs::create_dir_all(root.join("work")).unwrap();std::fs::create_dir_all(root.join("copy")).unwrap();
+        let root=std::fs::canonicalize(root).unwrap();
+        let staged=root.join("work").join("小K & (黑洞) ^ % ! 🐳.mp4");
+        let target=root.join("copy").join(staged.file_name().unwrap());
+        let bytes=vec![3u8;8*1024*1024+7];
+        std::fs::write(&staged,&bytes).unwrap();
+        let cancel=AtomicBool::new(false);
+        let reported=native::robocopy_copy(&staged,&root.join("copy"),bytes.len() as u64,&cancel,&mut |_|{}).unwrap();
+        assert!(reported>0,"Robocopy emitted no parseable progress record");
+        assert_eq!(std::fs::read(&target).unwrap(),bytes);
+        std::fs::write(&target,b"do not overwrite").unwrap();
+        assert!(native::robocopy_copy(&staged,&root.join("copy"),bytes.len() as u64,&cancel,&mut |_|{}).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(),b"do not overwrite");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
     fn replacement_returns_to_source_directory_and_never_overwrites_third_file(){
         use std::sync::atomic::Ordering;
         let root=std::env::temp_dir().join(format!("orca-return-{}",std::process::id()));
         let _=std::fs::remove_dir_all(&root);std::fs::create_dir_all(root.join("work")).unwrap();
         let root=std::fs::canonicalize(root).unwrap();
-        let src=root.join("原文件 & !.MP4");let staged=root.join("work").join("encoded.mp4");
+        let src=root.join("原文件 & !.MP4");let staged=root.join("work").join("小K & (黑洞) ^ % ! 🐳.mp4");
         let original=vec![1u8;3*1024*1024];let encoded=vec![2u8;1024*1024+7];
         std::fs::write(&src,&original).unwrap();std::fs::write(&staged,&encoded).unwrap();
         let receipt=Receipt{source:stamp(&src).unwrap(),output:stamp(&staged).unwrap()};

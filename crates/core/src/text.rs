@@ -203,7 +203,7 @@ const MESSAGES: &[(&str, &str)] = &[
     ("Batch replacement: {} / {} finished", "批量确认替换：{} / {} 已处理"),
     ("Batch replacement: {} replaced, {} failed, {} not started", "批量确认替换：{} 成功，{} 失败，{} 未执行"),
     ("Checking replacement files", "正在检查替换文件"),
-    ("Returning output (confirmed writes)", "正在回传（写入确认）"),
+    ("Returning output (Robocopy)", "正在回传（Robocopy）"),
     ("Verifying returned output", "正在回读校验"),
     ("Replacing original", "正在替换源文件"),
     ("Replacement elapsed: {} s", "替换耗时 {} 秒"),
@@ -434,7 +434,7 @@ pub fn pipeline_error(error: pipeline::Error) -> String { use pipeline::Error as
     fn transfer_shows_real_stage_and_rate(){
         use pipeline::{TransferProgress,TransferStage};
         let p=TransferProgress{stage:TransferStage::Copying,completed:5242880,total:10485760,bytes_per_second:Some(2097152.0)};
-        assert_eq!(transfer_status(Language::Zh,p),"正在回传（写入确认） 50% | 5.0 / 10.0 MiB | 2.0 MiB/s");
+        assert_eq!(transfer_status(Language::Zh,p),"正在回传（Robocopy） 50% | 5.0 / 10.0 MiB | 2.0 MiB/s");
         assert_eq!(transfer_status(Language::En,TransferProgress::stage(TransferStage::Replacing)),"Replacing original");
     }
     #[test]
