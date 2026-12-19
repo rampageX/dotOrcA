@@ -8,7 +8,7 @@ Cargo Workspace：core（纯 Rust）、gui（Rust UI adapter + C bridge）、s00
 
 GUI：CUI v1.5.0 固定上游 commit，MSVC static CRT，软件渲染。主窗口与独立详情窗口均在 UI 线程以各自 CUI 上下文处理，不嵌套模态循环；一个详情窗口可切换任务，通过稳定 ID 获取最新快照，任务移除或主窗口退出时销毁。五个只读分区支持选择、复制、滚动，错误和标题高亮。C ABI 传递 UTF-8；中文使用系统字体 fallback，不分发字体。默认随系统语言，用户可切换并记忆设置。原始 FFmpeg 诊断保留原文。混合 DPI 和无 CJK 字体环境仍需实机验证。
 
-长视频策略：>600s 启用 BPP 自适应，≤600s FastStart；AAC 已兼容低码率音轨可 Copy，其余保留声道按预算编码，必要时降低 AAC 码率；NVENC P5/HQ/QuarterRes/Spatial AQ/lookahead16 为候选测试参数；HEVC hvc1、自动硬解、实际倍速与低 BPP 提示。HEVC/AV1 默认 10-bit；H264 保留源位深。NVENC Windows x64 直接动态加载系统驱动，查询 SDK 12.1 Caps，不编码任何帧；多 GPU 对同编码格式取支持能力交集，未知时禁用可选增强。B 帧最多 3、Middle reference/Temporal AQ/Lookahead 仅能力确认后启用。
+长视频策略：>600s 启用 BPP 自适应；所有 MP4 默认不启用 FastStart，长 MP4 保留 hybrid_fragmented 防护；开启 WEB 优化才启用 FastStart 并关闭 hybrid；AAC 已兼容低码率音轨可 Copy，其余保留声道按预算编码，必要时降低 AAC 码率；NVENC P5/HQ/QuarterRes/Spatial AQ/lookahead16 为候选测试参数；HEVC hvc1、自动硬解、实际倍速与低 BPP 提示。HEVC/AV1 默认 10-bit；H264 保留源位深。NVENC Windows x64 直接动态加载系统驱动，查询 SDK 12.1 Caps，不编码任何帧；多 GPU 对同编码格式取支持能力交集，未知时禁用可选增强。B 帧最多 3、Middle reference/Temporal AQ/Lookahead 仅能力确认后启用。
 
 入队后的单一后台元数据线程读取文件大小及 FFprobe 容器/流信息；只读预览通过稳定 ID 发布，取消/移除/重置不串任务，不等待预览即可开始编码。生产源探测仍为权威数据。主列表显示首个非封面视频摘要，详情显示容器和音视频/字幕流；取消文件名弱化，双击任务卡打开详情。
 
@@ -43,3 +43,11 @@ NVENC 时间戳兼容：CUDA 滤镜末端使用与编码器相同的时基，set
 实时缩放：保留固定 CUI 上游版本和软件渲染；构建时最小回移 loop-style live frame 注册，四个 HWND 使用各自常规内容构建函数，原生 WM_SIZE/WM_PAINT 直接触发新 viewport 渲染；UI 线程绘制期间禁止嵌套 live frame。正常多窗口消息循环及后台工作线程保持不变。
 
 单条人工替换：独立 review worker 与编码 worker 并行，复用 archive_deleting 事务门禁保护队列结构，期间暂停新调度而非暂停已运行编码。锁外验证与路径/身份冲突检查，原文件事务不变。批量删除继续整队列终态门禁。
+
+并行上限：硬件槽数与已保存 parallel_jobs 取较小值；新调度即时读取上限，已运行任务继续。双引擎 SFE 请求按派发冻结，在单任务占用期间不调度第二项，直到编码线程返回。编码器帮助确认 FFmpeg 可识别该选项；实际 SFE 由驱动控制。
+
+普通模式输出：settings.json output_directory_mode 与 directories.output 保存全局选择和自定义路径；缺失模式按旧路径推导。Start 时将全局选择冻结到 Paths（output_source 或 output），存档自定义/源目录优先于全局，存档 Global 继承全局。
+
+普通同名输出：normal_same_name 与存档开关独立，Settings 冻结；Plan.preserve_metadata 与 archive 码率决策分离。两种模式复用同名发布事务；普通模式仍以原容量规则（含明确允许的长片超量）决定是否可发布，额外硬门槛为非空且更小、验证和身份凭据。普通警告的人工确认仅持有原始身份时允许，重建普通容量 plan。
+
+替换源文件（原同名开关）：输出目录仅用作工作目录，最终位于源目录。跨目录返回使用独立临时文件、句柄身份锁、刷新及 SHA-256 读回校验，然后无覆盖事务发布并清理本地成品。替换单并行独占至返回；双 NVENC 支持时 SFE。批量人工确认由单一 review worker 在活动任务结束后串行处理冻结行，逐条独立校验。

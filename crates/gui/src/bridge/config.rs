@@ -2,6 +2,8 @@
 //! Existing callback contracts remain unchanged; legacy text is translated
 //! at this boundary only, not written to individual files.
 use serde_json::{json, Map, Value};
+use orca_core::queue::ParallelJobs;
+use super::OutputMode;
 use std::{fs, io, path::Path};
 
 const DOCUMENT: &str = "settings.json";
@@ -191,6 +193,7 @@ pub(super) fn policy(root:&Path)->io::Result<CompressionPolicy> {
     p.vbv_percent=number("vbv_percent",p.vbv_percent)?;
     if let Some(v)=doc.get("allow_bpp_downscale") {p.allow_bpp_downscale=v.as_bool().ok_or_else(||invalid("allow_bpp_downscale"))?;}
     if let Some(v)=doc.get("skip_recoverable_errors"){p.skip_recoverable_errors=v.as_bool().ok_or_else(||invalid("skip_recoverable_errors"))?;}
+    if let Some(v)=doc.get("web_optimize"){p.web_optimize=v.as_bool().ok_or_else(||invalid("web_optimize"))?;}
     p.nvenc=read_nvenc(&doc)?;
     if !p.valid(){return Err(invalid("compression policy"));}
     Ok(p)
@@ -246,25 +249,55 @@ pub(super) fn save_advanced(root:&Path,dirs:&str,p:CompressionPolicy)->io::Resul
 }
 #[cfg(test)]
 pub(super) fn save_advanced_with_archive(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions)->io::Result<()> {
-    save_advanced_options(root,dirs,p,a,retain_review(root)?)
+    save_advanced_options(root,dirs,p,a,retain_review(root)?,parallel_jobs(root)?,output_mode(root)?,normal_same_name(root)?)
 }
-pub(super) fn save_advanced_options(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions,retain:bool)->io::Result<()> {
+pub(super) fn save_advanced_options(root:&Path,dirs:&str,p:CompressionPolicy,a:&super::ArchiveOptions,retain:bool,limit:ParallelJobs,mode:OutputMode,normal_same_name:bool)->io::Result<()> {
     if !p.valid(){return Err(invalid("compression policy"));}
     let mut doc=document(root)?;
-    doc.insert("directories".into(),from_legacy("directories.txt",dirs)?);
+    let directories=from_legacy("directories.txt",dirs)?;
+    if OutputMode::parse(mode as i32,directories["output"].as_str().is_some_and(|s|!s.is_empty())).is_none(){
+        return Err(invalid("output_directory_mode"));
+    }
+    doc.insert("directories".into(),directories);
+    doc.insert("output_directory_mode".into(),json!(mode as i32));
+    doc.insert("normal_same_name".into(),json!(normal_same_name));
     doc.insert("retry_limit_minutes".into(),json!(p.retry_limit_minutes));
     doc.insert("video_budget_percent".into(),json!(p.video_budget_percent));
     doc.insert("peak_percent".into(),json!(p.peak_percent));
     doc.insert("vbv_percent".into(),json!(p.vbv_percent));
     doc.insert("allow_bpp_downscale".into(),json!(p.allow_bpp_downscale));
     doc.insert("skip_recoverable_errors".into(),json!(p.skip_recoverable_errors));
+    doc.insert("web_optimize".into(),json!(p.web_optimize));
     doc.insert("archive".into(),json!({"directory":a.mode(),"custom":a.custom.as_deref().map(|p|p.to_string_lossy()).unwrap_or_default(),"same_name":a.same_name}));
     doc.insert("retain_review_tasks".into(),json!(retain));
+    doc.insert("parallel_jobs".into(),json!(limit.count()));
     write_document(root,&doc)
 }
 
 const REVIEW:&str="retained-tasks.json";
 const REVIEW_LIMIT:u64=128*1024*1024;
+pub(super) fn normal_same_name(root:&Path)->io::Result<bool>{
+    match document(root)?.get("normal_same_name"){
+        None=>Ok(false),Some(v)=>v.as_bool().ok_or_else(||invalid("normal_same_name"))
+    }
+}
+pub(super) fn output_mode(root:&Path)->io::Result<OutputMode>{
+    let doc=document(root)?;
+    let custom=doc.get("directories").and_then(|d|d.get("output")).and_then(Value::as_str)
+        .is_some_and(|p|super::parse_paths(p,"").is_ok_and(|paths|paths.output.is_some()));
+    match doc.get("output_directory_mode"){
+        None=>Ok(if custom{OutputMode::Custom}else{OutputMode::Portable}),
+        Some(v)=>v.as_i64().and_then(|n|i32::try_from(n).ok()).and_then(|n|OutputMode::parse(n,custom))
+            .ok_or_else(||invalid("output_directory_mode"))
+    }
+}
+pub(super) fn parallel_jobs(root:&Path)->io::Result<ParallelJobs>{
+    match document(root)?.get("parallel_jobs"){
+        None=>Ok(ParallelJobs::default()),
+        Some(v)=>v.as_i64().and_then(|n|i32::try_from(n).ok()).and_then(ParallelJobs::from_count)
+            .ok_or_else(||invalid("parallel_jobs"))
+    }
+}
 pub(super) fn retain_review(root:&Path)->io::Result<bool>{
     match document(root)?.get("retain_review_tasks"){
         None=>Ok(true),Some(v)=>v.as_bool().ok_or_else(||invalid("retain_review_tasks"))
@@ -294,6 +327,7 @@ mod tests {
         let _=fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         assert!(retain_review(&root).unwrap());
+        assert_eq!(parallel_jobs(&root).unwrap(),ParallelJobs::Two);
         assert!(read_review(&root).unwrap().is_none());
         let raw=r#"{"version":1,"tasks":[{"source":"中文 🎬"}]}"#;
         save_review(&root,raw).unwrap();
@@ -301,10 +335,12 @@ mod tests {
         let next=r#"{"version":1,"tasks":[{"source":"next"}]}"#;
         save_review(&root,next).unwrap();
         assert_eq!(read_review(&root).unwrap().as_deref(),Some(next.as_bytes()));
-        save_advanced_options(&root,"\n\n",CompressionPolicy::default(),&super::super::ArchiveOptions::default(),false).unwrap();
+        save_advanced_options(&root,"\n\n",CompressionPolicy::default(),&super::super::ArchiveOptions::default(),false,ParallelJobs::One,OutputMode::Portable,false).unwrap();
         assert!(!retain_review(&root).unwrap());
+        assert_eq!(parallel_jobs(&root).unwrap(),ParallelJobs::One);
         save(&root,LANGUAGE,"zh-CN\n").unwrap();
         assert!(!retain_review(&root).unwrap());
+        assert_eq!(parallel_jobs(&root).unwrap(),ParallelJobs::One);
         clear_review(&root).unwrap();
         clear_review(&root).unwrap();
         assert!(read_review(&root).unwrap().is_none());
@@ -346,6 +382,33 @@ mod tests {
         save_advanced(&dir,"\n\n",CompressionPolicy::strict()).unwrap();
         assert_eq!(archive(&dir).unwrap(),a);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn independent_output_modes_persist_and_migrate(){
+        let dir=std::env::temp_dir().join(format!("orca-output-mode-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);
+        let custom=dir.join("普通");
+        let archive_custom=dir.join("存档");
+        let dirs=format!("{}\n\n",custom.display());
+        assert_eq!(output_mode(&dir).unwrap(),OutputMode::Portable);
+        assert!(!normal_same_name(&dir).unwrap());
+        save(&dir,"directories.txt",&dirs).unwrap();
+        assert_eq!(output_mode(&dir).unwrap(),OutputMode::Custom);
+        let a=super::super::ArchiveOptions::parse(2,archive_custom.to_str().unwrap(),1).unwrap();
+        for mode in [OutputMode::Source,OutputMode::Portable,OutputMode::Custom]{
+            save_advanced_options(&dir,&dirs,CompressionPolicy::default(),&a,true,ParallelJobs::One,mode,mode==OutputMode::Source).unwrap();
+            assert_eq!(output_mode(&dir).unwrap(),mode);
+            assert_eq!(normal_same_name(&dir).unwrap(),mode==OutputMode::Source);
+            assert_eq!(archive(&dir).unwrap(),a);
+            assert_eq!(read(&dir,"directories.txt").unwrap().as_deref(),Some(dirs.as_str()));
+            save(&dir,LANGUAGE,"zh-CN\n").unwrap();
+            assert_eq!(output_mode(&dir).unwrap(),mode);
+            assert_eq!(normal_same_name(&dir).unwrap(),mode==OutputMode::Source);
+        }
+        let old=fs::read_to_string(dir.join(DOCUMENT)).unwrap();
+        assert!(save_advanced_options(&dir,"\n\n",CompressionPolicy::default(),&a,true,ParallelJobs::One,OutputMode::Custom,true).is_err());
+        assert_eq!(fs::read_to_string(dir.join(DOCUMENT)).unwrap(),old);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn frame_limit_round_trip_and_legacy_default(){
@@ -405,7 +468,7 @@ mod tests {
         assert_eq!(policy(&dir).unwrap().retry_limit_minutes,0);
         save_advanced(&dir,&dirs,CompressionPolicy{retry_limit_minutes:120,..CompressionPolicy::default()}).unwrap();
         assert_eq!(policy(&dir).unwrap().retry_limit_minutes,120);
-        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:90,peak_percent:110,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false,..CompressionPolicy::default()};
+        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:90,peak_percent:110,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false,web_optimize:true,..CompressionPolicy::default()};
         save_advanced(&dir,&dirs,custom).unwrap();
         assert_eq!(policy(&dir).unwrap(),custom);
         save_advanced(&dir,&dirs,CompressionPolicy::default()).unwrap();

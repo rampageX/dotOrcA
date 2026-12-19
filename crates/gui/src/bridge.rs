@@ -5,7 +5,7 @@ use orca_core::{
     pipeline::{CompressionPolicy,NvencProfile,NvencProfiles},
     localized, message,
     text::{self, Language, Msg},
-    queue::{ArchiveDirectory, Job, Paths, Phase, Queue, Settings, Target},
+    queue::{ArchiveDirectory, Job, ParallelJobs, Paths, Phase, Queue, Settings, Target},
 };
 use std::{cell::RefCell, ffi::c_char, fs, io, path::{Path, PathBuf}, ptr, sync::Arc};
 
@@ -18,11 +18,28 @@ struct Gui {
     notice: String,
     language: Language,
     paths: Paths,
+    output_mode:OutputMode,
+    normal_same_name:bool,
     policy: CompressionPolicy,
     archive:ArchiveOptions,
     retain_review:bool,
+    parallel_jobs:ParallelJobs,
     review_initialized:bool,
     review_read_failed:bool,
+}
+
+#[repr(i32)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+enum OutputMode { #[default] Portable=0, Source=1, Custom=2 }
+impl OutputMode {
+    fn parse(mode:i32,custom_available:bool)->Option<Self>{
+        match mode{0=>Some(Self::Portable),1=>Some(Self::Source),2 if custom_available=>Some(Self::Custom),_=>None}
+    }
+    fn apply(self,mut paths:Paths)->Paths{
+        paths.output_source=self==Self::Source;
+        if self!=Self::Custom{paths.output=None;}
+        paths
+    }
 }
 
 #[derive(Clone,Debug,Default,PartialEq,Eq)]
@@ -42,7 +59,7 @@ impl ArchiveOptions {
     fn mode(&self)->i32{match self.directory{ArchiveDirectory::Global=>0,ArchiveDirectory::Source=>1,ArchiveDirectory::Custom=>2}}
     fn apply(&self,settings:Settings,mut paths:Paths)->(Settings,Paths){
         if settings.target()==Target::Archive{
-            if self.directory==ArchiveDirectory::Custom{paths.output=self.custom.clone();}
+            if self.directory==ArchiveDirectory::Custom{paths.output=self.custom.clone();paths.output_source=false;}
             (settings.with_archive_options(self.directory,self.same_name),paths)
         }else{(settings,paths)}
     }
@@ -53,8 +70,9 @@ impl Gui {
         if self.queue.is_none() {
             let exe = std::env::current_exe().map_err(|e| message!(LocateExe,e))?;
             let root = exe.parent().ok_or(text::en(Msg::ExeDirectory))?;
-            self.queue =
-                Some(Queue::portable(root.into()).map_err(|e| message!(StartQueue,e))?);
+            let queue=Queue::portable(root.into()).map_err(|e| message!(StartQueue,e))?;
+            queue.set_parallel_limit(self.parallel_jobs);
+            self.queue=Some(queue);
         }
         Ok(self.queue.as_ref().expect("initialized queue"))
     }
@@ -126,6 +144,14 @@ pub extern "C" fn orca_ui_init(system_zh: i32) -> i32 {
             Err(e) => app.notice = message!(ConfigRead,e),
             Ok(None) => {}
         }
+        match config_dir().and_then(|root|config::output_mode(&root)){
+            Ok(mode)=>app.output_mode=mode,
+            Err(e)=>{app.output_mode=if app.paths.output.is_some(){OutputMode::Custom}else{OutputMode::Portable};app.notice=message!(ConfigRead,e);}
+        }
+        match config_dir().and_then(|root|config::normal_same_name(&root)){
+            Ok(enabled)=>app.normal_same_name=enabled,
+            Err(e)=>{app.normal_same_name=false;app.notice=message!(ConfigRead,e);}
+        }
         match config_dir().and_then(|root|config::policy(&root)) {
             Ok(policy)=>app.policy=policy,
             Err(e)=>app.notice=message!(ConfigRead,e),
@@ -134,6 +160,11 @@ pub extern "C" fn orca_ui_init(system_zh: i32) -> i32 {
             Ok(options)=>app.archive=options,
             Err(e)=>{app.archive=ArchiveOptions::default();app.notice=message!(ConfigRead,e);}
         }
+        match config_dir().and_then(|root|config::parallel_jobs(&root)){
+            Ok(limit)=>app.parallel_jobs=limit,
+            Err(e)=>{app.parallel_jobs=ParallelJobs::default();app.notice=message!(ConfigRead,e);}
+        }
+        if let Some(queue)=&app.queue{queue.set_parallel_limit(app.parallel_jobs);}
         app.review_initialized=true;
         match config_dir().and_then(|root|config::retain_review(&root)){
             Ok(enabled)=>app.retain_review=enabled,
@@ -257,7 +288,7 @@ fn parse_paths(output:&str,tools:&str) -> Result<Paths,()> {
         if s.chars().any(char::is_control) || !Path::new(s).is_absolute(){return Err(());}
         Ok(Some(PathBuf::from(s)))
     };
-    Ok(Paths{output:parse(output)?,tools:parse(tools)?})
+    Ok(Paths{output:parse(output)?,tools:parse(tools)?,output_source:false})
 }
 #[no_mangle]
 pub unsafe extern "C" fn orca_get_directory(kind:i32,out:*mut c_char,cap:usize) -> i32 {
@@ -270,11 +301,11 @@ pub unsafe extern "C" fn orca_get_directory(kind:i32,out:*mut c_char,cap:usize) 
 #[repr(C)]
 #[derive(Clone,Copy)]
 pub struct UiPolicy {
-    retry:[c_char;12],budget:[c_char;12],peak:[c_char;12],vbv:[c_char;12],bpp:i32,recover:i32,
+    retry:[c_char;12],budget:[c_char;12],peak:[c_char;12],vbv:[c_char;12],bpp:i32,recover:i32,web_optimize:i32,
 }
 impl UiPolicy {
     fn from_policy(p:CompressionPolicy)->Self {
-        let mut v=Self{retry:[0;12],budget:[0;12],peak:[0;12],vbv:[0;12],bpp:i32::from(p.allow_bpp_downscale),recover:i32::from(p.skip_recoverable_errors)};
+        let mut v=Self{retry:[0;12],budget:[0;12],peak:[0;12],vbv:[0;12],bpp:i32::from(p.allow_bpp_downscale),recover:i32::from(p.skip_recoverable_errors),web_optimize:i32::from(p.web_optimize)};
         for (buf,n) in [(&mut v.retry,p.retry_limit_minutes),(&mut v.budget,p.video_budget_percent),(&mut v.peak,p.peak_percent),(&mut v.vbv,p.vbv_percent)] {
             unsafe{write_text(buf.as_mut_ptr(),buf.len(),&n.to_string());}
         }
@@ -287,9 +318,9 @@ impl UiPolicy {
             if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit){return None;}
             std::str::from_utf8(&bytes).ok()?.parse::<u32>().ok()
         };
-        if !(0..=1).contains(&self.bpp)||!(0..=1).contains(&self.recover){return None;}
+        if !(0..=1).contains(&self.bpp)||!(0..=1).contains(&self.recover)||!(0..=1).contains(&self.web_optimize){return None;}
         let p=CompressionPolicy{retry_limit_minutes:number(&self.retry)?,video_budget_percent:number(&self.budget)?,
-            peak_percent:number(&self.peak)?,vbv_percent:number(&self.vbv)?,allow_bpp_downscale:self.bpp==1,skip_recoverable_errors:self.recover==1,..CompressionPolicy::default()};
+            peak_percent:number(&self.peak)?,vbv_percent:number(&self.vbv)?,allow_bpp_downscale:self.bpp==1,skip_recoverable_errors:self.recover==1,web_optimize:self.web_optimize==1,..CompressionPolicy::default()};
         p.valid().then_some(p)
     }
 }
@@ -331,23 +362,32 @@ pub unsafe extern "C" fn orca_set_nvenc(profiles:*const NvencProfile,count:usize
 #[no_mangle]
 pub extern "C" fn orca_get_retain_review()->i32{boundary(|app|i32::from(app.retain_review))}
 #[no_mangle]
+pub extern "C" fn orca_get_parallel_jobs()->i32{boundary(|app|app.parallel_jobs.count() as i32)}
+#[no_mangle]
+pub extern "C" fn orca_get_output_mode()->i32{boundary(|app|app.output_mode as i32)}
+#[no_mangle]
+pub extern "C" fn orca_get_normal_same_name()->i32{boundary(|app|i32::from(app.normal_same_name))}
+#[no_mangle]
 pub unsafe extern "C" fn orca_set_advanced(output:*const c_char,on:usize,tools:*const c_char,tn:usize,value:*const UiPolicy,
-    archive_mode:i32,archive_path:*const c_char,archive_len:usize,same_name:i32,retain_review:i32) -> i32 {
+    archive_mode:i32,archive_path:*const c_char,archive_len:usize,same_name:i32,retain_review:i32,parallel_jobs:i32,output_mode:i32,normal_same_name:i32) -> i32 {
     if value.is_null() || !value.is_aligned(){return -1;}
     boundary(|app| {
         let out=if on==0 {""} else {match unsafe{utf8(output,on,131072)}{Ok(v)=>v,Err(_)=>return 0}};
         let tool=if tn==0 {""} else {match unsafe{utf8(tools,tn,131072)}{Ok(v)=>v,Err(_)=>return 0}};
         let Ok(paths)=parse_paths(out,tool) else{return 0;};
+        let Some(mode)=OutputMode::parse(output_mode,paths.output.is_some())else{return 0;};
         if paths.tools.is_some() && paths.resolve_tools(Path::new("")).is_none(){return 0;}
         let Some(mut policy)=(unsafe{value.read()}).parse() else{return 2;};
         policy.nvenc=app.policy.nvenc;
         let custom=if archive_len==0{""}else{match unsafe{utf8(archive_path,archive_len,131072)}{Ok(v)=>v,Err(_)=>return 0}};
         let Some(archive)=ArchiveOptions::parse(archive_mode,custom,same_name)else{return 0;};
-        if !(0..=1).contains(&retain_review){return 2;}
+        if !(0..=1).contains(&retain_review)||!(0..=1).contains(&normal_same_name){return 2;}
         let enabled=retain_review==1;
-        match config_dir().and_then(|root|config::save_advanced_options(&root,&format!("{out}\n{tool}\n"),policy,&archive,enabled)){
+        let Some(limit)=ParallelJobs::from_count(parallel_jobs)else{return 2;};
+        match config_dir().and_then(|root|config::save_advanced_options(&root,&format!("{out}\n{tool}\n"),policy,&archive,enabled,limit,mode,normal_same_name==1)){
             Ok(())=>{
-                app.paths=paths;app.policy=policy;app.archive=archive;app.retain_review=enabled;app.notice.clear();
+                app.paths=paths;app.output_mode=mode;app.normal_same_name=normal_same_name==1;app.policy=policy;app.archive=archive;app.retain_review=enabled;app.parallel_jobs=limit;app.notice.clear();
+                if let Some(queue)=&app.queue{queue.set_parallel_limit(limit);}
                 if !enabled{
                     app.review_read_failed=false;
                     if let Err(e)=config_dir().and_then(|root|config::clear_review(&root)){app.notice=message!(ConfigError,e);}
@@ -481,8 +521,8 @@ pub unsafe extern "C" fn orca_start(
             };
             let paths = app.paths.clone();
             let frame_limit=orca_core::budget::FrameLimit::from_index(fps).ok_or(text::en(Msg::InvalidFrameLimit))?;
-            let settings=settings.with_frame_limit(frame_limit).with_policy(app.policy);
-            let (settings,paths)=app.archive.apply(settings,paths);
+            let settings=settings.with_frame_limit(frame_limit).with_policy(app.policy).with_normal_same_name(app.normal_same_name);
+            let (settings,paths)=app.archive.apply(settings,app.output_mode.apply(paths));
             app.queue()?.start_with_paths(settings,paths)?;
             Ok::<_, String>(())
         })();
@@ -517,11 +557,12 @@ pub extern "C" fn orca_action(action: u32, id: u32) -> i32 {
                 }
             },
             5 => if let Err(error)=queue.delete_archived_sources(){app.notice=error.into();return 0;},
-            6 => {
+            6|7 => {
                 let Some((_,ffprobe))=config_dir().ok().and_then(|root|app.paths.resolve_tools(&root))else{
                     app.notice=text::en(Msg::ReviewUnavailable).into();return 0;
                 };
-                if let Err(error)=queue.confirm_warning(id,ffprobe){app.notice=error.into();return 0;}
+                let result=if action==6{queue.confirm_warning(id,ffprobe)}else{queue.confirm_warning_batch(id as usize,ffprobe)};
+                if let Err(error)=result{app.notice=error.into();return 0;}
             },
             4 => if let Err(error) = queue.reset(id) {
                 app.notice = error.into();
@@ -538,6 +579,11 @@ pub extern "C" fn orca_archive_delete_count()->i32{
     boundary(|app|app.queue.as_ref().map_or(0,|q|{
         let (count,deleting,_)=q.archive_delete_status();if deleting{-1}else{count as i32}
     }))
+}
+
+#[no_mangle]
+pub extern "C" fn orca_warning_batch_count()->i32{
+    boundary(|app|app.queue.as_ref().map_or(0,|q|q.warning_batch_count() as i32))
 }
 
 // Category IDs are shared with the native status strip. Zero is the
@@ -559,9 +605,9 @@ fn result_counts(rows:impl IntoIterator<Item=(Phase,bool)>)->[u32;6]{
 // Only published, smaller archive outputs with frozen same-name settings
 // contribute. A replaced path is not proof that its recovery backup was
 // deleted: archive_delete_error must also be clear.
-fn archive_space(job:&Job)->(u64,u64){
+fn same_name_space(job:&Job,archive:bool)->(u64,u64){
     if job.phase!=Phase::Published || job.output.is_none() ||
-        !job.settings.is_some_and(|s|s.archive_same_name()){
+        !job.settings.is_some_and(|s|if archive{s.archive_same_name()}else{s.normal_same_name()}){
         return (0,0);
     }
     let Some((source,output))=job.source_bytes.zip(job.bytes) else{return (0,0);};
@@ -576,16 +622,20 @@ fn archive_space(job:&Job)->(u64,u64){
 #[repr(C)]
 pub struct QueueSummary{
     total:u32,finished:u32,slots:u32,saved:u32,warnings:u32,skipped:u32,failed:u32,cancelled:u32,
-    released_bytes:u64,pending_bytes:u64,archive_same_name:u32,
+    released_bytes:u64,pending_bytes:u64,normal_released_bytes:u64,normal_pending_bytes:u64,archive_same_name:u32,normal_same_name:u32,
 }
 fn queue_summary(app:&Gui)->QueueSummary{
     let c=result_counts(app.snapshot.iter().map(|j|(j.phase,j.recovered_errors)));
     let (released_bytes,pending_bytes)=if app.archive.same_name{
-        app.snapshot.iter().map(|j|archive_space(j)).fold((0u64,0u64),|(a,b),(x,y)|
+        app.snapshot.iter().map(|j|same_name_space(j,true)).fold((0u64,0u64),|(a,b),(x,y)|
+            (a.saturating_add(x),b.saturating_add(y)))
+    }else{(0,0)};
+    let (normal_released_bytes,normal_pending_bytes)=if app.normal_same_name{
+        app.snapshot.iter().map(|j|same_name_space(j,false)).fold((0u64,0u64),|(a,b),(x,y)|
             (a.saturating_add(x),b.saturating_add(y)))
     }else{(0,0)};
     QueueSummary{total:c.iter().sum(),finished:c[1..].iter().sum(),slots:app.frame_slots,saved:c[1],warnings:c[2],skipped:c[3],failed:c[4],cancelled:c[5],
-        released_bytes,pending_bytes,archive_same_name:u32::from(app.archive.same_name)}
+        released_bytes,pending_bytes,normal_released_bytes,normal_pending_bytes,archive_same_name:u32::from(app.archive.same_name),normal_same_name:u32::from(app.normal_same_name)}
 }
 #[no_mangle]
 pub unsafe extern "C" fn orca_summary(out:*mut QueueSummary,capacity:usize,notice:*mut c_char,notice_capacity:usize)->i32{
@@ -629,6 +679,9 @@ pub unsafe extern "C" fn orca_frame(out: *mut c_char, capacity: usize, count: *m
         if let Some(n)=archive_notice{append(&text::localize(lang,&n));}
         if let Some(error)=app.queue.as_ref().and_then(Queue::log_error) {
             append(&text::localize(lang,&error));
+        }
+        if let Some(job)=app.snapshot.iter().find(|j|j.phase==Phase::Published&&j.transfer.is_some()){
+            if let Some(s)=transfer_text(job,lang){append(&s);}
         }
         app.frame_notice=notice;
         let mut status=localized!(lang,QueueSummary,summary.finished,summary.total,summary.slots,summary.saved,summary.warnings,summary.skipped,summary.failed,summary.cancelled);
@@ -779,8 +832,10 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         };
         let mut row = Row {
             id: job.id,
-            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3) | (u32::from(job.phase==Phase::Failed)<<4) | (u32::from(job.phase==Phase::Published&&job.recovered_errors)<<5) | (u32::from(job.warning_replace_ready())<<6),
-            percent: job.progress_percent.map_or(-1, i32::from),
+            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3) | (u32::from(job.phase==Phase::Failed)<<4) | (u32::from(job.phase==Phase::Published&&job.recovered_errors)<<5) | (u32::from(job.warning_replace_ready())<<6)
+                | (u32::from(job.transfer.is_some_and(|p|matches!(p.stage,orca_core::pipeline::TransferStage::Copying|orca_core::pipeline::TransferStage::Replacing)&&p.total>0))<<7)
+                | (u32::from(job.transfer.is_some_and(|p|p.stage==orca_core::pipeline::TransferStage::Verifying))<<8),
+            percent: job.transfer.map_or(job.progress_percent,|p|p.percent()).map_or(-1,i32::from),
             video_acceleration: job.video_acceleration as u32,
             name: [0; 1024],
             status: [0; 512],
@@ -792,7 +847,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
             .unwrap_or(job.source.as_os_str())
             .to_string_lossy();
         let lang = app.language;
-        let phase = if job.phase==Phase::Validating&&job.repairing{text::literal(lang,Msg::RepairingOutput)}else{phase_text(job.phase,lang)};
+        let phase = if job.phase==Phase::Validating&&job.returning{text::literal(lang,Msg::ReturningOutput)}else if job.phase==Phase::Validating&&job.repairing{text::literal(lang,Msg::RepairingOutput)}else{phase_text(job.phase,lang)};
         let phase = if let Some(reason) = job.failure.as_deref().or(job.skip_reason) {
             let mut result=format!("{phase}: {}",text::localize(lang,reason));
             if job.phase==Phase::Skipped&&reason==text::en(Msg::ArchiveExtraStreams){
@@ -800,6 +855,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
             }
             result
         } else if job.phase==Phase::Published&&job.recovered_errors{text::literal(lang,Msg::RecoverySaved).into()}else { phase.to_owned() };
+        let phase=transfer_text(job,lang).unwrap_or(phase);
         let mut status = format!("{phase}  |  {}",localized!(lang,SourceStatus,source_size(job,lang)));
         if let Some(settings) = job.settings {
             let target = target_text(job,lang).unwrap_or_default();
@@ -812,8 +868,8 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         } else if job.phase == Phase::Waiting {
             status.push_str(&format!("  |  {}",text::literal(lang,Msg::SettingsStart)));
         }
-        if job.source_deleted{status.push_str(&format!("  |  {}",text::literal(lang,if job.manual_confirmed()||job.settings.is_some_and(|s|s.archive_same_name()){Msg::ArchiveSameNameDone}else{Msg::ArchiveDeleted})));}
-        if let Some(error)=&job.archive_delete_error{status.push_str(&format!("  |  {}",text::localize(lang,error)));}
+        if job.source_deleted{status.push_str(&format!("  |  {}",text::literal(lang,if job.manual_confirmed()||job.settings.is_some_and(|s|s.same_name()){Msg::ArchiveSameNameDone}else{Msg::ArchiveDeleted})));}
+        if job.transfer.is_some(){}else if let Some(error)=&job.archive_delete_error{status.push_str(&format!("  |  {}",text::localize(lang,error)));}
         else if job.warning_replace_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ReviewWaiting)));}
         else if !job.recovered_errors&&!job.source_deleted&&job.phase==Phase::Published&&job.settings.is_some_and(|s|s.target()==Target::Archive)&&!job.archive_delete_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ArchiveNoReceipt)));}
         if job.retries > 0 { status.push_str(&format!("  |  {}",localized!(lang,RetryStatus,job.retries))); }
@@ -838,6 +894,16 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
     })
 }
 
+fn transfer_text(job:&Job,lang:Language)->Option<String>{
+    job.transfer.map(|p|{
+        let mut s=text::transfer_status(lang,p);
+        if let Some(start)=job.transfer_started{
+            s.push_str(" | ");
+            s.push_str(&localized!(lang,TransferElapsed,format!("{:.1}",start.elapsed().as_secs_f64())));
+        }
+        s
+    })
+}
 fn detail_section(job: &Job, lang: Language, section: u32) -> String {
     let mut lines = Vec::new();
     match section {
@@ -870,7 +936,8 @@ fn detail_section(job: &Job, lang: Language, section: u32) -> String {
             lines.push(phase_text(job.phase,lang).into());
             if let Some(reason) = job.skip_reason { lines.push(localized!(lang,SkipDetail,text::localize(lang,reason))); }
             if let Some(encoder) = job.encoder { lines.push(encoder.into()); }
-            if let Some(p) = job.progress_percent { lines.push(format!("{p}%")); }
+            if let Some(s)=transfer_text(job,lang) {lines.push(s);}
+            else if let Some(p) = job.progress_percent { lines.push(format!("{p}%")); }
             if job.phase==Phase::Encoding {if let Some(speed)=job.speed {lines.push(localized!(lang,SpeedStatus,format!("{speed:.2}")));}if let Some(eta)=job.eta_seconds{lines.push(localized!(lang,EtaStatus,eta_text(eta)));}}
             if job.retries > 0 { lines.push(localized!(lang,RetryStatus,job.retries)); }
             lines.extend(job.detail.iter().filter(|s|!job.recovered_errors||s.as_str()!=text::en(Msg::ArchiveNoReceipt)).map(|s|text::localize(lang,s)));
@@ -986,47 +1053,53 @@ mod tests {
             job.source_bytes=Some(10u64<<30);
             job.bytes=Some(4u64<<30);
             job.output=Some(source.with_extension("mkv"));
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.recovered_errors=true;
             job.restored=true;
-            assert_eq!(archive_space(&job),(0,6u64<<30));
+            assert_eq!(same_name_space(&job,true),(0,6u64<<30));
             let warning=job.clone();
             job.recovered_errors=false;
             job.source_deleted=true;
-            assert_eq!(archive_space(&job),(6u64<<30,0));
+            assert_eq!(same_name_space(&job,true),(6u64<<30,0));
             let saved=job.clone();
             job.archive_delete_error=Some("Recovery backup retained".into());
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.archive_delete_error=None;
             job.recovered_errors=true;
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.recovered_errors=false;
             job.settings=Some(Settings::archive(1920).unwrap());
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.settings=Some(Settings::new(100,Codec::Hevc,1920).unwrap());
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.settings=Some(archive);
             job.phase=Phase::Failed;
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.phase=Phase::Skipped;
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.phase=Phase::Cancelled;
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.phase=Phase::Published;
             job.bytes=Some(0);
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.bytes=Some(11u64<<30);
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             job.bytes=None;
-            assert_eq!(archive_space(&job),(0,0));
+            assert_eq!(same_name_space(&job,true),(0,0));
             app.archive.same_name=true;
             app.snapshot=vec![Arc::new(saved.clone()),Arc::new(warning.clone())];
             let q=queue_summary(app);
             assert_eq!((q.released_bytes,q.pending_bytes,q.archive_same_name),(6u64<<30,6u64<<30,1));
             // Same warning row transitions to confirmed: no double count.
-            app.snapshot[1]=Arc::new(saved);
+            app.snapshot[1]=Arc::new(saved.clone());
             let q=queue_summary(app);
             assert_eq!((q.released_bytes,q.pending_bytes),(12u64<<30,0));
+            let mut ordinary=saved.clone();
+            ordinary.settings=Some(Settings::new(100,Codec::Hevc,1920).unwrap().with_normal_same_name(true));
+            app.normal_same_name=true;
+            app.snapshot.push(Arc::new(ordinary));
+            let q=queue_summary(app);
+            assert_eq!((q.released_bytes,q.normal_released_bytes,q.normal_pending_bytes,q.normal_same_name),(12u64<<30,6u64<<30,0,1));
             app.archive.same_name=false;
             let q=queue_summary(app);
             assert_eq!((q.released_bytes,q.pending_bytes,q.archive_same_name),(0,0,0));
@@ -1129,7 +1202,7 @@ mod tests {
     fn config_values_and_paths_are_validated() {
         let default=CompressionPolicy::default();
         assert_eq!(UiPolicy::from_policy(default).parse(),Some(default));
-        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:88,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false,..CompressionPolicy::default()};
+        let custom=CompressionPolicy{retry_limit_minutes:0,video_budget_percent:88,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false,skip_recoverable_errors:false,web_optimize:true,..CompressionPolicy::default()};
         assert_eq!(UiPolicy::from_policy(custom).parse(),Some(custom));
         assert!(UiPolicy::from_policy(CompressionPolicy{peak_percent:99,..default}).parse().is_none());
         assert!(settings_valid("100","50",1,2,3));
@@ -1149,11 +1222,28 @@ mod tests {
         let options=ArchiveOptions::parse(2,custom.to_str().unwrap(),1).unwrap();
         assert!(ArchiveOptions::parse(2,"",1).is_none());
         assert!(ArchiveOptions::parse(1,"",2).is_none());
-        let paths=Paths{output:Some(global.clone()),tools:None};
+        let paths=Paths{output:Some(global.clone()),..Paths::default()};
         let (a,p)=options.apply(Settings::archive(1920).unwrap(),paths.clone());
         assert!(a.archive_same_name());assert_eq!(p.output,Some(custom));
         let (a,p)=options.apply(Settings::new(100,Codec::Hevc,1920).unwrap(),paths);
-        assert!(!a.archive_same_name());assert_eq!(p.output,Some(global));
+        assert!(!a.archive_same_name());assert_eq!(p.output,Some(global.clone()));
+        let global_paths=Paths{output:Some(global.clone()),..Paths::default()};
+        let inherited=ArchiveOptions::parse(0,"",0).unwrap();
+        let archive_source=ArchiveOptions::parse(1,"",0).unwrap();
+        for mode in [OutputMode::Portable,OutputMode::Source,OutputMode::Custom]{
+            let normal=mode.apply(global_paths.clone());
+            let (_,fixed)=options.apply(Settings::new(100,Codec::Hevc,1920).unwrap(),normal.clone());
+            let (_,percent)=options.apply(Settings::percentage(50,Codec::Hevc,1920).unwrap(),normal.clone());
+            let (_,linked)=inherited.apply(Settings::archive(1920).unwrap(),normal.clone());
+            assert_eq!(fixed,normal);assert_eq!(percent,normal);assert_eq!(linked,normal);
+            assert_eq!(normal.output_source,mode==OutputMode::Source);
+            assert_eq!(normal.output.as_ref(),(mode==OutputMode::Custom).then_some(&global));
+            let (_,independent)=options.apply(Settings::archive(1920).unwrap(),normal.clone());
+            assert_eq!(independent.output,options.custom);assert!(!independent.output_source);
+            let (s,_)=archive_source.apply(Settings::archive(1920).unwrap(),normal);
+            assert_eq!(s.target(),Target::Archive);
+        }
+        assert!(OutputMode::parse(2,false).is_none());
     }
     #[test]
     fn archive_mode_is_valid_and_ignores_manual_target() {

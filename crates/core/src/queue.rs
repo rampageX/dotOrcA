@@ -8,6 +8,7 @@ use crate::{
     pipeline::{self, EncodeRequest, Event},
 };
 use std::{
+    collections::VecDeque,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -16,10 +17,17 @@ use std::{
         Arc, Condvar, Mutex, mpsc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const CAPACITY: usize = 256;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParallelJobs { One, #[default] Two }
+impl ParallelJobs {
+    pub fn from_count(n:i32)->Option<Self>{match n{1=>Some(Self::One),2=>Some(Self::Two),_=>None}}
+    pub fn count(self)->usize{match self{Self::One=>1,Self::Two=>2}}
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -40,6 +48,7 @@ pub struct Settings {
     policy: pipeline::CompressionPolicy,
     archive_directory:ArchiveDirectory,
     archive_same_name:bool,
+    normal_same_name:bool,
 }
 
 impl Settings {
@@ -64,11 +73,14 @@ impl Settings {
         if max_long_edge < 2 {
             return Err(text::en(Msg::InvalidResolution));
         }
-        Ok(Self { target, codec, max_long_edge, frame_limit:crate::budget::FrameLimit::Original, policy:pipeline::CompressionPolicy::default(),archive_directory:ArchiveDirectory::Source,archive_same_name:false })
+        Ok(Self { target, codec, max_long_edge, frame_limit:crate::budget::FrameLimit::Original, policy:pipeline::CompressionPolicy::default(),archive_directory:ArchiveDirectory::Source,archive_same_name:false,normal_same_name:false })
     }
 
     pub fn with_archive_options(mut self,directory:ArchiveDirectory,same_name:bool)->Self{self.archive_directory=directory;self.archive_same_name=same_name;self}
     pub fn archive_same_name(self)->bool{self.target==Target::Archive&&self.archive_same_name}
+    pub fn with_normal_same_name(mut self,enabled:bool)->Self{self.normal_same_name=enabled;self}
+    pub fn normal_same_name(self)->bool{self.target!=Target::Archive&&self.normal_same_name}
+    pub fn same_name(self)->bool{self.archive_same_name()||self.normal_same_name()}
     pub fn with_frame_limit(mut self,limit:crate::budget::FrameLimit)->Self{self.frame_limit=limit;self}
     pub fn frame_limit(self)->crate::budget::FrameLimit{self.frame_limit}
 
@@ -124,6 +136,7 @@ impl Phase {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Paths {
     pub output: Option<PathBuf>,
+    pub output_source: bool,
     pub tools: Option<PathBuf>,
 }
 fn tool_pair(dir: &Path) -> Option<(PathBuf,PathBuf)> {
@@ -181,6 +194,9 @@ pub struct Job {
     pub encoder: Option<&'static str>,
     pub progress_percent: Option<u8>,
     pub repairing: bool,
+    pub returning: bool,
+    pub transfer: Option<pipeline::TransferProgress>,
+    pub transfer_started: Option<Instant>,
     pub video_acceleration: VideoAcceleration,
     pub speed: Option<f64>,
     pub eta_seconds: Option<u64>,
@@ -215,7 +231,7 @@ impl Job {
     pub fn manual_confirmed(&self)->bool{self.manual_confirmed}
     pub fn warning_replace_ready(&self)->bool{
         self.phase==Phase::Published&&self.recovered_errors&&!self.source_deleted
-            &&self.settings.is_some_and(|s|s.target()==Target::Archive)
+            &&self.settings.is_some_and(|s|s.target()==Target::Archive||(s.normal_same_name()&&self.review_receipt.is_some()))
             &&self.output.as_ref().and_then(|p|p.file_stem()).is_some_and(|s|s.to_string_lossy().ends_with("_WARN"))
             &&self.bytes.zip(self.source_bytes).is_some_and(|(b,a)|b>0&&b<a)
     }
@@ -236,6 +252,9 @@ impl Job {
             encoder: None,
             progress_percent: None,
             repairing:false,
+            returning:false,
+            transfer:None,
+            transfer_started:None,
             video_acceleration: VideoAcceleration::Unknown,
             speed: None,
             eta_seconds:None,
@@ -280,12 +299,22 @@ struct State {
     clearing: bool,
     active: Vec<(u32, String)>,
     parallelism: usize,
+    parallel_limit: ParallelJobs,
+    active_exclusive: bool,
     log_sender: Option<mpsc::SyncSender<Arc<Job>>>,
     log_error: Option<String>,
     archive_pending:Option<Vec<Arc<Job>>>,
-    warning_pending:Option<(Arc<Job>,PathBuf)>,
+    warning_pending:VecDeque<(Arc<Job>,PathBuf)>,
+    review_batch:Option<(usize,usize,usize)>,
+    review_inflight:bool,
     archive_deleting:bool,
     archive_notice:Option<String>,
+}
+
+impl State {
+    fn slots(&self)->usize{if self.active_exclusive{1}else{self.parallelism.max(1).min(self.parallel_limit.count())}}
+    fn can_dispatch(&self)->bool{!self.active_exclusive && self.active.len()<self.slots()}
+    fn split_frame(&self)->bool{self.parallelism>=2 && self.parallel_limit==ParallelJobs::One}
 }
 
 #[derive(Default)]
@@ -455,6 +484,14 @@ impl Queue {
         Ok(())
     }
 
+    /// A saved limit affects subsequent dispatches, never interrupts an active
+    /// encode. A split-frame job retains exclusive use until its worker returns.
+    pub fn set_parallel_limit(&self,limit:ParallelJobs){
+        let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        state.parallel_limit=limit;
+        self.shared.ready.notify_all();
+    }
+
     pub fn snapshot(&self) -> Vec<Arc<Job>> {
         self.snapshot_with_clearing().0
     }
@@ -467,12 +504,22 @@ impl Queue {
     pub fn snapshot_status(&self) -> (Vec<Arc<Job>>, bool, usize) {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         (state.entries.iter().map(|entry| Arc::clone(&entry.view)).collect(),
-            state.clearing, state.parallelism.max(1))
+            state.clearing, state.slots())
     }
 
     pub fn cancel(&self, id: u32) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         cancel_matching(&mut state,id);
+        if id==0&&state.review_batch.is_some(){
+            state.warning_pending.clear();
+            if !state.review_inflight{
+                if let Some((total,done,failed))=state.review_batch.take(){
+                    state.archive_notice=Some(message!(ReviewBatchDone,done-failed,failed,total-done));
+                }
+                state.archive_deleting=false;
+            }
+            self.shared.ready.notify_all();
+        }
     }
 
     pub fn archive_delete_status(&self)->(usize,bool,Option<String>){
@@ -499,9 +546,30 @@ impl Queue {
         if state.active.iter().any(|(active,_)|*active==id){return Err(text::en(Msg::ReviewConflict));}
         let job=state.entries.iter().find(|e|e.view.id==id&&e.view.warning_replace_ready())
             .map(|e|Arc::clone(&e.view)).ok_or(text::en(Msg::ReviewUnavailable))?;
+        if state.entries.iter().any(|e|state.active.iter().any(|(id,_)|*id==e.view.id)&&e.view.settings.is_some_and(|s|s.same_name()))||(!state.active.is_empty()&&job.output.as_ref().is_some_and(|p|p.parent()!=job.source.parent())){
+            return Err(text::en(Msg::ArchiveQueueBusy));
+        }
         state.archive_deleting=true;
         state.archive_notice=Some(text::en(Msg::ReviewReplacing).into());
-        state.warning_pending=Some((job,ffprobe));
+        state.warning_pending.push_back((job,ffprobe));
+        self.shared.ready.notify_all();
+        Ok(())
+    }
+    pub fn warning_batch_count(&self)->usize{
+        let state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        if state.closing||state.clearing||state.archive_deleting{return 0;}
+        state.entries.iter().filter(|e|e.view.warning_replace_ready()&&!state.active.iter().any(|(id,_)|*id==e.view.id)).count()
+    }
+    pub fn confirm_warning_batch(&self,expected:usize,ffprobe:PathBuf)->Result<(),&'static str>{
+        let mut state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        if state.closing||state.clearing||state.archive_deleting{return Err(text::en(Msg::ArchiveQueueBusy));}
+        let pending:VecDeque<_>=state.entries.iter().filter(|e|e.view.warning_replace_ready()&&!state.active.iter().any(|(id,_)|*id==e.view.id))
+            .map(|e|(Arc::clone(&e.view),ffprobe.clone())).collect();
+        if pending.is_empty()||pending.len()!=expected{return Err(text::en(Msg::ReviewBatchChanged));}
+        state.review_batch=Some((pending.len(),0,0));
+        state.warning_pending=pending;
+        state.archive_deleting=true;
+        state.archive_notice=Some(message!(ReviewBatchProgress,0,expected));
         self.shared.ready.notify_all();
         Ok(())
     }
@@ -619,7 +687,7 @@ fn read_source_metadata(shared: &Shared, root: Option<&Path>) {
                 state = shared.size_ready.wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let update = Updates { shared, id: view.id };
+        let update = Updates { shared, id: view.id, split_frame:false };
         let bytes = fs::metadata(&view.source).ok().filter(|m| m.is_file()).map(|m| m.len());
         let pending = update.modify(|job| {
             if job.source_size_pending {
@@ -699,6 +767,7 @@ fn cancel_entry(entry: &mut Entry) {
 struct Updates<'a> {
     shared: &'a Shared,
     id: u32,
+    split_frame: bool,
 }
 
 impl Updates<'_> {
@@ -754,7 +823,9 @@ fn review_work(shared:&Shared,mut replace:impl FnMut(&Shared,Arc<Job>,&Path)){
             let mut state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
             loop{
                 if state.closing{return;}
-                if let Some(pair)=state.warning_pending.take(){break pair;}
+                if state.review_batch.is_none()||state.active.is_empty(){
+                    if let Some(pair)=state.warning_pending.pop_front(){state.review_inflight=true;break pair;}
+                }
                 state=shared.ready.wait(state).unwrap_or_else(|e|e.into_inner());
             }
         };
@@ -764,17 +835,31 @@ fn review_work(shared:&Shared,mut replace:impl FnMut(&Shared,Arc<Job>,&Path)){
             let warning=message!(ReviewReplaceFailed,text::en(Msg::WorkerStopped));
             if let Some(entry)=state.entries.iter_mut().find(|e|e.view.id==job.id){
                 let view=Arc::make_mut(&mut entry.view);
-                view.archive_delete_error=Some(warning.clone());note(view,warning.clone());
+                view.transfer=None;view.transfer_started=None;view.archive_delete_error=Some(warning.clone());note(view,warning.clone());
                 let record=Arc::clone(&entry.view);enqueue_log(&mut state,record);
             }
-            state.archive_deleting=false;state.archive_notice=Some(warning);
-            shared.ready.notify_all();
+            state.archive_notice=Some(warning);
         }
+        let mut state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        state.review_inflight=false;
+        if let Some((total,done,failed))=state.review_batch{
+            let success=state.entries.iter().any(|e|e.view.id==job.id&&e.view.manual_confirmed());
+            let done=done+1;let failed=failed+usize::from(!success);
+            if state.warning_pending.is_empty(){
+                state.review_batch=None;
+                state.archive_notice=Some(message!(ReviewBatchDone,done-failed,failed,total-done));
+            }else{
+                state.review_batch=Some((total,done,failed));
+                state.archive_notice=Some(message!(ReviewBatchProgress,done,total));
+            }
+        }
+        state.archive_deleting=!state.warning_pending.is_empty();
+        shared.ready.notify_all();
     }
 }
 fn work(shared: &Shared, mut run: impl FnMut(&Job, &AtomicBool, &Updates<'_>)) {
     loop {
-        let (job, cancel) = {
+        let (job, cancel, split_frame, exclusive) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.closing {
@@ -786,29 +871,39 @@ fn work(shared: &Shared, mut run: impl FnMut(&Job, &AtomicBool, &Updates<'_>)) {
                     continue;
                 }
                 if let Some(index) = state.entries.iter().position(|e| {
-                    !state.archive_deleting && e.view.phase == Phase::Ready && !state.active.iter()
+                    !state.archive_deleting && state.can_dispatch() && e.view.phase == Phase::Ready && !state.active.iter()
                         .any(|(_, name)| *name == output_key(&e.view.source))
                 }) {
+                    let replacing=state.entries[index].view.settings.is_some_and(|s|s.same_name());
+                    if replacing&&!state.active.is_empty(){
+                        state=shared.ready.wait(state).unwrap_or_else(|e|e.into_inner());
+                        continue;
+                    }
+                    let split_frame=state.parallelism>=2&&(replacing||state.split_frame());
+                    let exclusive=replacing||split_frame;
                     let entry = &mut state.entries[index];
                     Arc::make_mut(&mut entry.view).phase = Phase::Inspecting;
                     let pair = (Arc::clone(&entry.view), Arc::clone(&entry.cancel));
                     state.active.push((pair.0.id, output_key(&pair.0.source)));
-                    break pair;
+                    state.active_exclusive=exclusive;
+                    break (pair.0,pair.1,split_frame,exclusive);
                 }
                 state = shared.ready.wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(&job, &cancel, &Updates { shared, id: job.id });
+            run(&job, &cancel, &Updates { shared, id: job.id, split_frame });
         }));
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active.retain(|(id, _)| *id != job.id);
+        if exclusive{state.active_exclusive=false;}
         if result.is_err() {
             state.closing = true;
             for entry in &mut state.entries {
                 if entry.view.id == job.id {
                     let view = Arc::make_mut(&mut entry.view);
                     view.phase = Phase::Failed;
+                    view.transfer=None;view.transfer_started=None;
                     view.failure = Some(text::en(Msg::WorkerStopped).into());
                 } else {
                     cancel_entry(entry);
@@ -864,11 +959,17 @@ fn observe(job: &mut Job, event: Event<'_>) {
             job.source_video = text::video_summary(source);
             job.source_meta_pending = false;
             job.source_meta_error = None;
-            if let Some(settings)=job.settings.filter(|s|s.target()==Target::Archive){
-                match crate::archive::skip_reason(source,settings.max_long_edge(),settings.frame_limit()){
+            if let Some(settings)=job.settings.filter(|s|s.target()==Target::Archive||s.normal_same_name()){
+                let reason=if settings.normal_same_name(){
+                    Ok(crate::archive::unsupported_tracks(source).next().map(|_|text::en(Msg::ArchiveExtraStreams)))
+                }else{crate::archive::skip_reason(source,settings.max_long_edge(),settings.frame_limit())};
+                match reason{
                     Ok(None)=>{
                         for stream in source.streams.iter().filter(|s|crate::archive::is_rtp_hint(s)){
                             note(job,message!(ArchiveIgnoreHint,crate::archive::track_description(stream)));
+                        }
+                        for stream in source.streams.iter().filter(|s|crate::archive::is_timecode(source,s)){
+                            note(job,message!(ArchiveIgnoreTimecode,crate::archive::track_description(stream)));
                         }
                     }
                     Ok(Some(reason)) if reason==text::en(Msg::ArchiveExtraStreams)=>{
@@ -952,6 +1053,23 @@ fn observe(job: &mut Job, event: Event<'_>) {
             job.retained_outputs.push(path.to_path_buf());
             if let Ok(stamp)=crate::archive::stamp(path){job.retained_stamps.push((path.to_path_buf(),stamp));}
         },
+        Event::Returning => {
+            job.phase=Phase::Validating;
+            job.returning=true;job.repairing=false;
+            job.progress_percent=None;job.eta_seconds=None;
+            note(job,text::en(Msg::ReturningOutput).into());
+        }
+        Event::Transfer(progress) => {
+            job.phase=Phase::Validating;
+            job.returning=true;job.repairing=false;
+            job.transfer_started.get_or_insert_with(Instant::now);
+            job.transfer=Some(progress);
+            job.progress_percent=None;job.eta_seconds=None;
+        }
+        Event::TransferFinished(elapsed)=>{
+            job.transfer=None;job.transfer_started=None;
+            note(job,message!(TransferElapsed,format!("{:.1}",elapsed.as_secs_f64())));
+        }
         Event::Repairing => {
             job.phase=Phase::Validating;
             job.repairing=true;
@@ -1004,11 +1122,12 @@ fn output_directory(root:&Path,source:&Path,settings:Settings,paths:&Paths)->Res
             ArchiveDirectory::Global=>{}
         }
     }
+    if paths.output_source{return source.parent().map(Path::to_path_buf).ok_or(pipeline::Error::InvalidDestination);}
     Ok(paths.output.clone().unwrap_or_else(||root.join("output")))
 }
 fn output_path(dir: &Path, source: &Path, settings: Settings) -> PathBuf {
     let ext=if settings.target()==Target::Archive{crate::archive::extension(source,None)}else{"MP4"};
-    if settings.archive_same_name(){
+    if settings.same_name(){
         if source.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case(ext)){
             return dir.join(source.file_name().expect("checked on admission"));
         }
@@ -1076,7 +1195,7 @@ fn encode(
         update.modify(|job| job.destination = Some(destination.clone()));
         // Skip existing targets before launching any media or encoder process.
         // The pipeline also protects against a destination created concurrently.
-        if !archive {match fs::symlink_metadata(&destination) {
+        if !archive && !(settings.same_name()&&crate::archive::same_path(&job.source,&destination)){match fs::symlink_metadata(&destination) {
             Ok(_) => return Err(pipeline::Error::DestinationExists),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(pipeline::Error::Io(e)),
@@ -1102,8 +1221,7 @@ fn encode(
         let report = |percent,speed,eta| { update.modify(|job| {
             if job.phase == Phase::Encoding { job.progress_percent = Some(percent);job.speed=Some(speed);job.eta_seconds=eta; }
         }); };
-        let publication=if archive {pipeline::encode_archive_with_progress(&request,detector,cancel,observer,Some(&report),settings.archive_same_name())}
-            else {pipeline::encode_with_progress(&request,detector,cancel,observer,Some(&report))}?;
+        let publication=pipeline::encode_queued_with_progress(&request,detector,cancel,observer,Some(&report),archive,settings.same_name(),update.split_frame)?;
         // One metadata-only read of the saved container, never a frame scan.
         // This is presentation only and cannot turn a saved output into failure.
         match crate::media::probe(&ffprobe, &publication.path, cancel) {
@@ -1115,7 +1233,7 @@ fn encode(
     if let Some(mut completed) = update.modify(|current| current.clone()) {
         let job = &mut completed;
         job.progress_percent = None;
-        job.repairing=false;
+        job.repairing=false;job.returning=false;job.transfer=None;job.transfer_started=None;
         job.speed=None;
         job.eta_seconds=None;
         match result {
@@ -1363,7 +1481,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("orca-tool-pair-{}",std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let paths = Paths { tools: Some(root.clone()), output: None };
+        let paths = Paths { tools: Some(root.clone()), ..Paths::default() };
         fs::write(root.join(format!("ffmpeg{}",std::env::consts::EXE_SUFFIX)),b"test").unwrap();
         assert!(paths.resolve_tools(&root).is_none());
         fs::write(root.join(format!("ffprobe{}",std::env::consts::EXE_SUFFIX)),b"test").unwrap();
@@ -1453,6 +1571,7 @@ mod tests {
         warning.output=Some(root.join("warning_WARN.mp4"));
         {
             let mut state=shared.state.lock().unwrap();
+            state.parallelism=2;
             for job in [warning,Job::waiting(2,&root.join("a.mp4")),Job::waiting(3,&root.join("b.mp4")),Job::waiting(4,&root.join("c.mp4"))]{
                 state.entries.push(Entry{view:Arc::new(job),cancel:Arc::new(AtomicBool::new(false))});
             }
@@ -1488,13 +1607,12 @@ mod tests {
             scope.spawn(move||review_work(shared_ref,|shared,job,_|{
                 review_tx.send(job.id).unwrap();
                 done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                let mut state=shared.state.lock().unwrap();
-                state.archive_deleting=false;shared.ready.notify_all();
+                let _=shared;
             }));
             {
                 let mut state=shared.state.lock().unwrap();
                 state.archive_deleting=true;
-                state.warning_pending=Some((Arc::clone(&state.entries[0].view),root.join("ffprobe")));
+                let pending=Arc::clone(&state.entries[0].view);state.warning_pending.push_back((pending,root.join("ffprobe")));
                 shared.ready.notify_all();
             }
             assert_eq!(review_rx.recv_timeout(Duration::from_secs(5)).unwrap(),1);
@@ -1512,12 +1630,144 @@ mod tests {
     }
 
     #[test]
+    fn parallel_limit_drains_active_jobs_and_reserves_split_frame_exclusively(){
+        let (tx,rx)=mpsc::channel();
+        let (release,wait):(Vec<_>,Vec<_>)=(0..5).map(|_|mpsc::channel::<()>()).unzip();
+        let waits:Vec<_>=wait.into_iter().map(Mutex::new).collect();
+        let queue=Queue::spawn(move|shared|{
+            shared.state.lock().unwrap().parallelism=2;
+            thread::scope(|scope|{
+                for _ in 0..2{
+                    let tx=tx.clone();let waits=&waits;
+                    scope.spawn(move||work(shared,|job,_,update|{
+                        tx.send((job.id,update.split_frame)).unwrap();
+                        waits[(job.id-1) as usize].lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                        update.modify(|j|j.phase=Phase::Published);
+                    }));
+                }
+            });
+        }).unwrap();
+        let root=std::env::temp_dir();
+        for i in 0..5{queue.add(&root.join(format!("orca-parallel-{i}.mp4"))).unwrap();}
+        queue.start(settings()).unwrap();
+        let timeout=Duration::from_secs(5);
+        let mut first=[rx.recv_timeout(timeout).unwrap(),rx.recv_timeout(timeout).unwrap()];
+        first.sort();assert_eq!(first,[(1,false),(2,false)]);
+        queue.set_parallel_limit(ParallelJobs::One);
+        assert_eq!(queue.snapshot_status().2,1);
+        release[0].send(()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+        release[1].send(()).unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(),(3,true));
+        queue.set_parallel_limit(ParallelJobs::Two);
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+        release[2].send(()).unwrap();
+        let mut last=[rx.recv_timeout(timeout).unwrap(),rx.recv_timeout(timeout).unwrap()];
+        last.sort();assert_eq!(last,[(4,false),(5,false)]);
+        release[3].send(()).unwrap();release[4].send(()).unwrap();
+        queue.shutdown();
+    }
+
+    #[test]
+    fn batch_review_drains_active_then_processes_each_warning_in_order(){
+        let shared=Arc::new(Shared::default());
+        let root=std::env::temp_dir();
+        {
+            let mut state=shared.state.lock().unwrap();
+            for id in 1..=3{
+                let mut j=Job::waiting(id,&root.join(format!("batch-{id}.mp4")));
+                j.phase=Phase::Published;j.settings=Some(Settings::archive(1920).unwrap());
+                j.recovered_errors=true;j.source_bytes=Some(100);j.bytes=Some(50);
+                j.output=Some(root.join(format!("batch-{id}_WARN.mp4")));
+                state.entries.push(Entry{view:Arc::new(j),cancel:Arc::new(AtomicBool::new(false))});
+            }
+            state.active.push((4,"active".into()));
+            state.warning_pending=state.entries.iter().map(|e|(Arc::clone(&e.view),root.join("ffprobe"))).collect();
+            state.review_batch=Some((3,0,0));state.archive_deleting=true;
+        }
+        let (tx,rx)=mpsc::channel();
+        let (release,wait)=mpsc::channel();
+        let worker=Arc::clone(&shared);
+        let handle=thread::spawn(move||review_work(&worker,|shared,job,_|{
+            tx.send(job.id).unwrap();wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut state=shared.state.lock().unwrap();
+            if job.id!=2{Arc::make_mut(&mut state.entries[(job.id-1) as usize].view).manual_confirmed=true;}
+        }));
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+        {let mut state=shared.state.lock().unwrap();state.active.clear();shared.ready.notify_all();}
+        for id in 1..=3{
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),id);
+            assert!(shared.state.lock().unwrap().archive_deleting);
+            assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
+            release.send(()).unwrap();
+        }
+        let deadline=Instant::now()+Duration::from_secs(5);
+        loop{
+            let mut state=shared.state.lock().unwrap();
+            if !state.archive_deleting{
+                assert_eq!(state.archive_notice.as_deref(),Some(message!(ReviewBatchDone,2,1,0).as_str()));
+                state.closing=true;shared.ready.notify_all();break;
+            }
+            drop(state);assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(5));
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn replacement_ignores_parallel_limit_and_holds_slot_until_worker_returns(){
+        let (tx,rx)=mpsc::channel();
+        let (release,wait):(Vec<_>,Vec<_>)=(0..4).map(|_|mpsc::channel::<()>()).unzip();
+        let waits:Vec<_>=wait.into_iter().map(Mutex::new).collect();
+        let queue=Queue::spawn(move|shared|{
+            shared.state.lock().unwrap().parallelism=2;
+            thread::scope(|scope|{
+                for _ in 0..2{
+                    let tx=tx.clone();let waits=&waits;
+                    scope.spawn(move||work(shared,|job,_,update|{
+                        tx.send((job.id,update.split_frame)).unwrap();
+                        waits[(job.id-1) as usize].lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                        update.modify(|j|j.phase=Phase::Published);
+                    }));
+                }
+            });
+        }).unwrap();
+        let root=std::env::temp_dir();
+        for n in 0..2{queue.add(&root.join(format!("replacement-ordinary-{n}.mp4"))).unwrap();}
+        queue.start(settings()).unwrap();
+        let timeout=Duration::from_secs(5);
+        let mut first=[rx.recv_timeout(timeout).unwrap(),rx.recv_timeout(timeout).unwrap()];
+        first.sort();assert_eq!(first,[(1,false),(2,false)]);
+        for n in 0..2{queue.add(&root.join(format!("replacement-exclusive-{n}.mp4"))).unwrap();}
+        queue.start(settings().with_normal_same_name(true)).unwrap();
+        release[0].send(()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+        release[1].send(()).unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(),(3,true));
+        assert_eq!(queue.snapshot_status().2,1);
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+        release[2].send(()).unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(),(4,true));
+        release[3].send(()).unwrap();queue.shutdown();
+    }
+
+    #[test]
+    fn parallel_limit_never_exceeds_physical_slots(){
+        let mut state=State{parallelism:1,..State::default()};
+        assert_eq!(state.slots(),1);assert!(!state.split_frame());
+        state.parallel_limit=ParallelJobs::One;
+        assert_eq!(state.slots(),1);assert!(!state.split_frame());
+        assert!(ParallelJobs::from_count(0).is_none());
+        assert!(ParallelJobs::from_count(3).is_none());
+    }
+
+    #[test]
     fn two_workers_cancel_and_clear_only_after_both_return() {
         let (tx, rx) = mpsc::channel();
         let (release_a, wait_a) = mpsc::channel();
         let (release_b, wait_b) = mpsc::channel();
         let waits = [Mutex::new(wait_a), Mutex::new(wait_b)];
         let queue = Queue::spawn(move |shared| {
+            shared.state.lock().unwrap().parallelism=2;
             thread::scope(|scope| {
                 for (i, wait) in waits.iter().enumerate() {
                     let tx = tx.clone();
@@ -1565,7 +1815,7 @@ mod tests {
         for phase in [Phase::Published, Phase::Failed, Phase::Cancelled, Phase::Skipped] {
             let id = queue.add(&source).unwrap();
             assert!(queue.reset(id).is_err());
-            let update = Updates { shared: &queue.shared, id };
+            let update = Updates { shared: &queue.shared, id, split_frame:false };
             update.modify(|job| {
                 job.phase = phase;
                 job.settings = Some(settings());
@@ -1602,7 +1852,7 @@ mod tests {
         let root=std::env::temp_dir();
         let source=root.join("library").join("a.b.mp4");
         let global=root.join("global");
-        let paths=Paths{output:Some(global.clone()),tools:None};
+        let paths=Paths{output:Some(global.clone()),..Paths::default()};
         let settings=Settings::archive(1920).unwrap();
         assert_eq!(output_directory(&root,&source,settings,&paths).unwrap(),source.parent().unwrap());
         let inherited=settings.with_archive_options(ArchiveDirectory::Global,false);
@@ -1619,6 +1869,18 @@ mod tests {
         let ordinary=Settings::new(100,Codec::Av1,1920).unwrap().with_archive_options(ArchiveDirectory::Source,true);
         assert_eq!(output_directory(&root,&source,ordinary,&paths).unwrap(),global);
         assert!(output_path(&global,&source,ordinary).ends_with("a.b_100M_AV1_1920.MP4"));
+        let source_paths=Paths{output_source:true,..paths.clone()};
+        for target in [ordinary,Settings::percentage(50,Codec::Av1,1920).unwrap(),inherited,settings]{
+            assert_eq!(output_directory(&root,&source,target,&source_paths).unwrap(),source.parent().unwrap());
+        }
+        assert_eq!(output_directory(&root,&source,custom,&source_paths).unwrap(),global);
+        assert_eq!(output_directory(&root,&source,ordinary,&Paths::default()).unwrap(),root.join("output"));
+        let normal=ordinary.with_normal_same_name(true);
+        assert!(normal.same_name()&&normal.normal_same_name()&&!normal.archive_same_name());
+        assert_eq!(output_path(&global,&source,normal),global.join("a.b.mp4"));
+        assert_eq!(output_path(&global,&source.with_extension("mkv"),normal),global.join("a.b.MP4"));
+        assert!(!settings.with_normal_same_name(true).same_name());
+        assert!(custom.with_normal_same_name(false).same_name());
     }
 
     #[test]
@@ -1730,7 +1992,7 @@ mod tests {
     fn retry_and_encoder_error_keep_diagnostic() {
         let queue = Queue::spawn(|shared| work(shared, |_, _, _| unreachable!())).unwrap();
         let id = queue.add(&std::env::temp_dir().join("test.mp4")).unwrap();
-        let update = Updates { shared: &queue.shared, id };
+        let update = Updates { shared: &queue.shared, id, split_frame:false };
         let error = format!("{}\nactual encoder error", "x".repeat(500));
         update.modify(|job| {
             job.settings = Some(settings());

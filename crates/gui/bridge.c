@@ -30,14 +30,15 @@ extern int32_t orca_import_clipboard(const char *text, size_t len);
 extern int32_t orca_start(const char *size, size_t size_len, int32_t mode, int32_t codec, uint32_t edge, int32_t fps);
 extern int32_t orca_action(uint32_t action, uint32_t id);
 extern int32_t orca_archive_delete_count(void);
+extern int32_t orca_warning_batch_count(void);
 extern int32_t orca_frame(char *out, size_t capacity, uint32_t *count);
 extern int32_t orca_taskbar_progress(void);
 extern int32_t orca_row(uint32_t index, orca_job_row *out, size_t capacity);
 extern int32_t orca_open_path(uint32_t id, uint32_t kind, uint16_t *out, size_t capacity);
 typedef struct {
     uint32_t total,finished,slots,saved,warnings,skipped,failed,cancelled;
-    uint64_t released_bytes,pending_bytes;
-    uint32_t archive_same_name;
+    uint64_t released_bytes,pending_bytes,normal_released_bytes,normal_pending_bytes;
+    uint32_t archive_same_name,normal_same_name;
 } orca_queue_summary;
 extern int32_t orca_summary(orca_queue_summary *out,size_t capacity,char *notice,size_t notice_capacity);
 extern int32_t orca_row_matches(uint32_t index,uint32_t filter);
@@ -51,14 +52,17 @@ typedef struct { char mib[24],percent[24]; int32_t mode,codec,resolution,fps; } 
 extern int32_t orca_load_settings(orca_settings *out);
 extern int32_t orca_save_settings(const orca_settings *value);
 extern int32_t orca_get_directory(int32_t kind,char *out,size_t cap);
-typedef struct { char retry[12],budget[12],peak[12],vbv[12]; int32_t bpp,recover; } orca_policy;
+typedef struct { char retry[12],budget[12],peak[12],vbv[12]; int32_t bpp,recover,web_optimize; } orca_policy;
 extern int32_t orca_get_policy(orca_policy *out,int32_t defaults);
 typedef struct { int32_t multipass,b_frames,b_reference,lookahead,spatial_aq,temporal_aq,limit_enabled,limit_mbps; } orca_nvenc;
 extern int32_t orca_get_nvenc(int32_t codec,orca_nvenc *out,int32_t defaults);
 extern int32_t orca_set_nvenc(const orca_nvenc *profiles,size_t count);
 extern int32_t orca_get_archive(int32_t *mode,int32_t *same_name);
 extern int32_t orca_get_retain_review(void);
-extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy,int32_t archive_mode,const char *archive_path,size_t archive_len,int32_t same_name,int32_t retain_review);
+extern int32_t orca_get_parallel_jobs(void);
+extern int32_t orca_get_output_mode(void);
+extern int32_t orca_get_normal_same_name(void);
+extern int32_t orca_set_advanced(const char *output,size_t on,const char *tools,size_t tn,const orca_policy *policy,int32_t archive_mode,const char *archive_path,size_t archive_len,int32_t same_name,int32_t retain_review,int32_t parallel_jobs,int32_t output_mode,int32_t normal_same_name);
 #define DIR_CAP 131072
 #define ORCA_ADVANCED 0x1ff0
 #define ORCA_CLIPBOARD 0x1fe0
@@ -75,7 +79,7 @@ typedef struct {
     char all[DETAIL_CAP * 2];
 } detail_state;
 
-enum { CANCEL = 1, CLEAR_FINISHED, CLEAR_ALL, RESET, ARCHIVE_DELETE, REVIEW_REPLACE };
+enum { CANCEL = 1, CLEAR_FINISHED, CLEAR_ALL, RESET, ARCHIVE_DELETE, REVIEW_REPLACE, REVIEW_BATCH };
 static const uint32_t edges[] = { 3840, 2560, 1920, 1280 };
 
 typedef struct {
@@ -96,6 +100,8 @@ typedef struct {
     bool confirm_clear_all;
     bool confirm_archive_delete;
     bool confirm_review_replace;
+    bool confirm_review_batch;
+    int review_batch_count;
     uint32_t review_id;
     char review_name[1024];
     bool clipboard_pending;
@@ -114,7 +120,7 @@ typedef struct {
     char nvenc_limit[3][12];
     orca_policy policy;
     char output_dir[DIR_CAP],tools_dir[DIR_CAP],archive_dir[DIR_CAP];
-    int32_t archive_mode,archive_same_name,retain_review;
+    int32_t archive_mode,archive_same_name,retain_review,parallel_index,output_mode,normal_same_name;
     WNDPROC old_proc;
     ITaskbarList3 *taskbar;
     UINT taskbar_created_msg;
@@ -371,10 +377,12 @@ static void row_click(cui_ctx *ui, window_state *w, uint32_t id) {
     }
 }
 static bool archive_space_label(int target_mode,const orca_queue_summary *summary,char *out,size_t cap){
-    if(target_mode!=2||!summary->archive_same_name)return false;
+    const bool archive=target_mode==2;
+    if(archive?!summary->archive_same_name:!summary->normal_same_name)return false;
     const double gib=1073741824.0;
     snprintf(out,cap,orca_label(L_SPACE_RELEASED),
-        (double)summary->released_bytes/gib,(double)summary->pending_bytes/gib);
+        (double)(archive?summary->released_bytes:summary->normal_released_bytes)/gib,
+        (double)(archive?summary->pending_bytes:summary->normal_pending_bytes)/gib);
     return true;
 }
 static void result_filter_button(cui_ctx *ui,window_state *w,uint32_t filter,const char *label,cui_color color){
@@ -391,7 +399,7 @@ static void result_filter_button(cui_ctx *ui,window_state *w,uint32_t filter,con
     cui_pop_id(ui);
 }
 static bool context_allowed(const window_state *w) {
-    return !w->confirm_clear_all && !w->confirm_archive_delete && !w->confirm_review_replace;
+    return !w->confirm_clear_all && !w->confirm_archive_delete && !w->confirm_review_replace && !w->confirm_review_batch;
 }
 static void context_request(window_state *w, uint32_t id) {
     if (!context_allowed(w) || !GetCursorPos(&w->context_pos)) return;
@@ -550,8 +558,11 @@ static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect
                 case 2: tone=CUI_TONE_WARNING; break;
                 case 3: tone=CUI_TONE_DANGER; break;
             }
+            uint32_t label=L_ENCODE_PASS;
+            if(job.flags&128u){label=L_RETURN_PROGRESS;tone=CUI_TONE_NEUTRAL;}
+            else if(job.flags&256u){label=L_VERIFY_PROGRESS;tone=CUI_TONE_NEUTRAL;}
             cui_progress(ui, (float)job.percent / 100.0f, .width = CUI_FILL,
-                         .label = orca_label(L_ENCODE_PASS), .show_value = true,.tone=tone);
+                         .label = orca_label(label), .show_value = true,.tone=tone);
         }
     }
     if (!button_hit && !window->confirm_clear_all &&
@@ -598,11 +609,14 @@ static int open_advanced(window_state *w) {
     }
     // Reopen preserves the existing draft; a new window reads committed values.
     orca_get_directory(0,w->output_dir,sizeof(w->output_dir));
+    w->output_mode=orca_get_output_mode();
+    w->normal_same_name=orca_get_normal_same_name()==1;
     orca_get_directory(1,w->tools_dir,sizeof(w->tools_dir));
     orca_get_policy(&w->policy,0);
     orca_get_directory(2,w->archive_dir,sizeof(w->archive_dir));
     orca_get_archive(&w->archive_mode,&w->archive_same_name);
     w->retain_review=orca_get_retain_review()==1;
+    w->parallel_index=orca_get_parallel_jobs()==1?0:1;
     w->advanced_error=0;
     orca_placement saved;
     cui_window_placement placement={0};
@@ -886,11 +900,17 @@ static void advanced_frame(cui_ctx *ui,void *user){
         if(!window->advanced_font_ok)cui_secondary(ui,orca_label(L_FONT_ERROR));
         cui_scroll(ui,.id="advanced-scroll",.width=CUI_FILL,.height=CUI_FILL,.gap=10){
             cui_text(ui,orca_label(L_DIR_GROUP),.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
-            cui_text(ui,orca_label(L_OUTPUT_DIR));
-            cui_row(ui,.width=CUI_FILL,.gap=8) {
-                cui_input(ui,"output-dir",window->output_dir,sizeof(window->output_dir),.width=CUI_FILL,.placeholder=orca_label(L_OUTPUT_HINT));
-                if(cui_button(ui,orca_label(L_BROWSE)))browse_directory(window,window->output_dir,sizeof(window->output_dir));
+            const char *output_dirs[]={orca_label(L_PORTABLE_OUTPUT),orca_label(L_ARCHIVE_SOURCE),orca_label(L_ARCHIVE_CUSTOM)};
+            cui_select(ui,"output-directory-mode",output_dirs,3,&window->output_mode,.label=orca_label(L_OUTPUT_DIR),.width=CUI_FILL);
+            if(window->output_mode==2){
+                cui_row(ui,.width=CUI_FILL,.gap=8) {
+                    cui_input(ui,"output-dir",window->output_dir,sizeof(window->output_dir),.width=CUI_FILL);
+                    if(cui_button(ui,orca_label(L_BROWSE)))browse_directory(window,window->output_dir,sizeof(window->output_dir));
+                }
             }
+            bool normal_same_name=window->normal_same_name!=0;
+            if(cui_checkbox(ui,orca_label(L_NORMAL_SAME_NAME),&normal_same_name))window->normal_same_name=normal_same_name?1:0;
+            cui_secondary(ui,orca_label(L_NORMAL_SAME_NAME_HELP));
             cui_text(ui,orca_label(L_TOOLS_DIR));
             cui_row(ui,.width=CUI_FILL,.gap=8) {
                 cui_input(ui,"tools-dir",window->tools_dir,sizeof(window->tools_dir),.width=CUI_FILL,.placeholder=orca_label(L_TOOLS_HINT));
@@ -900,6 +920,9 @@ static void advanced_frame(cui_ctx *ui,void *user){
             }
             cui_separator(ui);
             cui_text(ui,orca_label(L_POLICY_GROUP),.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
+            const char *parallel_choices[]={"1","2"};
+            cui_select(ui,"parallel-jobs",parallel_choices,2,&window->parallel_index,.label=orca_label(L_PARALLEL_JOBS),.width=CUI_FILL);
+            cui_secondary(ui,orca_label(L_PARALLEL_HELP));
             cui_row(ui,.width=CUI_FILL,.gap=12) {
                 cui_input(ui,"video-budget",window->policy.budget,sizeof(window->policy.budget),
                     .label=orca_label(L_VIDEO_BUDGET),.suffix="%",.width=CUI_FILL);
@@ -919,6 +942,9 @@ static void advanced_frame(cui_ctx *ui,void *user){
             bool recover=window->policy.recover!=0;
             if(cui_checkbox(ui,orca_label(L_RECOVER),&recover))window->policy.recover=recover?1:0;
             cui_secondary(ui,orca_label(L_RECOVER_HELP));
+            bool web_optimize=window->policy.web_optimize!=0;
+            if(cui_checkbox(ui,orca_label(L_WEB_OPTIMIZE),&web_optimize))window->policy.web_optimize=web_optimize?1:0;
+            cui_secondary(ui,orca_label(L_WEB_OPTIMIZE_HELP));
             cui_separator(ui);
             bool retain_review=window->retain_review!=0;
             if(cui_checkbox(ui,orca_label(L_RETAIN_REVIEW),&retain_review))window->retain_review=retain_review?1:0;
@@ -945,13 +971,13 @@ static void advanced_frame(cui_ctx *ui,void *user){
                 if(cui_button(ui,orca_label(L_DEFAULTS))) {
                     orca_get_policy(&window->policy,1);
                     window->output_dir[0]=0;window->tools_dir[0]=0;window->archive_dir[0]=0;
-                    window->archive_mode=1;window->archive_same_name=0;window->retain_review=1;
+                    window->archive_mode=1;window->archive_same_name=0;window->retain_review=1;window->parallel_index=1;window->output_mode=0;window->normal_same_name=0;
                     window->advanced_error=0;
                     cui_request_redraw(ui);
                 }
                 if(cui_button(ui,orca_label(L_CANCEL)))cui_app_quit(window->advanced_app);
                 if(cui_button(ui,orca_label(L_SAVE),.variant=CUI_BUTTON_PRIMARY)) {
-                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy,window->archive_mode,window->archive_dir,strlen(window->archive_dir),window->archive_same_name,window->retain_review);
+                    int result=orca_set_advanced(window->output_dir,strlen(window->output_dir),window->tools_dir,strlen(window->tools_dir),&window->policy,window->archive_mode,window->archive_dir,strlen(window->archive_dir),window->archive_same_name,window->retain_review,window->parallel_index+1,window->output_mode,window->normal_same_name);
                     if(result==1){cui_request_redraw(cui_app_ui(window->main_app));cui_app_quit(window->advanced_app);}
                     else window->advanced_error=result==2?2:result==3?3:1;
                 }
@@ -1057,7 +1083,7 @@ static void frame(cui_ctx *ui, void *user) {
         cui_request_wakeup(ui, 0.05f);
     }
 
-    if (!window->confirm_clear_all && !window->confirm_archive_delete) {
+    if (!window->confirm_clear_all && !window->confirm_archive_delete && !window->confirm_review_batch) {
         collect_drop(ui, window);
         shell_drain(window);
         if (window->clipboard_pending) {
@@ -1080,6 +1106,7 @@ static void frame(cui_ctx *ui, void *user) {
         if(used<sizeof(notice))snprintf(notice+used,sizeof(notice)-used," | Taskbar HRESULT 0x%08lX",(unsigned long)window->taskbar_error);
     }
     int delete_count=orca_archive_delete_count();
+    int review_count=orca_warning_batch_count();
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 20, .gap = 12,
                .bg = CUI_COLOR_BACKGROUND) {
         cui_row(ui,.width=CUI_FILL,.gap=12) {
@@ -1184,6 +1211,11 @@ static void frame(cui_ctx *ui, void *user) {
                 window->confirm_clear_all = true;
                 cui_request_redraw(ui);
             }
+            if(review_count>0){
+                if(cui_button(ui,orca_label(L_REVIEW_BATCH))){
+                    window->review_batch_count=review_count;window->confirm_review_batch=true;cui_request_redraw(ui);
+                }
+            }
             if(window->target_mode==2||delete_count!=0){
                 if(cui_button(ui,orca_label(L_ARCHIVE_DELETE),.disabled=delete_count<=0)){
                     window->confirm_archive_delete=true;cui_request_redraw(ui);
@@ -1199,6 +1231,19 @@ static void frame(cui_ctx *ui, void *user) {
                 if(cui_button(ui,orca_label(L_KEEP))){window->confirm_review_replace=false;cui_request_redraw(ui);}
                 if(cui_button(ui,orca_label(L_REVIEW_REPLACE),.variant=CUI_BUTTON_PRIMARY)){
                     window->confirm_review_replace=false;action(ui,window,REVIEW_REPLACE,window->review_id);
+                }
+            }
+        }
+    }
+    if(window->confirm_review_batch){
+        char warning[512];
+        snprintf(warning,sizeof(warning),orca_label(L_REVIEW_BATCH_WARNING),window->review_batch_count);
+        cui_dialog(ui,orca_label(L_REVIEW_BATCH),&window->confirm_review_batch,.width=560,.description=orca_label(L_REVIEW_BATCH_CONFIRM)){
+            cui_text(ui,warning,.width=CUI_FILL);
+            cui_dialog_footer(ui){
+                if(cui_button(ui,orca_label(L_KEEP))){window->confirm_review_batch=false;cui_request_redraw(ui);}
+                if(cui_button(ui,orca_label(L_REVIEW_BATCH),.variant=CUI_BUTTON_PRIMARY,.disabled=review_count!=window->review_batch_count)){
+                    window->confirm_review_batch=false;action(ui,window,REVIEW_BATCH,(uint32_t)window->review_batch_count);
                 }
             }
         }
@@ -1445,6 +1490,9 @@ int orca_cui_self_test(void) {
             archive_space_label(1,&sample,space,sizeof(space)))goto done;
         sample.archive_same_name=0;
         if(archive_space_label(2,&sample,space,sizeof(space)))goto done;
+        sample.normal_same_name=1;sample.normal_released_bytes=UINT64_C(2147483648);
+        if(!archive_space_label(0,&sample,space,sizeof(space))||!strstr(space,"2.00 + 0.00 GiB")||
+           !archive_space_label(1,&sample,space,sizeof(space))||archive_space_label(2,&sample,space,sizeof(space)))goto done;
     }
     window.result_filter=5;
     if(!cui_app_frame(app))goto done;
@@ -1545,13 +1593,19 @@ int orca_cui_self_test(void) {
     result=24;
     window.archive_mode=2;
     window.archive_same_name=1;
+    int committed_parallel=orca_get_parallel_jobs();
+    int committed_output_mode=orca_get_output_mode();
+    int committed_normal_same_name=orca_get_normal_same_name();
+    window.normal_same_name=!committed_normal_same_name;
+    window.output_mode=(committed_output_mode+1)%3;
+    window.parallel_index=committed_parallel==1?1:0;
     SendMessageW(shell_hwnd,WM_SYSCOMMAND,ORCA_ADVANCED,0);
     tick_advanced(&window);
-    if(!window.advanced_app||cui_app_native_window(window.advanced_app)!=settings_hwnd||window.archive_mode!=2||window.archive_same_name!=1)goto done;
+    if(!window.advanced_app||cui_app_native_window(window.advanced_app)!=settings_hwnd||window.archive_mode!=2||window.archive_same_name!=1||window.parallel_index!=(committed_parallel==1?1:0)||window.output_mode!=(committed_output_mode+1)%3||window.normal_same_name==committed_normal_same_name)goto done;
     int32_t committed_mode=0,committed_same=0;
     if(orca_get_archive(&committed_mode,&committed_same)!=1)goto done;
     close_advanced(&window);
-    if(!open_advanced(&window)||window.archive_mode!=committed_mode||window.archive_same_name!=committed_same)goto done;
+    if(!open_advanced(&window)||window.archive_mode!=committed_mode||window.archive_same_name!=committed_same||window.parallel_index!=committed_parallel-1||window.output_mode!=committed_output_mode||window.normal_same_name!=committed_normal_same_name)goto done;
     tick_advanced(&window);
     close_advanced(&window);
     result = 27;

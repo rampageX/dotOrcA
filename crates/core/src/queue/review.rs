@@ -10,7 +10,7 @@ fn settings_json(s:Settings)->Value{
     let p=s.policy;
     json!({"target":target,"codec":s.codec.label(),"edge":s.max_long_edge,"fps":s.frame_limit.fps().unwrap_or(0),
         "retry":p.retry_limit_minutes,"budget":p.video_budget_percent,"peak":p.peak_percent,"vbv":p.vbv_percent,
-        "bpp":p.allow_bpp_downscale,"recover":p.skip_recoverable_errors,"same_name":s.archive_same_name,
+        "bpp":p.allow_bpp_downscale,"recover":p.skip_recoverable_errors,"web_optimize":p.web_optimize,"same_name":s.archive_same_name,"normal_same_name":s.normal_same_name,
         "nvenc":p.nvenc.0.map(|n|[n.multipass,n.b_frames,n.b_reference,n.lookahead,n.spatial_aq,n.temporal_aq,n.limit_enabled,n.limit_mbps])})
 }
 fn settings(v:&Value)->Option<Settings>{
@@ -34,8 +34,10 @@ fn settings(v:&Value)->Option<Settings>{
             p.nvenc.0[i]=pipeline::NvencProfile{multipass:n(0)?,b_frames:n(1)?,b_reference:n(2)?,lookahead:n(3)?,spatial_aq:n(4)?,temporal_aq:n(5)?,limit_enabled:n(6)?,limit_mbps:n(7)?};
         }
     }
+    if let Some(value)=v.get("web_optimize"){p.web_optimize=value.as_bool()?;}
     if !p.valid(){return None;}
-    Some(s.with_frame_limit(fps).with_policy(p).with_archive_options(ArchiveDirectory::Source,v["same_name"].as_bool()?))
+    let normal_same_name=match v.get("normal_same_name"){None=>false,Some(v)=>v.as_bool()?};
+    Some(s.with_frame_limit(fps).with_policy(p).with_archive_options(ArchiveDirectory::Source,v["same_name"].as_bool()?).with_normal_same_name(normal_same_name))
 }
 fn stamp_json(s:crate::archive::Stamp)->Value{
     json!([s.volume,s.index,s.length,s.created,s.modified])
@@ -128,12 +130,20 @@ mod tests{
     #[test]
     fn nvenc_frozen_settings_roundtrip_and_legacy_compatibility(){
         let mut p=pipeline::CompressionPolicy::default();
+        p.web_optimize=true;
         p.nvenc.0[0].spatial_aq=12;
         p.nvenc.0[1].lookahead=5;
         let mut raw=settings_json(Settings::archive(1920).unwrap().with_policy(p));
         assert_eq!(settings(&raw).unwrap().policy,p);
+        raw.as_object_mut().unwrap().remove("web_optimize");
+        assert!(!settings(&raw).unwrap().policy.web_optimize);
         raw.as_object_mut().unwrap().remove("nvenc");
         assert_eq!(settings(&raw).unwrap().policy.nvenc,pipeline::NvencProfiles::default());
+        let mut raw=settings_json(Settings::percentage(50,Codec::Hevc,1920).unwrap().with_normal_same_name(true));
+        let restored=settings(&raw).unwrap();
+        assert!(restored.normal_same_name()&&!restored.archive_same_name());
+        raw.as_object_mut().unwrap().remove("normal_same_name");
+        assert!(!settings(&raw).unwrap().same_name());
     }
     #[test]
     fn failed_and_warning_review_roundtrip_no_requeue_or_delete(){

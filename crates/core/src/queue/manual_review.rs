@@ -2,15 +2,9 @@
 use super::*;
 use crate::archive::{self,Receipt};
 fn invalid(s:&str)->io::Error{io::Error::other(s.to_owned())}
-fn target(source:&Path,output:&Path)->io::Result<PathBuf>{
-    let ext=output.extension().and_then(|s|s.to_str()).ok_or_else(||invalid("Missing output extension"))?;
-    if !["mp4","mkv"].iter().any(|e|ext.eq_ignore_ascii_case(e)){return Err(invalid("Unexpected output container"));}
-    if source.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case(ext)){
-        Ok(source.to_path_buf())
-    }else{Ok(source.with_extension(ext))}
-}
+fn target(source:&Path,output:&Path)->io::Result<PathBuf>{archive::replacement_target(source,output)}
 fn checked_pair(job:&Job,ffprobe:&Path)->io::Result<(PathBuf,PathBuf,PathBuf,Receipt)>{
-    if !job.warning_replace_ready(){return Err(invalid("Not a warning archive candidate"));}
+    if !job.warning_replace_ready(){return Err(invalid("Not an eligible warning replacement"));}
     let source=fs::canonicalize(&job.source)?;
     let output=fs::canonicalize(job.output.as_ref().ok_or_else(||invalid("No output"))?)?;
     let planned=job.destination.as_ref().ok_or_else(||invalid("No planned destination"))?;
@@ -36,9 +30,17 @@ fn checked_pair(job:&Job,ffprobe:&Path)->io::Result<(PathBuf,PathBuf,PathBuf,Rec
             return Err(invalid("Legacy review metadata differs or is missing; keep both files"));
         }
     }
-    let settings=job.settings.ok_or_else(||invalid("Missing archive settings"))?;
-    let plan=crate::budget::archive_plan(&src,settings.max_long_edge(),settings.frame_limit())
-        .map_err(|e|invalid(&format!("Archive plan: {e:?}")))?;
+    let settings=job.settings.ok_or_else(||invalid("Missing replacement settings"))?;
+    let mut plan=if settings.target()==Target::Archive{
+        crate::budget::archive_plan(&src,settings.max_long_edge(),settings.frame_limit())
+    }else{
+        if !settings.normal_same_name()||job.review_receipt.is_none()||archive::unsupported_tracks(&src).next().is_some(){
+            return Err(invalid("Normal same-name replacement is not verified"));
+        }
+        // Rebuild the original capacity plan, not the archive BPP plan.
+        crate::budget::plan_with_fps(&src,settings.limit_bytes(receipt.source.length),settings.codec(),settings.max_long_edge(),settings.policy.allow_bpp_downscale,settings.frame_limit())
+    }.map_err(|e|invalid(&format!("Replacement plan: {e:?}")))?;
+    plan.preserve_metadata=settings.normal_same_name();
     if let Some(issue)=archive::output_issue(&src,&out,&plan){return Err(invalid(&issue));}
     if archive::stamp(&source)?!=receipt.source||archive::stamp(&output)?!=receipt.output{
         return Err(invalid("Source or output changed during validation"));
@@ -153,14 +155,24 @@ fn clean_associated(view:&mut Job){
     view.retained_stamps.retain(|(p,_)|view.retained_outputs.contains(p));
 }
 pub(super) fn replace_warning(shared:&Shared,job:Arc<Job>,ffprobe:&Path){
+    let started=Instant::now();
+    let mut report=|progress|{
+        let mut state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(entry)=state.entries.iter_mut().find(|e|e.view.id==job.id){
+            let view=Arc::make_mut(&mut entry.view);
+            view.transfer=Some(progress);view.transfer_started=Some(started);
+        }
+    };
+    report(pipeline::TransferProgress::stage(pipeline::TransferStage::Preparing));
     let result=checked_pair(&job,ffprobe).and_then(|(source,output,destination,receipt)|{
         check_queue_conflicts(shared,&job,&source,&output,&destination)?;
         // No destructive step starts if shutdown happened during validation.
         if shared.state.lock().unwrap_or_else(|e|e.into_inner()).closing{return Err(invalid("Application closing"));}
-        let in_place=archive::same_path(&source,&destination);
-        archive::commit_same_name(&source,&output,&destination,receipt,in_place).map(|outcome|(destination,outcome))
+        let copy_required=source.parent()!=output.parent();
+        archive::replace_original(&source,&output,&destination,receipt,copy_required,&AtomicBool::new(false),&mut report).map(|outcome|(destination,outcome))
     });
     let mut view=(*job).clone();
+    view.transfer=None;view.transfer_started=None;
     let notice=match result{
         Ok((destination,outcome))=>{
             view.output=Some(destination.clone());view.destination=Some(destination);
@@ -183,16 +195,33 @@ pub(super) fn replace_warning(shared:&Shared,job:Arc<Job>,ffprobe:&Path){
             view.archive_delete_error=Some(warning.clone());note(&mut view,warning.clone());warning
         }
     };
+    // A manual review runs after encoding has finished: add its actual
+    // work time once, never time spent waiting for approval or in the queue.
+    record_elapsed(&mut view,started.elapsed());
     let mut state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
     if let Some(entry)=state.entries.iter_mut().find(|e|e.view.id==job.id){
         entry.view=Arc::new(view);
         let record=Arc::clone(&entry.view);enqueue_log(&mut state,record);
     }
-    state.archive_deleting=false;state.archive_notice=Some(notice);shared.ready.notify_all();
+    state.archive_notice=Some(notice);shared.ready.notify_all();
+}
+fn record_elapsed(view:&mut Job,elapsed:Duration){
+    view.elapsed=view.elapsed.map(|previous|previous.saturating_add(elapsed));
+    note(view,message!(TransferElapsed,format!("{:.1}",elapsed.as_secs_f64())));
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn manual_review_adds_elapsed_once_without_inventing_missing_encoding_time(){
+        let mut job=Job::waiting(1,Path::new("sample.mp4"));
+        job.elapsed=Some(Duration::from_secs(100));
+        record_elapsed(&mut job,Duration::from_millis(12500));
+        assert_eq!(job.elapsed,Some(Duration::from_millis(112500)));
+        assert_eq!(job.detail.last().unwrap(),&message!(TransferElapsed,"12.5"));
+        job.elapsed=None;
+        record_elapsed(&mut job,Duration::from_secs(2));
+        assert_eq!(job.elapsed,None);
+    }
     #[test] fn replacement_keeps_basename_and_container(){
         let root=std::env::temp_dir();
         let src=root.join("source.MP4");
@@ -245,6 +274,13 @@ mod tests{
         j.phase=Phase::Published;j.recovered_errors=true;j.settings=Some(Settings::archive(1920).unwrap());
         j.output=Some(root.join("a_WARN.mp4"));j.source_bytes=Some(100);j.bytes=Some(50);
         assert!(j.warning_replace_ready()&&!j.archive_delete_ready());
+        j.settings=Some(Settings::percentage(50,crate::budget::Codec::Hevc,1920).unwrap().with_normal_same_name(true));
+        assert!(!j.warning_replace_ready());
+        let stamp=|index,length|archive::Stamp{volume:1,index,length,created:1,modified:1};
+        j.review_receipt=Some(Receipt{source:stamp(1,100),output:stamp(2,50)});
+        assert!(j.warning_replace_ready()&&!j.archive_delete_ready());
+        j.settings=Some(Settings::percentage(50,crate::budget::Codec::Hevc,1920).unwrap());
+        assert!(!j.warning_replace_ready());
         j.phase=Phase::Failed;assert!(!j.warning_replace_ready());
     }
 }

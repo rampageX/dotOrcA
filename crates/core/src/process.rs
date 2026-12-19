@@ -83,6 +83,15 @@ pub(crate) fn run_with_stdout<T: Send>(
     cancelled: &AtomicBool,
     read_stdout: impl FnOnce(std::process::ChildStdout) -> T + Send,
 ) -> io::Result<(Outcome, T)> {
+    run_with_stdout_poll(req,cancelled,read_stdout,||{})
+}
+
+// Poll on the calling worker so non-Send observers never cross threads.
+pub(crate) fn run_with_stdout_poll<T: Send>(
+    req: &Request, cancelled: &AtomicBool,
+    read_stdout: impl FnOnce(std::process::ChildStdout) -> T + Send,
+    mut poll: impl FnMut(),
+)->io::Result<(Outcome,T)>{
     if !req.exe.is_absolute() { return Err(io::Error::new(io::ErrorKind::InvalidInput,crate::text::en(crate::text::Msg::AbsoluteExe))); }
     // Rust on Windows may implicitly invoke cmd.exe for .bat/.cmd. Permit PE .exe tools only.
     #[cfg(windows)]
@@ -101,6 +110,7 @@ pub(crate) fn run_with_stdout<T: Send>(
         let a = scope.spawn(move || read_stdout(stdout));
         let b = scope.spawn(move || drain_stderr(stderr, req.stderr_limit));
         let result = loop {
+            poll();
             match child.try_wait() {
                 Ok(Some(status)) => break Ok((Stop::Exited, status)),
                 Err(e) => break Err(e),

@@ -95,7 +95,7 @@ fn production_special_path_vfr_audio_and_hdr() {
     let preview_root=test_root();
     let queue=crate::queue::Queue::portable(preview_root.0.clone()).unwrap();
     queue.add_with_paths(&source,crate::queue::Paths{
-        tools:Some(ffprobe.parent().unwrap().into()),output:None
+        tools:Some(ffprobe.parent().unwrap().into()),..crate::queue::Paths::default()
     }).unwrap();
     let deadline=Instant::now()+Duration::from_secs(40);
     loop {
@@ -316,7 +316,7 @@ fn production_special_path_vfr_audio_and_hdr() {
         let req=EncodeRequest{source:&interlaced,destination:&mkv,ffmpeg:&ffmpeg,ffprobe:&ffprobe,
             limit_bytes:plan.limit_bytes,codec:Codec::Av1,max_long_edge:256,frame_limit:budget::FrameLimit::Original,
             policy:CompressionPolicy::strict(),timeout:Duration::from_secs(60)};
-        let command=encode_command(&req,&info,&plan,clock,true,Route::Software,None,None,plan.video_bps,&mkv);
+        let command=encode_command(&req,&info,&plan,clock,true,Route::Software,None,None,false,plan.video_bps,&mkv);
         assert!(command.args.windows(2).any(|p|p[0]=="-f"&&p[1]=="matroska"));
         assert!(!command.args.iter().any(|a|a=="-movflags"||a=="-video_track_timescale"));
         run_encoder(&command,"archive fixture",&cancel).unwrap();
@@ -327,6 +327,56 @@ fn production_special_path_vfr_audio_and_hdr() {
         let result=media::probe(&ffprobe,&fixed,&cancel).unwrap();
         assert!(crate::archive::valid_output(&info,&result,&plan),"{:?}",crate::archive::output_issue(&info,&result,&plan));
         fs::remove_file(mkv).unwrap();fs::remove_file(fixed).unwrap();
+    }
+    // Actual MP4 timecode data stream: the main video timecode survives
+    // both normal same-name and archive encoding, including hybrid MP4.
+    {
+        let dir=test_root();
+        let input=dir.0.join("timecode.mp4");
+        run_fixture(&ffmpeg,&["-v","error","-f","lavfi","-i","testsrc2=size=160x96:rate=25:duration=2","-c:v","libx264","-crf","0","-timecode","01:02:03:04"],&input);
+        let info=media::probe(&ffprobe,&input,&cancel).unwrap();
+        assert!(info.streams.iter().any(|s|crate::archive::is_timecode(&info,s)));
+        assert!(crate::archive::unsupported_tracks(&info).next().is_none());
+        for archive in [false,true]{
+            let output=dir.0.join(if archive{"archive.mp4"}else{"normal.mp4"});
+            let mut plan=if archive{budget::archive_plan(&info,1920,budget::FrameLimit::Original).unwrap()}
+                else{budget::plan_with_fps(&info,info.size_bytes.unwrap()/2,Codec::H264,1920,true,budget::FrameLimit::Original).unwrap()};
+            plan.preserve_metadata=true;
+            let clock=timeline::Clock::from_stream(plan.source).unwrap();
+            let req=EncodeRequest{source:&input,destination:&output,ffmpeg:&ffmpeg,ffprobe:&ffprobe,limit_bytes:plan.limit_bytes,
+                codec:plan.codec,max_long_edge:1920,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(60)};
+            let cmd=encode_command(&req,&info,&plan,clock,false,Route::Software,None,None,false,plan.video_bps,&output);
+            assert!(!cmd.args.iter().any(|a|a=="+faststart"));
+            run_encoder(&cmd,"timecode fixture",&cancel).unwrap();
+            let out=media::probe(&ffprobe,&output,&cancel).unwrap();
+            assert!(crate::archive::valid_output(&info,&out,&plan),"{:?}",crate::archive::output_issue(&info,&out,&plan));
+            assert_eq!(crate::archive::video(&out).unwrap().raw["tags"]["timecode"].as_str(),Some("01:02:03:04"));
+            assert!(out.streams.iter().any(|s|crate::archive::is_timecode(&out,s)));
+            let web=dir.0.join(if archive{"archive-web.mp4"}else{"normal-web.mp4"});
+            let web_req=EncodeRequest{policy:CompressionPolicy{web_optimize:true,..req.policy},..req};
+            let cmd=encode_command(&web_req,&info,&plan,clock,false,Route::Software,None,None,false,plan.video_bps,&web);
+            assert!(cmd.args.windows(2).any(|p|p[0]=="-movflags"&&p[1]=="+faststart"));
+            run_encoder(&cmd,"WEB optimized timecode fixture",&cancel).unwrap();
+            let moov=|bytes:&[u8]|bytes.windows(4).position(|p|p==b"moov").unwrap();
+            let mdat=|bytes:&[u8]|bytes.windows(4).position(|p|p==b"mdat").unwrap();
+            let bytes=fs::read(&web).unwrap();
+            assert!(moov(&bytes)<mdat(&bytes));
+            let bytes=fs::read(&output).unwrap();
+            assert!(mdat(&bytes)<moov(&bytes));
+            let out=media::probe(&ffprobe,&web,&cancel).unwrap();
+            assert!(crate::archive::valid_output(&info,&out,&plan),"{:?}",crate::archive::output_issue(&info,&out,&plan));
+            assert_eq!(crate::archive::video(&out).unwrap().raw["tags"]["timecode"].as_str(),Some("01:02:03:04"));
+            if hybrid_supported(&ffmpeg,&cancel){
+                let hybrid=dir.0.join(if archive{"archive-hybrid.mp4"}else{"normal-hybrid.mp4"});
+                let mut cmd=encode_command(&req,&info,&plan,clock,false,Route::Software,None,None,false,plan.video_bps,&hybrid);
+                let at=cmd.args.len()-1;
+                cmd.args.splice(at..at,["-movflags".into(),"+hybrid_fragmented+frag_keyframe".into()]);
+                run_encoder(&cmd,"hybrid timecode fixture",&cancel).unwrap();
+                let out=media::probe(&ffprobe,&hybrid,&cancel).unwrap();
+                assert!(crate::archive::valid_output(&info,&out,&plan),"{:?}",crate::archive::output_issue(&info,&out,&plan));
+                assert_eq!(crate::archive::video(&out).unwrap().raw["tags"]["timecode"].as_str(),Some("01:02:03:04"));
+            }
+        }
     }
     // Real MP4 cover and chapter reference fixture. Exercise the same
     // production mapping and validation, not a separate test-only mux path.
@@ -348,7 +398,7 @@ fn production_special_path_vfr_audio_and_hdr() {
         let clock=timeline::Clock::from_stream(plan.source).unwrap();
         let req=EncodeRequest{source:&input,destination:&output,ffmpeg:&ffmpeg,ffprobe:&ffprobe,limit_bytes:plan.limit_bytes,
             codec:Codec::Av1,max_long_edge:1920,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(60)};
-        let cmd=encode_command(&req,&info,&plan,clock,false,Route::Software,None,None,plan.video_bps,&output);
+        let cmd=encode_command(&req,&info,&plan,clock,false,Route::Software,None,None,false,plan.video_bps,&output);
         assert!(cmd.args.windows(2).any(|p|p[0]=="-movie_timescale"&&p[1]=="1000"));
         assert!(cmd.args.windows(2).any(|p|p[0]=="-c:v:1"&&p[1]=="copy"));
         run_encoder(&cmd,"archive cover fixture",&cancel).unwrap();
@@ -360,6 +410,70 @@ fn production_special_path_vfr_audio_and_hdr() {
         assert!(crate::archive::valid_output(&info,&repaired,&plan),"{:?}",crate::archive::output_issue(&info,&repaired,&plan));
         #[cfg(windows)]
         {
+            // Normal same-name retains its capacity plan (H.264, not BPP
+            // AV1), with actual cover/chapters verified before replacement.
+            let normal=extra.0.join("normal.MP4");
+            fs::copy(&input,&normal).unwrap();
+            let old_size=fs::metadata(&normal).unwrap().len();
+            let normal_req=EncodeRequest{source:&normal,destination:&normal,codec:Codec::H264,
+                limit_bytes:old_size/2,..req};
+            let saved=encode_queued_with_progress(&normal_req,&mut detector,&cancel,|_|{},None,false,true,false).unwrap();
+            assert!(saved.archive_original_deleted&&saved.archive_original_replaced&&!saved.recovered_errors);
+            assert!(saved.bytes<=normal_req.limit_bytes&&saved.bytes<old_size);
+            assert!(saved.archive_receipt.is_none());
+            let after=media::probe(&ffprobe,&normal,&cancel).unwrap();
+            let mut normal_plan=budget::plan_with_fps(&info,normal_req.limit_bytes,Codec::H264,1920,true,budget::FrameLimit::Original).unwrap();
+            normal_plan.preserve_metadata=true;
+            assert!(crate::archive::output_issue(&info,&after,&normal_plan).is_none(),"{:?}",crate::archive::output_issue(&info,&after,&normal_plan));
+
+            // Different destination must not overwrite another existing file.
+            let original=extra.0.join("normal-other.mp4");
+            fs::copy(&input,&original).unwrap();
+            let destination=extra.0.join("elsewhere");fs::create_dir(&destination).unwrap();
+            let destination=destination.join("normal-other.mp4");
+            fs::write(&destination,b"third file").unwrap();
+            let req2=EncodeRequest{source:&original,destination:&destination,..normal_req};
+            assert!(matches!(encode_queued_with_progress(&req2,&mut detector,&cancel,|_|{},None,false,true,false),Err(Error::DestinationExists)));
+            assert_eq!(fs::metadata(&original).unwrap().len(),old_size);
+            assert_eq!(fs::read(&destination).unwrap(),b"third file");
+            fs::remove_file(&destination).unwrap();
+            let saved=encode_queued_with_progress(&req2,&mut detector,&cancel,|_|{},None,false,true,false).unwrap();
+            assert!(saved.archive_original_deleted&&saved.archive_original_replaced&&original.is_file());
+            assert!(!destination.exists());
+            assert_eq!(fs::canonicalize(&saved.path).unwrap(),fs::canonicalize(&original).unwrap());
+            let returned=media::probe(&ffprobe,&original,&cancel).unwrap();
+            assert!(crate::archive::valid_output(&info,&returned,&normal_plan));
+
+            // A normal warning is manually confirmed with its frozen
+            // percentage plan and real recorded file identities.
+            let checked_source=extra.0.join("normal-review.mp4");
+            let checked_output=destination.parent().unwrap().join("normal-review_WARN.mp4");
+            fs::copy(&input,&checked_source).unwrap();
+            fs::copy(&normal,&checked_output).unwrap();
+            let identity=|path:&Path|{let s=crate::archive::stamp(path).unwrap();
+                serde_json::json!([s.volume,s.index,s.length,s.created,s.modified])};
+            let raw=serde_json::json!({"version":1,"tasks":[{
+                "source":checked_source,"failed":false,"source_bytes":old_size,
+                "settings":{"target":{"percent":50},"codec":"H264","edge":1920,"fps":0,"retry":0,"budget":95,"peak":120,"vbv":200,"bpp":true,"recover":true,"same_name":false,"normal_same_name":true},
+                "output":checked_output,"bytes":fs::metadata(&checked_output).unwrap().len(),"destination":checked_output.with_file_name("normal-review.mp4"),
+                "detail":[],"recovered_errors":true,"retained_outputs":[],
+                "review_identity":[identity(&checked_source),identity(&checked_output)]
+            }]});
+            let review_queue=crate::queue::Queue::portable(extra.0.clone()).unwrap();
+            assert_eq!(review_queue.restore_review(raw.to_string().as_bytes()).unwrap(),1);
+            let review=review_queue.snapshot().pop().unwrap();
+            assert!(review.warning_replace_ready()&&!review.archive_delete_ready());
+            review_queue.confirm_warning(review.id,ffprobe.clone()).unwrap();
+            let deadline=Instant::now()+Duration::from_secs(30);
+            while review_queue.archive_delete_status().1{
+                assert!(Instant::now()<deadline,"Normal warning replacement timed out");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let reviewed=review_queue.snapshot().pop().unwrap();
+            assert!(reviewed.manual_confirmed()&&reviewed.source_deleted&&!reviewed.recovered_errors,"{reviewed:?}");
+            assert!(!checked_output.exists()&&checked_source.is_file());
+            review_queue.shutdown();
+
             // Old persisted rows lack a historical receipt. Confirm only
             // after comparing both recorded media summaries and exact sizes.
             let stage=extra.0.join(".dotorca-123-4");fs::create_dir(&stage).unwrap();
@@ -588,8 +702,13 @@ fn nvenc_codec_profiles_and_vbr_cap_reach_real_command(){
         let plan=budget::plan(&info,100_000_000,codec,1920).unwrap();
         let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1920,frame_limit:budget::FrameLimit::Original,policy,timeout:Duration::from_secs(30)};
         let rate=initial_bitrate(&plan,Route::Nvenc,policy);
-        let cmd=encode_command(&request,&info,&plan,timeline::Clock::from_stream(plan.source).unwrap(),false,Route::Nvenc,caps,Some(true),rate,destination);
+        let cmd=encode_command(&request,&info,&plan,timeline::Clock::from_stream(plan.source).unwrap(),false,Route::Nvenc,caps,Some(true),false,rate,destination);
         let arg=|key:&str|cmd.args.windows(2).find(|p|p[0].to_str()==Some(key)).map(|p|p[1].to_string_lossy().into_owned());
+        assert_eq!(arg("-split_encode_mode:v:0"),None);
+        let sfe=encode_command(&request,&info,&plan,timeline::Clock::from_stream(plan.source).unwrap(),false,Route::Nvenc,caps,Some(true),true,rate,destination);
+        assert_eq!(sfe.args.windows(2).any(|p|p[0]=="-split_encode_mode:v:0"&&p[1]=="2"),codec!=Codec::H264);
+        let qsv=encode_command(&request,&info,&plan,timeline::Clock::from_stream(plan.source).unwrap(),false,Route::Qsv,None,None,true,rate,destination);
+        assert!(!qsv.args.iter().any(|p|p=="-split_encode_mode:v:0"));
         assert_eq!(arg("-rc").as_deref(),Some("vbr"));
         match codec{
             Codec::Av1=>{
@@ -638,7 +757,7 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 let plan=budget::plan(&info,100_000_000,codec,1280).unwrap();
                 let request=EncodeRequest{source,destination,ffmpeg:Path::new("ffmpeg"),ffprobe:Path::new("ffprobe"),limit_bytes:plan.limit_bytes,codec,max_long_edge:1280,frame_limit:budget::FrameLimit::Original,policy:CompressionPolicy::strict(),timeout:Duration::from_secs(30)};
                 let clock=timeline::Clock::from_stream(plan.source).unwrap();
-                let cmd=encode_command(&request,&info,&plan,clock,interlaced,Route::Nvenc,None,Some(true),plan.video_bps,destination);
+                let cmd=encode_command(&request,&info,&plan,clock,interlaced,Route::Nvenc,None,Some(true),false,plan.video_bps,destination);
                 let arg=|key:&str|cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned()).unwrap();
                 assert_eq!(arg("-hwaccel"),"cuda");
                 assert_eq!(arg("-hwaccel_output_format"),"cuda");
@@ -651,7 +770,7 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 let custom=EncodeRequest{policy:CompressionPolicy{video_budget_percent:90,peak_percent:105,vbv_percent:150,allow_bpp_downscale:false,..request.policy},..request};
                 let rate=initial_bitrate(&plan,Route::Nvenc,custom.policy);
                 assert_eq!(rate,percent_rate(plan.video_bps,90));
-                let custom_cmd=encode_command(&custom,&info,&plan,clock,interlaced,Route::Nvenc,None,Some(true),rate,destination);
+                let custom_cmd=encode_command(&custom,&info,&plan,clock,interlaced,Route::Nvenc,None,Some(true),false,rate,destination);
                 let custom_arg=|key:&str|custom_cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned()).unwrap();
                 assert_eq!(custom_arg("-maxrate:v"),percent_rate(rate,105).to_string());
                 assert_eq!(custom_arg("-bufsize:v"),percent_rate(rate,150).to_string());
@@ -675,7 +794,7 @@ fn nvenc_command_keeps_video_frames_on_cuda_for_all_output_depths() {
                 assert!(vf.contains(if plan.output_depth()==Some(10){":format=p010le:"}else{":format=nv12:"}));
                 assert!(!vf.contains("hwdownload")&&!vf.contains("hwupload")&&!vf.contains("bwdif=")&&!vf.contains("scale="));
                 for support in [Some(false),None] {
-                    let hybrid=encode_command(&custom,&info,&plan,clock,interlaced,Route::Nvenc,None,support,rate,destination);
+                    let hybrid=encode_command(&custom,&info,&plan,clock,interlaced,Route::Nvenc,None,support,false,rate,destination);
                     let arg=|key:&str|hybrid.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned());
                     assert_eq!(arg("-c:v").as_deref(),Some(Route::Nvenc.encoder(codec)));
                     assert_eq!(arg("-pix_fmt").as_deref(),Some("+cuda"));
@@ -754,7 +873,7 @@ fn archive_av1_keeps_b_frames_timestamps_and_strict_errors(){
     let clock=timeline::Clock::from_stream(plan.source).unwrap();
     for archive in [true,false]{
         plan.archive=archive;
-        let cmd=encode_command(&request,&info,&plan,clock,false,Route::Nvenc,caps,Some(true),plan.video_bps,destination);
+        let cmd=encode_command(&request,&info,&plan,clock,false,Route::Nvenc,caps,Some(true),false,plan.video_bps,destination);
         let arg=|key:&str|cmd.args.windows(2).find(|pair|pair[0].to_str()==Some(key)).map(|pair|pair[1].to_string_lossy().into_owned());
         assert_eq!(arg("-bf").as_deref(),Some("3"));
         assert_eq!(arg("-b_ref_mode").as_deref(),Some("middle"));
@@ -764,7 +883,7 @@ fn archive_av1_keeps_b_frames_timestamps_and_strict_errors(){
         assert!(cmd.args.iter().any(|a|a=="-copyts"));
         assert!(cmd.args.iter().any(|a|a=="-xerror"));
         let tolerant=EncodeRequest{policy:CompressionPolicy::default(),..request};
-        let cmd2=encode_command(&tolerant,&info,&plan,clock,false,Route::Nvenc,caps,Some(true),plan.video_bps,destination);
+        let cmd2=encode_command(&tolerant,&info,&plan,clock,false,Route::Nvenc,caps,Some(true),false,plan.video_bps,destination);
         assert!(!cmd2.args.iter().any(|a|a=="-xerror"));
         assert!(cmd2.args.windows(2).any(|p|p[0]=="-loglevel"&&p[1]=="warning"));
         assert!(!arg("-vf").unwrap().contains("fps="));
