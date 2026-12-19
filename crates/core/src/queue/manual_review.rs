@@ -155,14 +155,24 @@ fn clean_associated(view:&mut Job){
     view.retained_stamps.retain(|(p,_)|view.retained_outputs.contains(p));
 }
 pub(super) fn replace_warning(shared:&Shared,job:Arc<Job>,ffprobe:&Path){
+    let started=Instant::now();
+    let mut report=|progress|{
+        let mut state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(entry)=state.entries.iter_mut().find(|e|e.view.id==job.id){
+            let view=Arc::make_mut(&mut entry.view);
+            view.transfer=Some(progress);view.transfer_started=Some(started);
+        }
+    };
+    report(pipeline::TransferProgress::stage(pipeline::TransferStage::Preparing));
     let result=checked_pair(&job,ffprobe).and_then(|(source,output,destination,receipt)|{
         check_queue_conflicts(shared,&job,&source,&output,&destination)?;
         // No destructive step starts if shutdown happened during validation.
         if shared.state.lock().unwrap_or_else(|e|e.into_inner()).closing{return Err(invalid("Application closing"));}
         let copy_required=source.parent()!=output.parent();
-        archive::replace_original(&source,&output,&destination,receipt,copy_required,&AtomicBool::new(false)).map(|outcome|(destination,outcome))
+        archive::replace_original(&source,&output,&destination,receipt,copy_required,&AtomicBool::new(false),&mut report).map(|outcome|(destination,outcome))
     });
     let mut view=(*job).clone();
+    view.transfer=None;view.transfer_started=None;
     let notice=match result{
         Ok((destination,outcome))=>{
             view.output=Some(destination.clone());view.destination=Some(destination);
@@ -185,6 +195,9 @@ pub(super) fn replace_warning(shared:&Shared,job:Arc<Job>,ffprobe:&Path){
             view.archive_delete_error=Some(warning.clone());note(&mut view,warning.clone());warning
         }
     };
+    // A manual review runs after encoding has finished: add its actual
+    // work time once, never time spent waiting for approval or in the queue.
+    record_elapsed(&mut view,started.elapsed());
     let mut state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
     if let Some(entry)=state.entries.iter_mut().find(|e|e.view.id==job.id){
         entry.view=Arc::new(view);
@@ -192,9 +205,23 @@ pub(super) fn replace_warning(shared:&Shared,job:Arc<Job>,ffprobe:&Path){
     }
     state.archive_notice=Some(notice);shared.ready.notify_all();
 }
+fn record_elapsed(view:&mut Job,elapsed:Duration){
+    view.elapsed=view.elapsed.map(|previous|previous.saturating_add(elapsed));
+    note(view,message!(TransferElapsed,format!("{:.1}",elapsed.as_secs_f64())));
+}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn manual_review_adds_elapsed_once_without_inventing_missing_encoding_time(){
+        let mut job=Job::waiting(1,Path::new("sample.mp4"));
+        job.elapsed=Some(Duration::from_secs(100));
+        record_elapsed(&mut job,Duration::from_millis(12500));
+        assert_eq!(job.elapsed,Some(Duration::from_millis(112500)));
+        assert_eq!(job.detail.last().unwrap(),&message!(TransferElapsed,"12.5"));
+        job.elapsed=None;
+        record_elapsed(&mut job,Duration::from_secs(2));
+        assert_eq!(job.elapsed,None);
+    }
     #[test] fn replacement_keeps_basename_and_container(){
         let root=std::env::temp_dir();
         let src=root.join("source.MP4");

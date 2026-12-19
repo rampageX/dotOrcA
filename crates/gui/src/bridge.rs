@@ -680,6 +680,9 @@ pub unsafe extern "C" fn orca_frame(out: *mut c_char, capacity: usize, count: *m
         if let Some(error)=app.queue.as_ref().and_then(Queue::log_error) {
             append(&text::localize(lang,&error));
         }
+        if let Some(job)=app.snapshot.iter().find(|j|j.phase==Phase::Published&&j.transfer.is_some()){
+            if let Some(s)=transfer_text(job,lang){append(&s);}
+        }
         app.frame_notice=notice;
         let mut status=localized!(lang,QueueSummary,summary.finished,summary.total,summary.slots,summary.saved,summary.warnings,summary.skipped,summary.failed,summary.cancelled);
         if !app.frame_notice.is_empty(){status.push_str("   |   ");status.push_str(&app.frame_notice);}
@@ -829,8 +832,10 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         };
         let mut row = Row {
             id: job.id,
-            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3) | (u32::from(job.phase==Phase::Failed)<<4) | (u32::from(job.phase==Phase::Published&&job.recovered_errors)<<5) | (u32::from(job.warning_replace_ready())<<6),
-            percent: job.progress_percent.map_or(-1, i32::from),
+            flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3) | (u32::from(job.phase==Phase::Failed)<<4) | (u32::from(job.phase==Phase::Published&&job.recovered_errors)<<5) | (u32::from(job.warning_replace_ready())<<6)
+                | (u32::from(job.transfer.is_some_and(|p|p.stage==orca_core::pipeline::TransferStage::Copying))<<7)
+                | (u32::from(job.transfer.is_some_and(|p|p.stage==orca_core::pipeline::TransferStage::Verifying))<<8),
+            percent: job.transfer.map_or(job.progress_percent,|p|p.percent()).map_or(-1,i32::from),
             video_acceleration: job.video_acceleration as u32,
             name: [0; 1024],
             status: [0; 512],
@@ -850,6 +855,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
             }
             result
         } else if job.phase==Phase::Published&&job.recovered_errors{text::literal(lang,Msg::RecoverySaved).into()}else { phase.to_owned() };
+        let phase=transfer_text(job,lang).unwrap_or(phase);
         let mut status = format!("{phase}  |  {}",localized!(lang,SourceStatus,source_size(job,lang)));
         if let Some(settings) = job.settings {
             let target = target_text(job,lang).unwrap_or_default();
@@ -863,7 +869,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
             status.push_str(&format!("  |  {}",text::literal(lang,Msg::SettingsStart)));
         }
         if job.source_deleted{status.push_str(&format!("  |  {}",text::literal(lang,if job.manual_confirmed()||job.settings.is_some_and(|s|s.same_name()){Msg::ArchiveSameNameDone}else{Msg::ArchiveDeleted})));}
-        if let Some(error)=&job.archive_delete_error{status.push_str(&format!("  |  {}",text::localize(lang,error)));}
+        if job.transfer.is_some(){}else if let Some(error)=&job.archive_delete_error{status.push_str(&format!("  |  {}",text::localize(lang,error)));}
         else if job.warning_replace_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ReviewWaiting)));}
         else if !job.recovered_errors&&!job.source_deleted&&job.phase==Phase::Published&&job.settings.is_some_and(|s|s.target()==Target::Archive)&&!job.archive_delete_ready(){status.push_str(&format!("  |  {}",text::literal(lang,Msg::ArchiveNoReceipt)));}
         if job.retries > 0 { status.push_str(&format!("  |  {}",localized!(lang,RetryStatus,job.retries))); }
@@ -888,6 +894,16 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
     })
 }
 
+fn transfer_text(job:&Job,lang:Language)->Option<String>{
+    job.transfer.map(|p|{
+        let mut s=text::transfer_status(lang,p);
+        if let Some(start)=job.transfer_started{
+            s.push_str(" | ");
+            s.push_str(&localized!(lang,TransferElapsed,format!("{:.1}",start.elapsed().as_secs_f64())));
+        }
+        s
+    })
+}
 fn detail_section(job: &Job, lang: Language, section: u32) -> String {
     let mut lines = Vec::new();
     match section {
@@ -920,7 +936,8 @@ fn detail_section(job: &Job, lang: Language, section: u32) -> String {
             lines.push(phase_text(job.phase,lang).into());
             if let Some(reason) = job.skip_reason { lines.push(localized!(lang,SkipDetail,text::localize(lang,reason))); }
             if let Some(encoder) = job.encoder { lines.push(encoder.into()); }
-            if let Some(p) = job.progress_percent { lines.push(format!("{p}%")); }
+            if let Some(s)=transfer_text(job,lang) {lines.push(s);}
+            else if let Some(p) = job.progress_percent { lines.push(format!("{p}%")); }
             if job.phase==Phase::Encoding {if let Some(speed)=job.speed {lines.push(localized!(lang,SpeedStatus,format!("{speed:.2}")));}if let Some(eta)=job.eta_seconds{lines.push(localized!(lang,EtaStatus,eta_text(eta)));}}
             if job.retries > 0 { lines.push(localized!(lang,RetryStatus,job.retries)); }
             lines.extend(job.detail.iter().filter(|s|!job.recovered_errors||s.as_str()!=text::en(Msg::ArchiveNoReceipt)).map(|s|text::localize(lang,s)));

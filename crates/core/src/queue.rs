@@ -17,7 +17,7 @@ use std::{
         Arc, Condvar, Mutex, mpsc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const CAPACITY: usize = 256;
@@ -195,6 +195,8 @@ pub struct Job {
     pub progress_percent: Option<u8>,
     pub repairing: bool,
     pub returning: bool,
+    pub transfer: Option<pipeline::TransferProgress>,
+    pub transfer_started: Option<Instant>,
     pub video_acceleration: VideoAcceleration,
     pub speed: Option<f64>,
     pub eta_seconds: Option<u64>,
@@ -251,6 +253,8 @@ impl Job {
             progress_percent: None,
             repairing:false,
             returning:false,
+            transfer:None,
+            transfer_started:None,
             video_acceleration: VideoAcceleration::Unknown,
             speed: None,
             eta_seconds:None,
@@ -831,7 +835,7 @@ fn review_work(shared:&Shared,mut replace:impl FnMut(&Shared,Arc<Job>,&Path)){
             let warning=message!(ReviewReplaceFailed,text::en(Msg::WorkerStopped));
             if let Some(entry)=state.entries.iter_mut().find(|e|e.view.id==job.id){
                 let view=Arc::make_mut(&mut entry.view);
-                view.archive_delete_error=Some(warning.clone());note(view,warning.clone());
+                view.transfer=None;view.transfer_started=None;view.archive_delete_error=Some(warning.clone());note(view,warning.clone());
                 let record=Arc::clone(&entry.view);enqueue_log(&mut state,record);
             }
             state.archive_notice=Some(warning);
@@ -899,6 +903,7 @@ fn work(shared: &Shared, mut run: impl FnMut(&Job, &AtomicBool, &Updates<'_>)) {
                 if entry.view.id == job.id {
                     let view = Arc::make_mut(&mut entry.view);
                     view.phase = Phase::Failed;
+                    view.transfer=None;view.transfer_started=None;
                     view.failure = Some(text::en(Msg::WorkerStopped).into());
                 } else {
                     cancel_entry(entry);
@@ -1053,6 +1058,17 @@ fn observe(job: &mut Job, event: Event<'_>) {
             job.returning=true;job.repairing=false;
             job.progress_percent=None;job.eta_seconds=None;
             note(job,text::en(Msg::ReturningOutput).into());
+        }
+        Event::Transfer(progress) => {
+            job.phase=Phase::Validating;
+            job.returning=true;job.repairing=false;
+            job.transfer_started.get_or_insert_with(Instant::now);
+            job.transfer=Some(progress);
+            job.progress_percent=None;job.eta_seconds=None;
+        }
+        Event::TransferFinished(elapsed)=>{
+            job.transfer=None;job.transfer_started=None;
+            note(job,message!(TransferElapsed,format!("{:.1}",elapsed.as_secs_f64())));
         }
         Event::Repairing => {
             job.phase=Phase::Validating;
@@ -1217,7 +1233,7 @@ fn encode(
     if let Some(mut completed) = update.modify(|current| current.clone()) {
         let job = &mut completed;
         job.progress_percent = None;
-        job.repairing=false;job.returning=false;
+        job.repairing=false;job.returning=false;job.transfer=None;job.transfer_started=None;
         job.speed=None;
         job.eta_seconds=None;
         match result {

@@ -558,8 +558,11 @@ static void draw_job(cui_ctx *ui, window_state *window, uint32_t index, cui_rect
                 case 2: tone=CUI_TONE_WARNING; break;
                 case 3: tone=CUI_TONE_DANGER; break;
             }
+            uint32_t label=L_ENCODE_PASS;
+            if(job.flags&128u){label=L_RETURN_PROGRESS;tone=CUI_TONE_NEUTRAL;}
+            else if(job.flags&256u){label=L_VERIFY_PROGRESS;tone=CUI_TONE_NEUTRAL;}
             cui_progress(ui, (float)job.percent / 100.0f, .width = CUI_FILL,
-                         .label = orca_label(L_ENCODE_PASS), .show_value = true,.tone=tone);
+                         .label = orca_label(label), .show_value = true,.tone=tone);
         }
     }
     if (!button_hit && !window->confirm_clear_all &&

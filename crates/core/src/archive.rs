@@ -1,6 +1,9 @@
 //! Archive policy and explicit original removal. Only validated, smaller
 //! outputs with matching source/output identities can authorize deletion.
 use crate::{budget::{self,Plan},media::{MediaInfo,Stream},text::{self,Msg}};
+use crate::pipeline::TransferProgress;
+#[cfg(windows)]
+use crate::pipeline::TransferStage;
 use std::{io,path::{Path,PathBuf},sync::atomic::AtomicBool};
 pub(crate) fn video(info:&MediaInfo)->Option<&Stream>{
     info.streams.iter().find(|s|s.kind.as_deref()==Some("video")&&!s.attached_picture)
@@ -328,7 +331,7 @@ mod native{
     /// Copy a validated local candidate into a private directory beside the
     /// source. Keep the original and local candidate locked through transfer
     /// and publication; verify the actual read-back bytes before any rename.
-    pub(super) fn replace_remote(source:&Path,staged:&Path,destination:&Path,receipt:Receipt,cancel:&AtomicBool)->io::Result<CommitOutcome>{
+    pub(super) fn replace_remote(source:&Path,staged:&Path,destination:&Path,receipt:Receipt,cancel:&AtomicBool,report:&mut dyn FnMut(TransferProgress))->io::Result<CommitOutcome>{
         use std::io::{Read,Write,Seek,SeekFrom};
         use std::sync::atomic::Ordering;
         use sha2::{Digest,Sha256};
@@ -343,19 +346,46 @@ mod native{
             Ok(f)=>f,Err(e)=>{let _=std::fs::remove_dir(&dir);return Err(e);}
         };
         let transfer=(||->io::Result<()>{
+            use std::time::{Duration,Instant};
+            // Report real bytes at bounded frequency, including phase boundaries.
+            let total=receipt.output.length;
+            let mut last=Instant::now();let mut last_bytes=0;
+            report(TransferProgress{stage:TransferStage::Copying,completed:0,total,bytes_per_second:None});
+            let mut sample=|stage:TransferStage,completed:u64,force:bool,report:&mut dyn FnMut(TransferProgress)|{
+                let elapsed=last.elapsed();
+                if force||elapsed>=Duration::from_millis(250){
+                    let speed=(elapsed.as_secs_f64()>0.0).then(||(completed-last_bytes) as f64/elapsed.as_secs_f64());
+                    report(TransferProgress{stage,completed,total,bytes_per_second:speed});
+                    last=Instant::now();last_bytes=completed;
+                }
+            };
             let mut buf=vec![0u8;1024*1024];
             let mut original=Sha256::new();let mut written=0u64;
             loop{
                 cancelled()?;let n=local.read(&mut buf)?;if n==0{break;}
                 output.write_all(&buf[..n])?;original.update(&buf[..n]);written+=n as u64;
+                sample(TransferStage::Copying,written,written==total,report);
             }
             if written!=receipt.output.length{return Err(io::Error::other("Transfer length mismatch"));}
+            report(TransferProgress::stage(TransferStage::Flushing));
             output.sync_all()?;
             output.seek(SeekFrom::Start(0))?;
+            // Start a fresh speed sample for read-back, not the upload rate.
+            report(TransferProgress{stage:TransferStage::Verifying,completed:0,total,bytes_per_second:None});
+            let mut last=Instant::now();let mut last_bytes=0;
+            let mut sample=|completed:u64,force:bool,report:&mut dyn FnMut(TransferProgress)|{
+                let elapsed=last.elapsed();
+                if force||elapsed>=Duration::from_millis(250){
+                    let speed=(elapsed.as_secs_f64()>0.0).then(||(completed-last_bytes) as f64/elapsed.as_secs_f64());
+                    report(TransferProgress{stage:TransferStage::Verifying,completed,total,bytes_per_second:speed});
+                    last=Instant::now();last_bytes=completed;
+                }
+            };
             let mut actual=Sha256::new();let mut read=0u64;
             loop{
                 cancelled()?;let n=output.read(&mut buf)?;if n==0{break;}
                 actual.update(&buf[..n]);read+=n as u64;
+                sample(read,read==total,report);
             }
             if read!=written||actual.finalize()!=original.finalize(){return Err(io::Error::other("Transferred output SHA-256 mismatch"));}
             check_receipt(&src,&local,receipt)?;
@@ -371,6 +401,7 @@ mod native{
         }
         let remote_stamp=info(&output).map_err(|e|io::Error::other(format!("Cannot verify transfer identity: {} | {e}",remote.display())))?;
         let in_place=same_path(source,destination);
+        report(TransferProgress::stage(TransferStage::Replacing));
         let outcome=commit_locked(src,output,source,destination,in_place);
         if outcome.is_err(){
             // Never delete by pathname without checking the exact transfer identity.
@@ -421,7 +452,7 @@ pub(crate) fn commit_same_name(source:&Path,staged:&Path,destination:&Path,recei
     #[cfg(windows)]{native::commit(source,staged,destination,receipt,in_place)}
     #[cfg(not(windows))]{let _=(source,staged,destination,receipt,in_place);Err(io::Error::new(io::ErrorKind::Unsupported,"Windows handle replacement required"))}
 }
-pub(crate) fn replace_original(source:&Path,staged:&Path,destination:&Path,receipt:Receipt,copy_required:bool,cancel:&AtomicBool)->io::Result<CommitOutcome>{
+pub(crate) fn replace_original(source:&Path,staged:&Path,destination:&Path,receipt:Receipt,copy_required:bool,cancel:&AtomicBool,report:&mut dyn FnMut(TransferProgress))->io::Result<CommitOutcome>{
     if replacement_target(source,destination)?!=destination||
         !staged.extension().and_then(|e|e.to_str()).zip(destination.extension().and_then(|e|e.to_str())).is_some_and(|(a,b)|a.eq_ignore_ascii_case(b)){
         return Err(io::Error::other("Replacement target must be in source directory and use the encoded container"));
@@ -429,10 +460,10 @@ pub(crate) fn replace_original(source:&Path,staged:&Path,destination:&Path,recei
     // The staged file may have a private filename; the destination's extension
     // is the container identity, not the staged basename.
     #[cfg(windows)]{
-        if copy_required{native::replace_remote(source,staged,destination,receipt,cancel)}
-        else{native::commit(source,staged,destination,receipt,same_path(source,destination))}
+        if copy_required{report(TransferProgress::stage(TransferStage::Preparing));native::replace_remote(source,staged,destination,receipt,cancel,report)}
+        else{report(TransferProgress::stage(TransferStage::Replacing));native::commit(source,staged,destination,receipt,same_path(source,destination))}
     }
-    #[cfg(not(windows))]{let _=(receipt,copy_required,cancel);Err(io::Error::other("Windows handle replacement required"))}
+    #[cfg(not(windows))]{let _=(receipt,copy_required,cancel,report);Err(io::Error::other("Windows handle replacement required"))}
 }
 #[cfg(test)]
 mod tests{
@@ -587,14 +618,24 @@ mod tests{
         std::fs::write(&src,&original).unwrap();std::fs::write(&staged,&encoded).unwrap();
         let receipt=Receipt{source:stamp(&src).unwrap(),output:stamp(&staged).unwrap()};
         let cancel=AtomicBool::new(true);
-        assert!(replace_original(&src,&staged,&src,receipt,true,&cancel).is_err());
+        assert!(replace_original(&src,&staged,&src,receipt,true,&cancel,&mut |_|{}).is_err());
         assert_eq!(std::fs::read(&src).unwrap(),original);assert_eq!(std::fs::read(&staged).unwrap(),encoded);
         cancel.store(false,Ordering::Release);
         let mut wrong=receipt;wrong.source.length+=1;
-        assert!(replace_original(&src,&staged,&src,wrong,true,&cancel).is_err());
+        assert!(replace_original(&src,&staged,&src,wrong,true,&cancel,&mut |_|{}).is_err());
         assert_eq!(std::fs::read(&src).unwrap(),original);
-        assert!(replace_original(&src,&staged,&root.join("other.mp4"),receipt,true,&cancel).is_err());
-        let result=replace_original(&src,&staged,&src,receipt,true,&cancel).unwrap();
+        assert!(replace_original(&src,&staged,&root.join("other.mp4"),receipt,true,&cancel,&mut |_|{}).is_err());
+        let mut progress=Vec::new();
+        let result=replace_original(&src,&staged,&src,receipt,true,&cancel,&mut |p|progress.push(p)).unwrap();
+        let mut stages=progress.iter().map(|p|p.stage).collect::<Vec<_>>();stages.dedup();
+        assert_eq!(stages,vec![TransferStage::Preparing,TransferStage::Copying,TransferStage::Flushing,TransferStage::Verifying,TransferStage::Replacing]);
+        for stage in [TransferStage::Copying,TransferStage::Verifying]{
+            let samples=progress.iter().filter(|p|p.stage==stage).collect::<Vec<_>>();
+            assert_eq!(samples.first().unwrap().percent(),Some(0));
+            assert_eq!(samples.last().unwrap().percent(),Some(100));
+            assert_eq!(samples.last().unwrap().completed,encoded.len() as u64);
+            assert!(samples.windows(2).all(|w|w[0].completed<=w[1].completed));
+        }
         assert!(result.original_deleted&&result.original_replaced&&result.warning.is_none());
         assert_eq!(std::fs::read(&src).unwrap(),encoded);assert!(!staged.exists());
         // A different container must not overwrite an existing sibling.
@@ -602,12 +643,12 @@ mod tests{
         std::fs::write(&src2,&original).unwrap();std::fs::write(&target,b"third file").unwrap();
         std::fs::write(&staged,&encoded).unwrap();
         let receipt=Receipt{source:stamp(&src2).unwrap(),output:stamp(&staged).unwrap()};
-        assert!(replace_original(&src2,&staged,&target,receipt,true,&cancel).is_err());
+        assert!(replace_original(&src2,&staged,&target,receipt,true,&cancel,&mut |_|{}).is_err());
         assert_eq!(std::fs::read(&src2).unwrap(),original);
         assert_eq!(std::fs::read(&target).unwrap(),b"third file");
         assert_eq!(std::fs::read(&staged).unwrap(),encoded);
         std::fs::remove_file(&target).unwrap();
-        let result=replace_original(&src2,&staged,&target,receipt,true,&cancel).unwrap();
+        let result=replace_original(&src2,&staged,&target,receipt,true,&cancel,&mut |_|{}).unwrap();
         assert!(result.original_deleted&&!src2.exists()&&!staged.exists());
         assert_eq!(std::fs::read(&target).unwrap(),encoded);
         std::fs::remove_dir_all(root).unwrap();

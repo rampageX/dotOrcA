@@ -4,7 +4,7 @@ use std::ffi::CStr;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language { #[default] En, Zh }
 #[derive(Clone, Copy)]
-pub enum Msg { PositiveMiB, PercentRange, InvalidResolution, WorkerStopped, AbsolutePath, WorkerUnavailable, WaitStop, QueueFull, IdExhausted, WaitClear, QueueUnavailable, ResetFinished, CancelBefore, SoftwareFallback, RouteReason, NoCompatible, Preflight, EncoderFailed, Oversize, SourceEmpty, ZeroLimit, MakeOutput, MissingTool, OutputMetadata, CancelDuring, SourceWithin, SourceRetained, Exists, ExistsRetained, ProcessFailed, HardwareUnavailable, AccessDenied, LogFailed, Unknown, UnknownDepth, UnknownFps, UnknownPixel, Bwdif, OriginalCadence, Depth, Fps, TargetSummary, Container, Video, Color, Audio, Subtitle, LocateExe, ExeDirectory, StartQueue, InvalidLength, InvalidUtf8, WholeTarget, InvalidCodec, InvalidMode, QueueSummary, Clearing, Reading, DiagnosticShort, Queued, WaitingWorker, Inspecting, Checking, Encoding, Validating, Retrying, Cancelling, Saved, Skipped, Failed, Cancelled, SourceStatus, SizeUnknown, TargetStatus, MaxStatus, OriginalRetained, SettingsStart, RetryStatus, OutputStatus, ErrorHeader, Failure, SkipDetail, SourceSize, SourcePath, NoSourceMeta, Planned, Destination, SavedOutput, NoOutputMeta, NotAvailable, ConfigError, ConfigRead, NoTimeBase, TimeBaseLarge, EmptyOutput, MissingStreams, MissingFormat, InvalidStream, NotRegular, ProbeLimit, DetectCancelled, AbsoluteFfmpeg, AbsoluteExe, ExeExtension, CancelledLaunch, StdoutPanic, StderrPanic, DiskFull, InvalidDestination, SourceChanged, DynamicHdr, CapacityExceeded, UnsupportedMedia, UnknownDuration, UnsupportedStreams, UnknownGeometry, UnknownChannels, InsufficientCapacity, RateOverflow, NoRoute, IoError, EncodingToolQuery, ProbeError, HardwareNotListed, AdapterAbsent, SuspendedThreads, InitialThread, ThreadOwner, SuspendCount, LowBpp, AdaptiveScale, SpeedStatus, NvencNo10Bit, NvencOptions, NvencUnknown, VideoBrief, SourceMetadata, Progressive, Interlaced, MetadataReading, AttemptRate, VideoPipeline, CudaPipeline, CpuFilters, OversizeAccepted, OversizeSaved, InvalidPolicy, CompressionPolicy, Enabled, Disabled, HybridCudaPipeline, UnknownCudaPipeline, FrameLimit, InvalidFrameLimit, ClipboardImport, ClipboardUnreadable, ClipboardImportError, ArchiveAlreadyAv1, ArchiveLowRate, ArchiveExtraStreams, ArchiveNoGain, ArchiveInvalidOutput, ArchiveNoReceipt, ArchivePlan, ArchiveDeleting, ArchiveQueueBusy, ArchiveNothingToDelete, ArchiveDeleted, ArchiveDeleteFailed, ArchiveDeleteSummary, ArchiveAuto, ArchiveRecovery, ArchiveSameNameDone, ArchiveIgnoreHint, ArchiveBlockedTrack, MediaDuration, VideoDuration, RecoveryPolicy, RecoveryDiagnostic, RecoverySaved, RecoveryInvalidOutput, EtaStatus, ReviewWaiting, ReviewUnavailable, ReviewReplacing, ReviewReplaced, ReviewReplaceFailed, RepairingOutput, NvencEffective, ReviewConflict, ReviewPathConflict, ArchiveIgnoreTimecode, ReturningOutput, ReviewBatchChanged, ReviewBatchProgress, ReviewBatchDone }
+pub enum Msg { PositiveMiB, PercentRange, InvalidResolution, WorkerStopped, AbsolutePath, WorkerUnavailable, WaitStop, QueueFull, IdExhausted, WaitClear, QueueUnavailable, ResetFinished, CancelBefore, SoftwareFallback, RouteReason, NoCompatible, Preflight, EncoderFailed, Oversize, SourceEmpty, ZeroLimit, MakeOutput, MissingTool, OutputMetadata, CancelDuring, SourceWithin, SourceRetained, Exists, ExistsRetained, ProcessFailed, HardwareUnavailable, AccessDenied, LogFailed, Unknown, UnknownDepth, UnknownFps, UnknownPixel, Bwdif, OriginalCadence, Depth, Fps, TargetSummary, Container, Video, Color, Audio, Subtitle, LocateExe, ExeDirectory, StartQueue, InvalidLength, InvalidUtf8, WholeTarget, InvalidCodec, InvalidMode, QueueSummary, Clearing, Reading, DiagnosticShort, Queued, WaitingWorker, Inspecting, Checking, Encoding, Validating, Retrying, Cancelling, Saved, Skipped, Failed, Cancelled, SourceStatus, SizeUnknown, TargetStatus, MaxStatus, OriginalRetained, SettingsStart, RetryStatus, OutputStatus, ErrorHeader, Failure, SkipDetail, SourceSize, SourcePath, NoSourceMeta, Planned, Destination, SavedOutput, NoOutputMeta, NotAvailable, ConfigError, ConfigRead, NoTimeBase, TimeBaseLarge, EmptyOutput, MissingStreams, MissingFormat, InvalidStream, NotRegular, ProbeLimit, DetectCancelled, AbsoluteFfmpeg, AbsoluteExe, ExeExtension, CancelledLaunch, StdoutPanic, StderrPanic, DiskFull, InvalidDestination, SourceChanged, DynamicHdr, CapacityExceeded, UnsupportedMedia, UnknownDuration, UnsupportedStreams, UnknownGeometry, UnknownChannels, InsufficientCapacity, RateOverflow, NoRoute, IoError, EncodingToolQuery, ProbeError, HardwareNotListed, AdapterAbsent, SuspendedThreads, InitialThread, ThreadOwner, SuspendCount, LowBpp, AdaptiveScale, SpeedStatus, NvencNo10Bit, NvencOptions, NvencUnknown, VideoBrief, SourceMetadata, Progressive, Interlaced, MetadataReading, AttemptRate, VideoPipeline, CudaPipeline, CpuFilters, OversizeAccepted, OversizeSaved, InvalidPolicy, CompressionPolicy, Enabled, Disabled, HybridCudaPipeline, UnknownCudaPipeline, FrameLimit, InvalidFrameLimit, ClipboardImport, ClipboardUnreadable, ClipboardImportError, ArchiveAlreadyAv1, ArchiveLowRate, ArchiveExtraStreams, ArchiveNoGain, ArchiveInvalidOutput, ArchiveNoReceipt, ArchivePlan, ArchiveDeleting, ArchiveQueueBusy, ArchiveNothingToDelete, ArchiveDeleted, ArchiveDeleteFailed, ArchiveDeleteSummary, ArchiveAuto, ArchiveRecovery, ArchiveSameNameDone, ArchiveIgnoreHint, ArchiveBlockedTrack, MediaDuration, VideoDuration, RecoveryPolicy, RecoveryDiagnostic, RecoverySaved, RecoveryInvalidOutput, EtaStatus, ReviewWaiting, ReviewUnavailable, ReviewReplacing, ReviewReplaced, ReviewReplaceFailed, RepairingOutput, NvencEffective, ReviewConflict, ReviewPathConflict, ArchiveIgnoreTimecode, ReturningOutput, ReviewBatchChanged, ReviewBatchProgress, ReviewBatchDone, TransferPreparing, TransferCopying, TransferFlushing, TransferVerifying, TransferReplacing, TransferElapsed }
 const MESSAGES: &[(&str, &str)] = &[
     ("Enter a positive whole number of MiB within range.", "请输入范围内的正整数 MiB。"),
     ("Enter a whole percentage from 1 to 100.", "请输入 1 至 100 的整数百分比。"),
@@ -202,6 +202,12 @@ const MESSAGES: &[(&str, &str)] = &[
     ("Eligible warnings changed; reopen the confirmation.", "可确认的警告任务已变化，请重新确认。"),
     ("Batch replacement: {} / {} finished", "批量确认替换：{} / {} 已处理"),
     ("Batch replacement: {} replaced, {} failed, {} not started", "批量确认替换：{} 成功，{} 失败，{} 未执行"),
+    ("Checking replacement files", "正在检查替换文件"),
+    ("Returning output", "正在回传"),
+    ("Flushing output", "正在刷新写入"),
+    ("Verifying returned output", "正在回读校验"),
+    ("Replacing original", "正在替换源文件"),
+    ("Replacement elapsed: {} s", "替换耗时 {} 秒"),
 ];
 const LABELS: &[(&CStr, &CStr)] = &[
     (c"Details", c"详情"),
@@ -327,7 +333,18 @@ const LABELS: &[(&CStr, &CStr)] = &[
     (c"Confirm all replacements", c"全部确认替换"),
     (c"Confirm that you have reviewed every eligible warning output.", c"请确认已人工验收全部符合条件的警告成品。"),
     (c"%d eligible warning outputs. Originals are permanently replaced only after independent verification. Transfers are serial.", c"%d 个合格警告成品。逐个回传并独立校验，通过后永久替换源文件。"),
+    (c"Return progress",c"回传进度"),
+    (c"Verification progress",c"回读校验进度"),
 ];
+pub fn transfer_status(lang:Language,p:pipeline::TransferProgress)->String{
+    use pipeline::TransferStage::*;
+    let mut s=literal(lang,match p.stage{Preparing=>Msg::TransferPreparing,Copying=>Msg::TransferCopying,Flushing=>Msg::TransferFlushing,Verifying=>Msg::TransferVerifying,Replacing=>Msg::TransferReplacing}).to_owned();
+    if let Some(pct)=p.percent(){
+        s.push_str(&format!(" {pct}% | {:.1} / {:.1} MiB",p.completed as f64/1048576.0,p.total as f64/1048576.0));
+        if let Some(rate)=p.bytes_per_second {s.push_str(&format!(" | {:.1} MiB/s",rate/1048576.0));}
+    }
+    s
+}
 pub fn label(lang: Language, id: u32) -> &'static CStr { let pair = LABELS.get(id as usize).copied().unwrap_or((c"", c"")); if lang == Language::Zh { pair.1 } else { pair.0 } }
 pub fn literal(lang: Language, key: Msg) -> &'static str { let p = MESSAGES[key as usize]; if lang == Language::Zh { p.1 } else { p.0 } }
 pub fn en(key: Msg) -> &'static str { literal(Language::En, key) }
@@ -412,6 +429,13 @@ pub fn media_summary(info: &MediaInfo) -> String {
 }
 pub fn pipeline_error(error: pipeline::Error) -> String { use pipeline::Error as E; match error { E::Budget(e)=>en(match e { budget::Error::UnknownDuration=>Msg::UnknownDuration,budget::Error::UnsupportedStreams=>Msg::UnsupportedStreams,budget::Error::UnknownGeometry=>Msg::UnknownGeometry,budget::Error::UnknownChannels=>Msg::UnknownChannels,budget::Error::InsufficientCapacity=>Msg::InsufficientCapacity,budget::Error::RateOverflow=>Msg::RateOverflow }).into(), E::Cancelled=>en(Msg::CancelDuring).into(), E::DiskFull=>en(Msg::DiskFull).into(), E::DestinationExists=>en(Msg::Exists).into(), E::InvalidDestination=>en(Msg::InvalidDestination).into(), E::SourceChanged=>en(Msg::SourceChanged).into(), E::UnsupportedDynamicHdr=>en(Msg::DynamicHdr).into(), E::UnsupportedMedia(s)=>message!(UnsupportedMedia,s), E::Io(e)=>message!(IoError,e), E::Process(s)=>s, E::NoRoute=>en(Msg::NoRoute).into(), E::HardwareRouteUnavailable=>en(Msg::HardwareUnavailable).into(), E::CapacityExceeded{limit,measured}=>message!(CapacityExceeded,measured,limit), E::ArchiveSkipped(reason)=>reason.into() } }
 #[cfg(test)] mod tests { use super::*;
+    #[test]
+    fn transfer_shows_real_stage_and_rate(){
+        use pipeline::{TransferProgress,TransferStage};
+        let p=TransferProgress{stage:TransferStage::Copying,completed:5242880,total:10485760,bytes_per_second:Some(2097152.0)};
+        assert_eq!(transfer_status(Language::Zh,p),"正在回传 50% | 5.0 / 10.0 MiB | 2.0 MiB/s");
+        assert_eq!(transfer_status(Language::En,TransferProgress::stage(TransferStage::Flushing)),"Flushing output");
+    }
     #[test]
     fn media_duration_has_its_own_line_and_explicit_fallback(){
         let mut raw=serde_json::json!({"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"14391.594667","bit_rate":"6457000"},"streams":[

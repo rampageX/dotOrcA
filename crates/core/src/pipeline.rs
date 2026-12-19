@@ -88,6 +88,24 @@ pub enum Error {
     ArchiveSkipped(&'static str),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferStage { Preparing, Copying, Flushing, Verifying, Replacing }
+
+#[derive(Clone, Copy, Debug)]
+pub struct TransferProgress {
+    pub stage: TransferStage,
+    pub completed: u64,
+    pub total: u64,
+    pub bytes_per_second: Option<f64>,
+}
+impl TransferProgress {
+    pub fn stage(stage:TransferStage)->Self{Self{stage,completed:0,total:0,bytes_per_second:None}}
+    pub fn percent(self)->Option<u8>{
+        (matches!(self.stage,TransferStage::Copying|TransferStage::Verifying)&&self.total>0)
+            .then(||((u128::from(self.completed.min(self.total))*100)/u128::from(self.total)) as u8)
+    }
+}
+
 #[derive(Debug)]
 pub enum Event<'a> {
     NvencOptions{caps:Option<NvencCaps>,enabled:bool},
@@ -108,6 +126,8 @@ pub enum Event<'a> {
     Validating,
     Repairing,
     Returning,
+    Transfer(TransferProgress),
+    TransferFinished(Duration),
     RecoverableDiagnostic(&'a str),
     Diagnostic(&'a str),
     Destination(&'a Path),
@@ -948,7 +968,10 @@ fn encode_inner(
                 if return_copy{observe(Event::Returning);}
                 // From here on even a cancellation retains the validated
                 // local product. Never make a transfer error burn the encode.
-                let outcome=match crate::archive::replace_original(&source_path,&output,target,receipt,return_copy,cancel){
+                let transfer_start=Instant::now();
+                let result=crate::archive::replace_original(&source_path,&output,target,receipt,return_copy,cancel,&mut |p|observe(Event::Transfer(p)));
+                observe(Event::TransferFinished(transfer_start.elapsed()));
+                let outcome=match result{
                     Ok(result)=>result,
                     Err(e)=>{
                         stage.1=true;observe(Event::Retained(&output));
