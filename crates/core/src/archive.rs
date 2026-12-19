@@ -377,6 +377,33 @@ mod native{
         if n==0||n>=buf.len(){return Err(io::Error::last_os_error());}
         Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])).join("robocopy.exe"))
     }
+    // Robocopy treats the Win32 verbatim prefix as a network server name.
+    // Convert only drive/UNC paths, preserving UTF-16 exactly. Confirm that
+    // stripping the prefix did not normalize a different path.
+    pub(super) fn robocopy_plain_path(path:&Path)->io::Result<PathBuf>{
+        use std::{ffi::OsString,os::windows::ffi::OsStringExt};
+        let w:Vec<u16>=path.as_os_str().encode_wide().collect();
+        let verbatim:Vec<u16>=r"\\?\".encode_utf16().collect();
+        let unc:Vec<u16>=r"\\?\UNC\".encode_utf16().collect();
+        let plain=if w.starts_with(&unc){
+            let mut out=vec![92u16,92];out.extend_from_slice(&w[unc.len()..]);out
+        }else if w.starts_with(&verbatim){
+            if w.len()<7||!matches!(w[4],65..=90|97..=122)||w[5]!=58||w[6]!=92{
+                return Err(io::Error::other("Unsupported Robocopy verbatim path"));
+            }
+            w[4..].to_vec()
+        }else{w};
+        let converted=PathBuf::from(OsString::from_wide(&plain));
+        if !converted.is_absolute(){return Err(io::Error::other("Robocopy path must be absolute"));}
+        Ok(converted)
+    }
+    fn robocopy_dir_arg(path:&Path)->io::Result<PathBuf>{
+        let plain=robocopy_plain_path(path)?;
+        if std::fs::canonicalize(&plain)?!=std::fs::canonicalize(path)?{
+            return Err(io::Error::other("Robocopy directory identity changed"));
+        }
+        Ok(plain)
+    }
     pub(super) fn robocopy_copy(staged:&Path,dir:&Path,total:u64,cancel:&AtomicBool,report:&mut dyn FnMut(TransferProgress))->io::Result<u64>{
         use std::{ffi::OsString,sync::atomic::{AtomicU64,Ordering},time::{Duration,Instant}};
         use crate::process::{self,Request,Stop};
@@ -384,7 +411,7 @@ mod native{
         let name=staged.file_name().ok_or_else(||io::Error::other("No staged filename"))?;
         let mut req=Request::new(&robocopy_path()?);
         req.timeout=Duration::from_secs(24*3600);
-        req.args=vec![parent.as_os_str().to_owned(),dir.as_os_str().to_owned(),name.to_owned()];
+        req.args=vec![robocopy_dir_arg(parent)?.into_os_string(),robocopy_dir_arg(dir)?.into_os_string(),name.to_owned()];
         // Only copy the named file into our fresh directory. No moving,
         // recursion, mirroring, overwriting existing files, or auto retries.
         req.args.extend(["/J","/COPY:D","/DCOPY:D","/R:0","/W:0","/NJH","/NJS","/NDL","/XJ","/XC","/XN","/XO"].into_iter().map(OsString::from));
@@ -693,6 +720,13 @@ mod tests{
         assert!(!src.exists());
         assert_eq!(std::fs::read(new).unwrap(),vec![4;32]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn robocopy_paths_convert_verbatim_drive_and_unc_without_losing_unicode(){
+        assert_eq!(native::robocopy_plain_path(Path::new(r"\\?\C:\目录 🐳")).unwrap(),Path::new(r"C:\目录 🐳"));
+        assert_eq!(native::robocopy_plain_path(Path::new(r"\\?\UNC\NAS\share\目录")).unwrap(),Path::new(r"\\NAS\share\目录"));
+        assert!(native::robocopy_plain_path(Path::new(r"\\?\Volume{guid}\dir")).is_err());
     }
     #[cfg(windows)]
     #[test]
