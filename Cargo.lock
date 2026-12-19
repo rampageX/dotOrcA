@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "orca-gui"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "orca-core",
  "serde_json",
