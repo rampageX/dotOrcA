@@ -833,7 +833,7 @@ pub unsafe extern "C" fn orca_row(index: u32, out: *mut Row, capacity: usize) ->
         let mut row = Row {
             id: job.id,
             flags: u32::from(!job.phase.finished() && job.phase != Phase::Cancelling) | (u32::from(job.phase.finished()) << 1) | (u32::from(job.phase == Phase::Cancelled) << 2) | (u32::from(job.source_deleted)<<3) | (u32::from(job.phase==Phase::Failed)<<4) | (u32::from(job.phase==Phase::Published&&job.recovered_errors)<<5) | (u32::from(job.warning_replace_ready())<<6)
-                | (u32::from(job.transfer.is_some_and(|p|p.stage==orca_core::pipeline::TransferStage::Copying))<<7)
+                | (u32::from(job.transfer.is_some_and(|p|matches!(p.stage,orca_core::pipeline::TransferStage::Copying|orca_core::pipeline::TransferStage::Replacing)&&p.total>0))<<7)
                 | (u32::from(job.transfer.is_some_and(|p|p.stage==orca_core::pipeline::TransferStage::Verifying))<<8),
             percent: job.transfer.map_or(job.progress_percent,|p|p.percent()).map_or(-1,i32::from),
             video_acceleration: job.video_acceleration as u32,

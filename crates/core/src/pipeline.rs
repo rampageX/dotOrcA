@@ -89,7 +89,7 @@ pub enum Error {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TransferStage { Preparing, Copying, Flushing, Verifying, Replacing }
+pub enum TransferStage { Preparing, Copying, Verifying, Replacing }
 
 #[derive(Clone, Copy, Debug)]
 pub struct TransferProgress {
@@ -101,7 +101,7 @@ pub struct TransferProgress {
 impl TransferProgress {
     pub fn stage(stage:TransferStage)->Self{Self{stage,completed:0,total:0,bytes_per_second:None}}
     pub fn percent(self)->Option<u8>{
-        (matches!(self.stage,TransferStage::Copying|TransferStage::Verifying)&&self.total>0)
+        (matches!(self.stage,TransferStage::Copying|TransferStage::Verifying|TransferStage::Replacing)&&self.total>0)
             .then(||((u128::from(self.completed.min(self.total))*100)/u128::from(self.total)) as u8)
     }
 }

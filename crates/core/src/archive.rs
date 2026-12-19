@@ -2,7 +2,7 @@
 //! outputs with matching source/output identities can authorize deletion.
 use crate::{budget::{self,Plan},media::{MediaInfo,Stream},text::{self,Msg}};
 use crate::pipeline::TransferProgress;
-#[cfg(windows)]
+#[cfg(any(windows,test))]
 use crate::pipeline::TransferStage;
 use std::{io,path::{Path,PathBuf},sync::atomic::AtomicBool};
 pub(crate) fn video(info:&MediaInfo)->Option<&Stream>{
@@ -192,6 +192,49 @@ pub(crate) fn same_path(source:&Path,destination:&Path)->bool{
     std::fs::canonicalize(source).ok().zip(std::fs::canonicalize(destination).ok())
         .is_some_and(|(a,b)|a==b)
 }
+// A buffered Write may complete before the destination has accepted the
+// data durably enough to acknowledge FlushFileBuffers. Bound the outstanding
+// window and report only acknowledged bytes, rather than cached write speed.
+// A NAS/controller may still have its own cache; this is not platter telemetry.
+#[cfg(any(windows,test))]
+fn copy_confirmed<R:io::Read,W:io::Write>(
+    source:&mut R,output:&mut W,total:u64,checkpoint:u64,cancel:&AtomicBool,
+    mut sync:impl FnMut(&mut W)->io::Result<()>,report:&mut dyn FnMut(TransferProgress)
+)->io::Result<sha2::Sha256>{
+    use sha2::{Digest,Sha256};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration,Instant};
+    let mut digest=Sha256::new();
+    let mut buf=vec![0u8;1024*1024];
+    let mut written=0u64;let mut confirmed=0u64;let mut last_bytes=0u64;
+    let mut last=Instant::now();
+    report(TransferProgress{stage:TransferStage::Copying,completed:0,total,bytes_per_second:None});
+    loop{
+        if cancel.load(Ordering::Acquire){return Err(io::Error::new(io::ErrorKind::Interrupted,"Replacement cancelled"));}
+        let n=source.read(&mut buf)?;
+        if n==0{
+            if written!=total{return Err(io::Error::other("Transfer length mismatch"));}
+            break;
+        }
+        written=written.checked_add(n as u64).filter(|&bytes|bytes<=total)
+            .ok_or_else(||io::Error::other("Transfer length mismatch"))?;
+        output.write_all(&buf[..n])?;
+        digest.update(&buf[..n]);
+        if written-confirmed>=checkpoint||written==total{
+            // Retain the last visible copy progress while the flush blocks.
+            sync(output)?;
+            confirmed=written;
+            let elapsed=last.elapsed();
+            if confirmed==total||elapsed>=Duration::from_millis(250){
+                let speed=(elapsed.as_secs_f64()>0.0).then(||(confirmed-last_bytes) as f64/elapsed.as_secs_f64());
+                report(TransferProgress{stage:TransferStage::Copying,completed:confirmed,total,bytes_per_second:speed});
+                last=Instant::now();last_bytes=confirmed;
+            }
+        }
+    }
+    Ok(digest)
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod native{
@@ -332,7 +375,7 @@ mod native{
     /// source. Keep the original and local candidate locked through transfer
     /// and publication; verify the actual read-back bytes before any rename.
     pub(super) fn replace_remote(source:&Path,staged:&Path,destination:&Path,receipt:Receipt,cancel:&AtomicBool,report:&mut dyn FnMut(TransferProgress))->io::Result<CommitOutcome>{
-        use std::io::{Read,Write,Seek,SeekFrom};
+        use std::io::{Read,Seek,SeekFrom};
         use std::sync::atomic::Ordering;
         use sha2::{Digest,Sha256};
         let cancelled=||if cancel.load(Ordering::Acquire){Err(io::Error::new(io::ErrorKind::Interrupted,"Replacement cancelled"))}else{Ok(())};
@@ -347,28 +390,10 @@ mod native{
         };
         let transfer=(||->io::Result<()>{
             use std::time::{Duration,Instant};
-            // Report real bytes at bounded frequency, including phase boundaries.
             let total=receipt.output.length;
-            let mut last=Instant::now();let mut last_bytes=0;
-            report(TransferProgress{stage:TransferStage::Copying,completed:0,total,bytes_per_second:None});
-            let mut sample=|stage:TransferStage,completed:u64,force:bool,report:&mut dyn FnMut(TransferProgress)|{
-                let elapsed=last.elapsed();
-                if force||elapsed>=Duration::from_millis(250){
-                    let speed=(elapsed.as_secs_f64()>0.0).then(||(completed-last_bytes) as f64/elapsed.as_secs_f64());
-                    report(TransferProgress{stage,completed,total,bytes_per_second:speed});
-                    last=Instant::now();last_bytes=completed;
-                }
-            };
+            let original=copy_confirmed(&mut local,&mut output,total,32*1024*1024,cancel,|f|f.sync_all(),report)?;
+            let written=total;
             let mut buf=vec![0u8;1024*1024];
-            let mut original=Sha256::new();let mut written=0u64;
-            loop{
-                cancelled()?;let n=local.read(&mut buf)?;if n==0{break;}
-                output.write_all(&buf[..n])?;original.update(&buf[..n]);written+=n as u64;
-                sample(TransferStage::Copying,written,written==total,report);
-            }
-            if written!=receipt.output.length{return Err(io::Error::other("Transfer length mismatch"));}
-            report(TransferProgress::stage(TransferStage::Flushing));
-            output.sync_all()?;
             output.seek(SeekFrom::Start(0))?;
             // Start a fresh speed sample for read-back, not the upload rate.
             report(TransferProgress{stage:TransferStage::Verifying,completed:0,total,bytes_per_second:None});
@@ -401,7 +426,7 @@ mod native{
         }
         let remote_stamp=info(&output).map_err(|e|io::Error::other(format!("Cannot verify transfer identity: {} | {e}",remote.display())))?;
         let in_place=same_path(source,destination);
-        report(TransferProgress::stage(TransferStage::Replacing));
+        report(TransferProgress{stage:TransferStage::Replacing,completed:receipt.output.length,total:receipt.output.length,bytes_per_second:None});
         let outcome=commit_locked(src,output,source,destination,in_place);
         if outcome.is_err(){
             // Never delete by pathname without checking the exact transfer identity.
@@ -469,6 +494,33 @@ pub(crate) fn replace_original(source:&Path,staged:&Path,destination:&Path,recei
 mod tests{
     use super::*;
     use serde_json::json;
+    #[test]
+    fn copy_progress_waits_for_checkpoint_acknowledgements(){
+        use std::{cell::Cell,io::Cursor};
+        use sha2::{Digest,Sha256};
+        let bytes=vec![7u8;3*1024*1024+19];
+        let total=bytes.len() as u64;
+        let confirmed=Cell::new(0u64);
+        let mut progress=Vec::new();
+        let mut sink=Vec::new();
+        let hash=copy_confirmed(&mut Cursor::new(&bytes),&mut sink,total,1024*1024,&AtomicBool::new(false),
+            |out|{if confirmed.get()==0{std::thread::sleep(std::time::Duration::from_millis(260));}confirmed.set(out.len() as u64);Ok(())},
+            &mut |p|{assert_eq!(p.completed,confirmed.get());progress.push(p)}).unwrap();
+        assert_eq!(sink,bytes);
+        assert_eq!(hash.finalize(),Sha256::digest(&bytes));
+        assert_eq!(progress.first().unwrap().percent(),Some(0));
+        assert_eq!(progress.last().unwrap().percent(),Some(100));
+        assert!(progress.iter().any(|p|p.completed==1024*1024&&p.bytes_per_second.is_some()));
+
+        let mut sink=Vec::new();
+        let mut samples=Vec::new();
+        let confirmed=Cell::new(0u64);
+        let result=copy_confirmed(&mut Cursor::new(&bytes),&mut sink,total,1024*1024,&AtomicBool::new(false),
+            |out|{if out.len() as u64==total{return Err(io::Error::other("flush failed"));}confirmed.set(out.len() as u64);Ok(())},
+            &mut |p|{assert_eq!(p.completed,confirmed.get());samples.push(p)});
+        assert!(result.is_err());
+        assert!(samples.iter().all(|p|p.percent().unwrap()<100));
+    }
     fn media(codec:&str,rate:u64)->MediaInfo{
         let j=json!({"format":{"duration":"60","size":"60000000"},"streams":[
             {"index":0,"codec_type":"video","codec_name":codec,"width":1920,"height":1080,
@@ -628,7 +680,7 @@ mod tests{
         let mut progress=Vec::new();
         let result=replace_original(&src,&staged,&src,receipt,true,&cancel,&mut |p|progress.push(p)).unwrap();
         let mut stages=progress.iter().map(|p|p.stage).collect::<Vec<_>>();stages.dedup();
-        assert_eq!(stages,vec![TransferStage::Preparing,TransferStage::Copying,TransferStage::Flushing,TransferStage::Verifying,TransferStage::Replacing]);
+        assert_eq!(stages,vec![TransferStage::Preparing,TransferStage::Copying,TransferStage::Verifying,TransferStage::Replacing]);
         for stage in [TransferStage::Copying,TransferStage::Verifying]{
             let samples=progress.iter().filter(|p|p.stage==stage).collect::<Vec<_>>();
             assert_eq!(samples.first().unwrap().percent(),Some(0));
